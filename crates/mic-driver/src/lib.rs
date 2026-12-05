@@ -23,6 +23,10 @@
 //! BlackHole and Background Music were read for design only too. No code is
 //! copied or translated from any of them.
 
+pub mod clock;
 pub mod ids;
 pub mod ring;
 mod sync;
+
+/// A CoreAudio `OSStatus`: 0 for success, else a four-char error code.
+pub type Status = i32;

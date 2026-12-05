@@ -311,10 +311,10 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 **Files:**
 
 - Create: `crates/mic-driver/src/clock.rs`
-- [ ] `HostClock` trait (`now() -> u64`, `timebase() -> (u32, u32)`), with `MachClock` over the hand-declared `mach_absolute_time` and `mach_timebase_info`.
-- [ ] `PeriodRatio::new(timebase, rate) -> Option<PeriodRatio>` (the reduced `num/den` from "Clock and timeline", held as `NonZeroU64`; `None` on overflow or a zero factor, computed with `checked_mul`).
-- [ ] `TimelineCell`: `publish(anchor, ratio)` (non-realtime, the caller holds the state mutex), which takes the next seed. Also `zero_timestamp(now) -> Result<(f64, u64, u64), Status>`: 4 bounded attempts, integer math, carrying the `no_panic` attribute and following "No panic paths": divisions only by `NonZeroU128` divisors rebuilt with `NonZero*::new` from the slot (a zero counts as a failed attempt), `checked_mul` for `periods · num` with `kAudioHardwareUnspecifiedError` as the fallback, `saturating_add` and a saturating `u128 → u64` for the host time, slots reached with `get`. A `#[cfg(test)]` `publish_paused` stops after writing the slot's fields, before the tag and `current`.
-- [ ] Tests:
+- [x] `HostClock` trait (`now() -> u64`, `timebase() -> (u32, u32)`), with `MachClock` over the hand-declared `mach_absolute_time` and `mach_timebase_info`.
+- [x] `PeriodRatio::new(timebase, rate) -> Option<PeriodRatio>` (the reduced `num/den` from "Clock and timeline", held as `NonZeroU64`; `None` on overflow or a zero factor, computed with `checked_mul`).
+- [x] `TimelineCell`: `publish(anchor, ratio)` (non-realtime, the caller holds the state mutex), which takes the next seed. Also `zero_timestamp(now) -> Result<(f64, u64, u64), Status>`: 4 bounded attempts, integer math, carrying the `no_panic` attribute and following "No panic paths": divisions only by `NonZeroU128` divisors rebuilt with `NonZero*::new` from the slot (a zero counts as a failed attempt), `checked_mul` for `periods · num` with `kAudioHardwareUnspecifiedError` as the fallback, `saturating_add` and a saturating `u128 → u64` for the host time, slots reached with `get`. A `#[cfg(test)]` `publish_paused` stops after writing the slot's fields, before the tag and `current`.
+- [x] Tests:
   - a sequence of fake host times gives the expected pairs;
   - the same pair within one period;
   - a call after an awake stall of several periods catches up in one call;
@@ -326,7 +326,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
   - a reader whose slot was reused retries and gets the newest one;
   - overflow is refused;
   - `now` before the anchor and `now = u64::MAX` don't panic.
-- [ ] Run the project test suite and the driver checks; they must pass before task 3.
+- [x] Run the project test suite and the driver checks; they must pass before task 3. (All pass. As in task 1, the no-panic link check binds `zero_timestamp` only once task 5 calls it from GetZeroTimeStamp.)
 
 ### Task 3: Device state, start/stop, the rate change and the host worker
 
