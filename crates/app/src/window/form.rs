@@ -8,12 +8,22 @@ use anyhow::{Result, anyhow};
 
 use crate::config::{self, RawSound};
 use crate::hotkeys;
-use crate::settings::keys::KeyCapture;
-use crate::settings::save::SoundRow;
+use crate::window::keys::KeyCapture;
 
 /// The file extensions the file picker offers: the formats the engine
 /// decodes.
 pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "ogg", "mp3"];
+
+/// One sound in the form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundRow {
+    pub name: String,
+    pub path: String,
+    pub hotkey: Option<String>,
+    /// The index of the `[[sound]]` entry this row came from, into the
+    /// sounds the form loaded; `None` for a row added in the form.
+    pub original: Option<usize>,
+}
 
 /// What else uses a hotkey.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +266,7 @@ impl SettingsForm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::keys::{Mods, hotkey_text};
+    use crate::window::keys::{Mods, hotkey_text};
     use std::path::PathBuf;
 
     const TWO_SOUNDS: &str = r#"

@@ -140,6 +140,7 @@ pub fn create_virtual_mic() -> anyhow::Result<Option<VirtualMic>> {
 
 /// Which key a hotkey names: global-hotkey grabs an X11 hotkey on the keycode that the current
 /// keyboard mapping gives its keysym, so it follows the layout.
+#[allow(dead_code)] // wired in task 12
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
 }

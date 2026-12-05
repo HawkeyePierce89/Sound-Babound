@@ -1,4 +1,4 @@
-//! The virtual mic status report: what `mic-check` prints and the settings
+//! The virtual mic status report: what `mic-check` prints and the main
 //! window shows. It reads the `[mic]` table without creating the config
 //! file, resolves the devices without opening a stream and formats the
 //! result as text.
@@ -16,10 +16,11 @@ use crate::hotkeys::resolve_mic;
 use crate::platform::{self, MicrophoneAccess};
 
 /// The status of the virtual mic with the config file at `path`, for the
-/// settings window's background refresher: the `[mic]` table (read without
+/// main window's report refresher: the `[mic]` table (read without
 /// creating the file), the microphone permission and the devices the mic
 /// path would open. It opens no stream, and it probes the devices even with
 /// the mic off, so the setup can be checked before turning it on.
+#[allow(dead_code)] // wired in task 12
 pub fn status_check(path: &Path) -> MicCheck {
     let (mic, notes) = mic_config_at(path);
     check_with(
@@ -82,7 +83,7 @@ pub fn mic_config_at(path: &Path) -> (MicConfig, Vec<String>) {
     }
 }
 
-/// Everything `mic-check` and the settings window report on.
+/// Everything `mic-check` and the main window report on.
 #[derive(Debug)]
 pub struct MicCheck {
     /// The config file, when its path could be determined.
@@ -97,7 +98,7 @@ pub struct MicCheck {
     pub probe: MicProbe,
 }
 
-/// The `mic-check` report, also shown by the settings window.
+/// The `mic-check` report, also shown by the main window.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MicReport {
     /// The report, one item per line.

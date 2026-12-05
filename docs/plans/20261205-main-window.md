@@ -126,24 +126,26 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
   - `crates/app/src/cli.rs`, `crates/app/src/main.rs`: remove the `settings` subcommand and its dispatch; declare `config_edit` and `window`.
   - `crates/app/Cargo.toml`: remove `eframe`.
 
-- [ ] Delete the old dialog as listed above. From this task until task 12 the app has no window.
-- [ ] Pure `ConfigEdit` enum: `SetName`, `SetHotkey(Option<String>)`, `SetStopAllHotkey`, `SetMasterGain`, `SetMinimizeToTray`, `SetMicEnabled`, `AddSound { name, path }` and `RemoveSound`.
-- [ ] `EntryTarget` names the entry an edit applies to:
+- [x] Delete the old dialog as listed above. From this task until task 12 the app has no window.
+- [x] Pure `ConfigEdit` enum: `SetName`, `SetHotkey(Option<String>)`, `SetStopAllHotkey`, `SetMasterGain`, `SetMinimizeToTray`, `SetMicEnabled`, `AddSound { name, path }` and `RemoveSound`.
+- [x] `EntryTarget` names the entry an edit applies to:
   - `Canonical { builtin, expected: Option<(index, RawSound)> }`;
   - `Entry { index, expected: RawSound }`.
   - An edit refuses a target whose current entry differs from `expected`, or whose first matching built-in entry moved (`EditError::TargetChanged`).
-- [ ] Pure `apply_edit(doc, raw, edit)`. It changes only the intended key of the intended table and keeps `gain`, unknown keys, comments and decor.
+- [x] Pure `apply_edit(doc, raw, edit)`. It changes only the intended key of the intended table and keeps `gain`, unknown keys, comments and decor.
   - The first edit of a built-in with no entry appends a table with `name` (the label) and `path` (`builtin:<name>`).
   - Clearing a hotkey removes only the `hotkey` key.
   - Stored names and path spelling are never rewritten.
-- [ ] `edit_config(path, edit) -> Result<Committed>`: under the existing edit lock, read the file, parse it as a typed `RawConfig` and refuse an invalid file, then parse it as a `DocumentMut`, apply the edit and write atomically. `Committed` carries the new text and the new `RawConfig`. `set_mic_enabled` becomes `ConfigEdit::SetMicEnabled` on this path.
-- [ ] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`):
+- [x] `edit_config(path, edit) -> Result<Committed>`: under the existing edit lock, read the file, parse it as a typed `RawConfig` and refuse an invalid file, then parse it as a `DocumentMut`, apply the edit and write atomically. `Committed` carries the new text and the new `RawConfig`. `set_mic_enabled` becomes `ConfigEdit::SetMicEnabled` on this path.
+- [x] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`):
   - the `mod window;` declaration in `main.rs` (moved `keys`, `audition` and `form`, and everything tasks 10 and 11 add there);
   - `ConfigEdit` and `EntryTarget` (only the window constructs the variants other than `SetMicEnabled`);
   - `platform::hotkey_keys` and `HotkeyKeys` (only the view reads them);
   - `mic_report::status_check` (only the report refresher calls it);
-  - `hotkeys::hotkey_spec`, if the moved form is then its only user.
-- [ ] Tests (temp config files):
+  - `hotkeys::hotkey_spec`, if the moved form is then its only user. (It is not: `hotkeys::resolve` still uses it, so it needs no allow.)
+  - `Committed::text` (only the controller and the window read it; `toggle_mic` takes only the new `RawConfig`).
+  - the per-OS `pub use {linux,macos,windows}::hotkey_keys` re-exports in `platform/mod.rs`: an unused re-export is `unused_imports`, not `dead_code`, so each carries `#[allow(unused_imports)] // wired in task 12`, next to the `#[allow(dead_code)] // wired in task 12` on each `hotkey_keys` and on `HotkeyKeys`.
+- [x] Tests (temp config files):
   - the first edit of a built-in without an entry;
   - clearing a hotkey;
   - preservation of comments, `gain` and unknown keys;
@@ -152,7 +154,7 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
   - a file with a wrong field type (e.g. `master_gain = "loud"`) is refused by both the mic toggle and a window edit, bytes unchanged;
   - a failed write leaves the file unchanged;
   - the clap tests: no `settings` subcommand; the moved `window/{keys,audition,form}.rs` tests still pass.
-- [ ] Run the project test suite. It must pass before task 5.
+- [x] Run the project test suite. It must pass before task 5.
 
 ### Task 5: The controller: committed revisions and applying them
 

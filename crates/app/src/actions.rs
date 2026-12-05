@@ -13,6 +13,7 @@ use babound_engine::{BuildErrorKind, CaptureStatus, Engine, MicSettings, MicStat
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{self, DEFAULT_CONFIG, MicConfig, RawConfig, ResolvedConfig};
+use crate::config_edit::{ConfigEdit, edit_config};
 use crate::platform::MicrophoneAccess;
 use crate::sound_list::{self, DecodeCache, IdCounter, SoundId, SoundList};
 use crate::{hotkeys, platform};
@@ -25,8 +26,6 @@ pub enum Action {
     StopAll,
     /// Turn the virtual mic on or off, and save that to the config.
     ToggleMic,
-    /// Open the settings window (one at a time).
-    OpenSettings,
     Reload,
     OpenConfigFolder,
     Quit,
@@ -36,8 +35,6 @@ pub enum Action {
 pub const MENU_STOP_ALL: &str = "stop-all";
 /// Menu id of the "Mic to call" item.
 pub const MENU_TOGGLE_MIC: &str = "toggle-mic";
-/// Menu id of the "Settings…" item.
-pub const MENU_SETTINGS: &str = "settings";
 /// Menu id of the "Reload config" item.
 pub const MENU_RELOAD: &str = "reload";
 /// Menu id of the "Open config folder" item.
@@ -116,7 +113,6 @@ impl ActionMap {
         for (id, action) in [
             (MENU_STOP_ALL, Action::StopAll),
             (MENU_TOGGLE_MIC, Action::ToggleMic),
-            (MENU_SETTINGS, Action::OpenSettings),
             (MENU_RELOAD, Action::Reload),
             (MENU_OPEN_CONFIG, Action::OpenConfigFolder),
             (MENU_QUIT, Action::Quit),
@@ -311,10 +307,11 @@ fn apply_mic(control: &mut impl AudioControl, mic: &MicConfig, capture: bool) {
 /// The tray's "Mic to call" toggle.
 ///
 /// Flips `[mic] enabled` on `board`, saves it to the config file at `path`
-/// and applies the mic path. A save that fails (or no known config file) is
-/// logged, and the change still applies until the app quits. `capture`
-/// decides the capture flag from the flipped `[mic]` config. Returns whether
-/// the mic is now enabled.
+/// through [`edit_config`] and applies the mic path. A successful save takes
+/// the whole `[mic]` table from the committed file. A save that fails (or no
+/// known config file) is logged, and the flip still applies until the app
+/// quits. `capture` decides the capture flag from the new `[mic]` config.
+/// Returns whether the mic is now enabled.
 pub fn toggle_mic(
     control: &mut impl AudioControl,
     board: &mut Soundboard,
@@ -324,11 +321,18 @@ pub fn toggle_mic(
     let enabled = !board.map.mic.enabled;
     board.map.mic.enabled = enabled;
     match path {
-        Some(path) => {
-            if let Err(err) = config::set_mic_enabled(path, enabled) {
+        Some(path) => match edit_config(path, ConfigEdit::SetMicEnabled(enabled)) {
+            Ok(committed) => {
+                let mut warnings = Vec::new();
+                board.map.mic = hotkeys::resolve_mic(&committed.raw.mic, &mut warnings);
+                for warning in &warnings {
+                    tracing::warn!("{warning}");
+                }
+            }
+            Err(err) => {
                 tracing::warn!("{err:#}; the mic setting applies until the app quits");
             }
-        }
+        },
         None => tracing::warn!(
             "the config file location is unknown; the mic setting applies until the app quits"
         ),
@@ -740,7 +744,7 @@ mod tests {
     fn fixed_menu_items_map_to_actions() {
         let map = sample_map();
         assert_eq!(map.for_menu_id(MENU_STOP_ALL), Some(Action::StopAll));
-        assert_eq!(map.for_menu_id(MENU_SETTINGS), Some(Action::OpenSettings));
+        assert_eq!(map.for_menu_id("settings"), None);
         assert_eq!(map.for_menu_id(MENU_RELOAD), Some(Action::Reload));
         assert_eq!(
             map.for_menu_id(MENU_OPEN_CONFIG),
@@ -1515,6 +1519,36 @@ mod tests {
         assert!(toggle_mic(&mut fake, &mut board, None, |_| true));
         assert_eq!(fake.mics.len(), 2);
         assert!(fake.mics[1].is_some());
+    }
+
+    #[test]
+    fn toggle_mic_takes_the_mic_table_from_the_committed_file() {
+        let dir = TempDir::new("actions-toggle-committed");
+        let path = write_config(&dir, MIC_CONFIG);
+        let mut board = load_board(&path).unwrap();
+        // The file's device changed by hand since the board was loaded.
+        fs::write(&path, MIC_CONFIG.replace("\"Cable\"", "\"Other cable\"")).unwrap();
+        let mut fake = FakeAudio::new();
+
+        assert!(toggle_mic(&mut fake, &mut board, Some(&path), |_| true));
+        assert!(board.map().mic().enabled);
+        assert_eq!(board.map().mic().virtual_device, "Other cable");
+        assert_eq!(fake.mics[0].as_ref().unwrap().device_match, "Other cable");
+    }
+
+    #[test]
+    fn toggle_mic_refuses_to_save_a_file_with_a_wrong_field_type() {
+        let dir = TempDir::new("actions-toggle-wrong-type");
+        let text = "master_gain = \"loud\"\n[mic]\nenabled = false\n";
+        let path = write_config(&dir, text);
+        let mut board = startup_board(Some(&path)).unwrap();
+        let mut fake = FakeAudio::new();
+
+        // Refused, bytes unchanged; the flip still applies until the app quits.
+        assert!(toggle_mic(&mut fake, &mut board, Some(&path), |_| true));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert!(board.map().mic().enabled);
+        assert!(fake.mics[0].is_some());
     }
 
     #[test]

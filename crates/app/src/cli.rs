@@ -4,7 +4,7 @@
 //! sound headlessly and exits; `FILE` is a path or `builtin:<name>`, and
 //! without it `play` plays the built-in Rimshot.
 //! `mic-check` reports whether the virtual microphone can work, without
-//! opening a stream. `settings` opens the settings window.
+//! opening a stream.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -47,9 +47,6 @@ pub enum Command {
     /// and the microphone permission. Opens no stream and plays nothing;
     /// exits non-zero when the virtual mic cannot work.
     MicCheck,
-    /// Open the settings window: the virtual mic status and the sounds with
-    /// their hotkeys. The tray's "Settings…" item runs this.
-    Settings,
 }
 
 /// How often `play` checks whether playback has finished.
@@ -654,14 +651,9 @@ mod tests {
     }
 
     #[test]
-    fn settings_subcommand() {
-        let cli = Cli::try_parse_from(["sound-babound", "settings"]).unwrap();
-        assert_eq!(cli.command, Some(Command::Settings));
-    }
-
-    #[test]
-    fn settings_takes_no_arguments() {
-        assert!(Cli::try_parse_from(["sound-babound", "settings", "extra"]).is_err());
+    fn there_is_no_settings_subcommand() {
+        let err = Cli::try_parse_from(["sound-babound", "settings"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }
 
     #[test]

@@ -13,24 +13,35 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::{
     VirtualMic, attach_parent_console, create_virtual_mic, default_virtual_device,
-    default_virtual_device_preference, global_hotkeys_supported, hotkey_keys,
-    virtual_device_missing_hint, virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
+    default_virtual_device_preference, global_hotkeys_supported, virtual_device_missing_hint,
+    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
-    attach_parent_console, default_virtual_device, default_virtual_device_preference, hotkey_keys,
+    attach_parent_console, default_virtual_device, default_virtual_device_preference,
     microphone_access, prepare_event_loop, virtual_device_missing_hint, virtual_input_exclusions,
     virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{
-    attach_parent_console, default_virtual_device, default_virtual_device_preference, hotkey_keys,
+    attach_parent_console, default_virtual_device, default_virtual_device_preference,
     virtual_device_missing_hint, virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
 };
+// Only the window's hotkey field reads it.
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)] // wired in task 12
+pub use linux::hotkey_keys;
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)] // wired in task 12
+pub use macos::hotkey_keys;
+#[cfg(target_os = "windows")]
+#[allow(unused_imports)] // wired in task 12
+pub use windows::hotkey_keys;
 
 /// Fallback for every other OS: global-hotkey has no backend there, so the
 /// choice only shapes what the window records.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[allow(dead_code)] // wired in task 12
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
 }
@@ -98,7 +109,8 @@ pub fn create_virtual_mic() -> anyhow::Result<Option<VirtualMic>> {
 }
 
 /// Which key a global hotkey matches, which decides which of egui's two
-/// key names the settings window records.
+/// key names the main window records.
+#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyKeys {
     /// The hotkey is a key position, named as on a US layout (macOS: a

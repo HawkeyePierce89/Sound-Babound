@@ -71,6 +71,7 @@ pub fn virtual_device_missing_hint() -> &'static str {
 
 /// Which key a hotkey names: global-hotkey registers a Windows hotkey by virtual key (`VK_A`), which
 /// follows the keyboard layout: it fires on the key that types A.
+#[allow(dead_code)] // wired in task 12
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
 }

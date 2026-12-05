@@ -1,7 +1,7 @@
 //! TOML configuration: raw serde model, default template, path resolution,
 //! the validated [`ResolvedConfig`] produced by [`crate::hotkeys::resolve`],
-//! and the comment-preserving [`update_config`] editor with its
-//! [`set_mic_enabled`] writer.
+//! and the comment-preserving [`update_config`] editing sequence that
+//! [`crate::config_edit::edit_config`] runs every edit through.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use babound_engine::{LoadError, Sound};
 use global_hotkey::hotkey::HotKey;
 use serde::Deserialize;
-use toml_edit::{DocumentMut, Item, Value};
+use toml_edit::{DocumentMut, Value};
 
+use crate::config_edit::Committed;
 use crate::platform;
 
 /// Prefix shared by all built-in sound paths.
@@ -462,33 +463,45 @@ impl Default for MicConfig {
     }
 }
 
-/// Edits the config file at `path` in place: reads it, parses it into a
-/// [`DocumentMut`], runs `edit` on the document and replaces the file with
-/// the result atomically (a temp file in the same folder, then a rename), so
-/// a crash leaves either the old or the new file. A symlink is written
-/// through to the file it points at. Every key, comment and blank line that
-/// `edit` leaves alone is kept. A file that is not valid TOML, or an `edit`
-/// that fails, leaves the file untouched and is reported as an error naming
-/// the path.
+/// Edits the config file at `path` in place: reads it, parses it as a typed
+/// [`RawConfig`] and as a [`DocumentMut`], runs `edit` on the document (with
+/// the typed config to check against) and replaces the file with the result
+/// atomically (a temp file in the same folder, then a rename), so a crash
+/// leaves either the old or the new file. A symlink is written through to
+/// the file it points at. Every key, comment and blank line that `edit`
+/// leaves alone is kept. A file that does not parse as a config (bad TOML or
+/// a wrong field type), an `edit` that fails, or a result that would not
+/// parse, leaves the file untouched and is reported as an error naming the
+/// path. Returns the new text and its typed config.
 ///
 /// The whole read, edit and write runs under an exclusive lock on a lock
-/// file next to the config (see [`lock_config`]), so two editors (the tray
-/// toggling `[mic] enabled` and the settings window saving its sounds) never
+/// file next to the config (see [`lock_config`]), so two editors (say, the
+/// tray toggling `[mic] enabled` and another process editing a sound) never
 /// both edit the same version and lose one change: the second one reads the
 /// file the first one wrote.
-pub fn update_config(path: &Path, edit: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
+pub fn update_config(
+    path: &Path,
+    edit: impl FnOnce(&mut DocumentMut, &RawConfig) -> Result<()>,
+) -> Result<Committed> {
     // Write through a symlink to the file it points at.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let failed = || format!("failed to update config {}", path.display());
     let _lock =
         lock_config(&path).with_context(|| format!("failed to lock config {}", path.display()))?;
     let text = fs::read_to_string(&path)
         .with_context(|| format!("failed to read config {}", path.display()))?;
+    let raw = parse(&text).with_context(failed)?;
     let mut doc: DocumentMut = text
         .parse()
         .map_err(|err| anyhow!("invalid config: {err}"))
-        .with_context(|| format!("failed to update config {}", path.display()))?;
-    edit(&mut doc).with_context(|| format!("failed to update config {}", path.display()))?;
-    write_atomically(&path, &doc.to_string())
+        .with_context(failed)?;
+    edit(&mut doc, &raw).with_context(failed)?;
+    let text = doc.to_string();
+    let raw = parse(&text)
+        .context("the edit would leave an invalid config")
+        .with_context(failed)?;
+    write_atomically(&path, &text)?;
+    Ok(Committed { text, raw })
 }
 
 /// How long [`update_config`] waits for another editor's lock. An edit holds
@@ -539,31 +552,6 @@ fn lock_name(name: &OsStr) -> OsString {
     lock.push(name);
     lock.push(".lock");
     lock
-}
-
-/// Sets `[mic] enabled` in the config file at `path`, creating the table if
-/// it is missing, through [`update_config`].
-pub fn set_mic_enabled(path: &Path, enabled: bool) -> Result<()> {
-    update_config(path, |doc| set_enabled(doc, enabled))
-}
-
-/// Sets `[mic] enabled` to `enabled` in `doc`.
-fn set_enabled(doc: &mut DocumentMut, enabled: bool) -> Result<()> {
-    let mic = doc.entry("mic").or_insert_with(toml_edit::table);
-    if let Some(table) = mic.as_table_mut() {
-        // A table only implied by `[mic.x]` headers would not print its keys.
-        table.set_implicit(false);
-    }
-    let Some(mic) = mic.as_table_like_mut() else {
-        bail!("`mic` is not a table");
-    };
-    match mic.get_mut("enabled").and_then(Item::as_value_mut) {
-        Some(value) => replace_value(value, Value::from(enabled)),
-        None => {
-            mic.insert("enabled", toml_edit::value(enabled));
-        }
-    }
-    Ok(())
 }
 
 /// Replaces `value` with `new`, keeping its spacing and any trailing comment
@@ -643,7 +631,13 @@ fn create_temp(candidates: impl IntoIterator<Item = PathBuf>) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_edit::ConfigEdit;
     use crate::test_support::TempDir;
+
+    /// Sets `[mic] enabled` through the one edit path.
+    fn set_mic_enabled(path: &Path, enabled: bool) -> Result<()> {
+        crate::config_edit::edit_config(path, ConfigEdit::SetMicEnabled(enabled)).map(drop)
+    }
 
     fn write_config(dir: &TempDir, text: &str) -> PathBuf {
         let path = dir.path().join("config.toml");
@@ -754,91 +748,6 @@ mod tests {
     }
 
     #[test]
-    fn set_mic_enabled_flips_only_the_enabled_value_of_the_template() {
-        let dir = TempDir::new("config-mic-template");
-        let path = write_config(&dir, DEFAULT_CONFIG);
-        assert_eq!(DEFAULT_CONFIG.matches("enabled = false").count(), 1);
-
-        set_mic_enabled(&path, true).unwrap();
-        let on = fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            on,
-            DEFAULT_CONFIG.replace("enabled = false", "enabled = true")
-        );
-        assert!(parse(&on).unwrap().mic.enabled);
-
-        set_mic_enabled(&path, false).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
-        // No temp file is left behind, only the edit lock.
-        assert_eq!(files_in(&dir), [".config.toml.lock", "config.toml"]);
-    }
-
-    #[test]
-    fn set_mic_enabled_keeps_a_trailing_comment_and_other_mic_keys() {
-        let dir = TempDir::new("config-mic-comment");
-        let path = write_config(
-            &dir,
-            "[mic]\nenabled = false # off for now\nmic_gain = 0.5 # quiet\n",
-        );
-        set_mic_enabled(&path, true).unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "[mic]\nenabled = true # off for now\nmic_gain = 0.5 # quiet\n"
-        );
-    }
-
-    #[test]
-    fn set_mic_enabled_adds_the_table_and_keeps_everything_else() {
-        let dir = TempDir::new("config-mic-add");
-        let text = "# My sounds.\nmaster_gain = 0.5 # a bit quieter\n\n\
-                    # The horn.\n[[sound]]\nname = \"horn\"\npath = \"horn.wav\"\n";
-        let path = write_config(&dir, text);
-        set_mic_enabled(&path, true).unwrap();
-        let updated = fs::read_to_string(&path).unwrap();
-        assert!(updated.starts_with(text), "{updated}");
-        let raw = parse(&updated).unwrap();
-        assert!(raw.mic.enabled);
-        assert_eq!(raw.master_gain, 0.5);
-        assert_eq!(raw.sounds.len(), 1);
-        assert_eq!(raw.sounds[0].name, "horn");
-
-        // A [mic] table without `enabled` gets the key.
-        let path = write_config(&dir, "[mic]\nmic_gain = 0.5\n");
-        set_mic_enabled(&path, true).unwrap();
-        let raw = parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(raw.mic.enabled);
-        assert_eq!(raw.mic.mic_gain, 0.5);
-    }
-
-    #[test]
-    fn set_mic_enabled_handles_inline_and_implicit_tables() {
-        let dir = TempDir::new("config-mic-inline");
-        let path = write_config(&dir, "mic = { enabled = false, mic_gain = 0.5 }\n");
-        set_mic_enabled(&path, true).unwrap();
-        let raw = parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(raw.mic.enabled);
-        assert_eq!(raw.mic.mic_gain, 0.5);
-
-        let path = write_config(&dir, "[mic.extra]\nx = 1\n");
-        set_mic_enabled(&path, true).unwrap();
-        let raw = parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(raw.mic.enabled);
-    }
-
-    #[test]
-    fn set_mic_enabled_fails_cleanly_on_a_malformed_file() {
-        let dir = TempDir::new("config-mic-malformed");
-        for text in ["master_gain = [\n", "mic = 5\n"] {
-            let path = write_config(&dir, text);
-            let err = set_mic_enabled(&path, true).unwrap_err();
-            let msg = format!("{err:#}");
-            assert!(msg.contains("config.toml"), "{msg}");
-            assert_eq!(fs::read_to_string(&path).unwrap(), text);
-            assert_eq!(files_in(&dir), [".config.toml.lock", "config.toml"]);
-        }
-    }
-
-    #[test]
     fn temp_names_differ_per_process_and_save() {
         let name = OsStr::new("config.toml");
         assert_eq!(temp_name(name, 7, 3), ".config.toml.7.3.tmp");
@@ -899,7 +808,7 @@ mod tests {
                 let path = path.clone();
                 std::thread::spawn(move || {
                     for _ in 0..10 {
-                        update_config(&path, |doc| {
+                        update_config(&path, |doc, _| {
                             let count = doc["count"].as_integer().unwrap_or(0);
                             // Widen the window between the read and the write.
                             std::thread::sleep(Duration::from_millis(2));
@@ -968,41 +877,6 @@ mod tests {
             files_in(&dir),
             [".config.toml.lock", ".config.toml.tmp", "config.toml"]
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn set_mic_enabled_writes_through_a_symlink_and_keeps_the_mode() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let dir = TempDir::new("config-mic-symlink");
-        let target = dir.path().join("real.toml");
-        fs::write(&target, "master_gain = 0.5\n").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-        let link = dir.path().join("config.toml");
-        symlink(&target, &link).unwrap();
-
-        set_mic_enabled(&link, true).unwrap();
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        let raw = parse(&fs::read_to_string(&target).unwrap()).unwrap();
-        assert!(raw.mic.enabled);
-        assert_eq!(raw.master_gain, 0.5);
-        let mode = fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[test]
-    fn set_mic_enabled_on_a_missing_file_names_the_path() {
-        let dir = TempDir::new("config-mic-missing");
-        let path = dir.path().join("missing.toml");
-        let err = set_mic_enabled(&path, true).unwrap_err();
-        assert!(format!("{err:#}").contains("missing.toml"), "{err:#}");
-        assert!(!path.exists());
     }
 
     #[test]

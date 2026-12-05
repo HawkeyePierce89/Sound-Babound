@@ -3,19 +3,20 @@
 mod actions;
 mod cli;
 mod config;
+mod config_edit;
 mod hotkeys;
 mod icon;
 mod logging;
 mod mic_report;
 mod paths;
 mod platform;
-mod settings;
-mod settings_process;
 mod sound_list;
 #[cfg(test)]
 mod test_support;
 mod tray_app;
 mod virtual_mic;
+#[allow(dead_code)] // wired in task 12
+mod window;
 
 use std::process::ExitCode;
 
@@ -39,6 +40,5 @@ fn main() -> anyhow::Result<ExitCode> {
             cli::run_play(file, output_only).map(|()| ExitCode::SUCCESS)
         }
         Some(Command::MicCheck) => cli::run_mic_check(),
-        Some(Command::Settings) => Ok(settings::run()),
     }
 }

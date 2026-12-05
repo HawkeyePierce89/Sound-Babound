@@ -83,6 +83,7 @@ fn access_of(permission: AVAudioApplicationRecordPermission) -> MicrophoneAccess
 
 /// Which key a hotkey names: global-hotkey registers a macOS hotkey by virtual key code, which is a
 /// key position (`KeyA` is the key where a US layout has A).
+#[allow(dead_code)] // wired in task 12
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Position
 }
