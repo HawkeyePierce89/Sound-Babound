@@ -269,6 +269,12 @@ pub fn instance_endpoint() -> anyhow::Result<(std::path::PathBuf, InstanceTransp
     ))
 }
 
+/// The app creates its own virtual device on Linux, so its presence is
+/// never looked up.
+pub fn detects_virtual_device() -> bool {
+    false
+}
+
 /// The activation token the desktop gave this launch, which a second launch
 /// forwards so the owner may raise its window.
 pub fn launch_activation_token() -> Option<String> {

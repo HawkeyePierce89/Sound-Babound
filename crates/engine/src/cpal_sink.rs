@@ -102,6 +102,12 @@ impl CpalOutputFactory {
         }
     }
 
+    /// The display name of the device a build would use now, without
+    /// building a stream (the virtual device's presence).
+    pub fn find(&self) -> Result<String, BuildError> {
+        self.resolve().map(|device| device_name(&device))
+    }
+
     /// Resolve the device and its default config without building a stream,
     /// for `mic-check`.
     pub fn probe(&self) -> Result<StreamInfo, BuildError> {

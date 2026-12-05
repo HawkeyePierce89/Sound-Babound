@@ -116,20 +116,22 @@ impl HotkeyRegistry {
 pub fn resolve_mic(raw: &RawMic, warnings: &mut Vec<String>) -> MicConfig {
     let default_device = platform::default_virtual_device();
     let default_prefer = || platform::default_virtual_device_preference().map(str::to_owned);
-    let (virtual_device, device_prefer) = match raw.virtual_device.as_deref().map(str::trim) {
-        None => (default_device.to_string(), default_prefer()),
-        Some("") => {
-            warnings.push(format!(
-                "mic.virtual_device is empty, using the default {default_device:?}"
-            ));
-            (default_device.to_string(), default_prefer())
-        }
-        Some(pattern) => (pattern.to_string(), None),
-    };
+    let (virtual_device, device_prefer, device_explicit) =
+        match raw.virtual_device.as_deref().map(str::trim) {
+            None => (default_device.to_string(), default_prefer(), false),
+            Some("") => {
+                warnings.push(format!(
+                    "mic.virtual_device is empty, using the default {default_device:?}"
+                ));
+                (default_device.to_string(), default_prefer(), false)
+            }
+            Some(pattern) => (pattern.to_string(), None, true),
+        };
     MicConfig {
         enabled: raw.enabled,
         virtual_device,
         device_prefer,
+        device_explicit,
         sound_gain: clamp_gain(raw.sound_gain, "mic.sound_gain", warnings),
         mic_gain: clamp_gain(raw.mic_gain, "mic.mic_gain", warnings),
     }
@@ -542,6 +544,7 @@ mod tests {
                 enabled: false,
                 virtual_device: platform::default_virtual_device().to_string(),
                 device_prefer: platform::default_virtual_device_preference().map(str::to_owned),
+                device_explicit: false,
                 sound_gain: 1.0,
                 mic_gain: 1.0,
             }
@@ -564,6 +567,7 @@ mod tests {
                 enabled: true,
                 virtual_device: "My Cable".into(),
                 device_prefer: None,
+                device_explicit: true,
                 sound_gain: 0.5,
                 mic_gain: 2.0,
             }
@@ -616,6 +620,48 @@ mod tests {
             let set = resolve_mic(&raw, &mut Vec::new());
             assert_eq!(set.device_prefer, None, "{pattern:?}");
         }
+    }
+
+    #[test]
+    fn only_a_pattern_the_file_sets_is_explicit() {
+        let missing = resolve_mic(&RawMic::default(), &mut Vec::new());
+        assert!(!missing.device_explicit);
+        assert!(!missing.target().explicit);
+        for blank in ["", "  "] {
+            let raw = RawMic {
+                virtual_device: Some(blank.into()),
+                ..RawMic::default()
+            };
+            assert!(
+                !resolve_mic(&raw, &mut Vec::new()).device_explicit,
+                "{blank:?}"
+            );
+        }
+        // The default pattern spelled out in the file is explicit too.
+        for pattern in ["My Cable", platform::default_virtual_device()] {
+            let raw = RawMic {
+                virtual_device: Some(format!(" {pattern} ")),
+                ..RawMic::default()
+            };
+            let set = resolve_mic(&raw, &mut Vec::new());
+            assert_eq!(
+                set.target(),
+                crate::config::DeviceTarget {
+                    pattern: pattern.to_string(),
+                    prefer: None,
+                    explicit: true,
+                },
+                "{pattern:?}"
+            );
+        }
+        assert_eq!(
+            missing.target(),
+            crate::config::DeviceTarget {
+                pattern: platform::default_virtual_device().to_string(),
+                prefer: platform::default_virtual_device_preference().map(str::to_owned),
+                explicit: false,
+            }
+        );
     }
 
     #[test]

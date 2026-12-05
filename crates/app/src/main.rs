@@ -15,6 +15,7 @@ mod logging;
 mod mic_report;
 mod paths;
 mod platform;
+mod presence;
 mod sound_list;
 #[cfg(test)]
 mod test_support;

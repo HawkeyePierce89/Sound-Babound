@@ -5,7 +5,8 @@
 //! presses, the virtual mic worker's replies, show requests from later
 //! launches, the capture's ack, the file picker's result, the report probes,
 //! audition exits and egui's repaint requests are forwarded into it as
-//! [`UserEvent`]s through an [`EventLoopProxy`]. What they do is decided by
+//! [`UserEvent`]s through an [`EventLoopProxy`], and so are the virtual
+//! device's presence lookups. What they do is decided by
 //! [`actions`], the [`Controller`], [`WithVirtualMic`], the window's
 //! [`WindowView`] and the pure [`lifecycle`](crate::lifecycle) decisions.
 //!
@@ -40,6 +41,7 @@ use crate::lifecycle::{
     WindowState, close_decision, open_ops,
 };
 use crate::mic_report::{self, ProbeResult, ProbeWorker};
+use crate::presence::{Presence, PresenceResult, PresenceTracker, PresenceWorker};
 use crate::tray::{TrayHost, TrayModel, tray_mic_status};
 use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
 use crate::window::audition::{Auditions, ExitReport, ProcessAudition};
@@ -82,6 +84,8 @@ pub enum UserEvent {
     PickerResult(PickerResult),
     /// A report probe came back (boxed: the report is large).
     ProbeResult(Box<ProbeResult>),
+    /// A virtual device presence lookup came back.
+    Presence(PresenceResult),
     /// An audition child exited: its report waits on the exits channel.
     AuditionExited,
     /// egui asked for a frame after `delay`.
@@ -144,6 +148,11 @@ pub fn run() -> Result<()> {
         let _ = probe_proxy.send_event(UserEvent::ProbeResult(Box::new(result)));
     })
     .context("could not start the mic report thread")?;
+    let presence_proxy = proxy.clone();
+    let presence_worker = PresenceWorker::spawn(babound_engine::find_mic_sink, move |result| {
+        let _ = presence_proxy.send_event(UserEvent::Presence(result));
+    })
+    .context("could not start the presence thread")?;
     let (exits, audition_exits) = mpsc::channel();
     let exit_proxy = Mutex::new(proxy.clone());
     let auditions = Auditions::new(ProcessAudition::new(
@@ -168,11 +177,14 @@ pub fn run() -> Result<()> {
         controller,
         proxy,
         probes,
+        presence: PresenceTracker::new(platform::detects_virtual_device()),
+        presence_worker,
         tray: None,
         mic_label: String::new(),
         last_mic_status: MicStatus::Off,
         tray_dirty: false,
     };
+    shell.sync_presence_target();
     shell.last_mic_status = shell.mic_status();
     shell.mic_label = shell.current_mic_label();
     let view = WindowView::new(&shell.host(None), auditions, ViewPlatform::current());
@@ -309,13 +321,18 @@ fn window_attributes(token: Option<&str>) -> WindowAttributes {
 }
 
 /// The part of the app the window's view talks to (through [`Host`]) and
-/// the tray reads: the controller, the loop proxy, the probe worker and the
-/// tray.
+/// the tray reads: the controller, the loop proxy, the probe worker, the
+/// virtual device's presence and the tray.
 struct Shell {
     /// The committed config, the audio (taken on quit) and the hotkeys.
     controller: Controller<AppAudio>,
     proxy: EventLoopProxy<UserEvent>,
     probes: ProbeWorker,
+    /// Whether the virtual device the committed `[mic]` table names is
+    /// there, looked up whether the mic is on or off and the window shown
+    /// or hidden.
+    presence: PresenceTracker,
+    presence_worker: PresenceWorker,
     /// The tray icon; `None` before `resumed`, after quit, or when it could
     /// not be created.
     tray: Option<Box<dyn TrayHost>>,
@@ -353,7 +370,55 @@ impl Shell {
         if let Err(err) = self.controller.toggle_mic() {
             tracing::error!("{err:#}; the mic setting is unchanged");
         }
+        self.sync_presence_target();
         self.refresh_mic_status();
+    }
+
+    /// Looks up the virtual device the committed `[mic]` table names (at
+    /// start, after every edit and after every reload). The same device
+    /// changes nothing; another one is unknown until its first answer.
+    fn sync_presence_target(&mut self) {
+        let target = self.controller.map().mic().target();
+        self.presence.set_target(target);
+    }
+
+    /// Asks for a presence lookup when one is due. Returns the tracker's
+    /// next deadline and whether the presence changed (a lookup that hangs
+    /// turns it unknown).
+    fn poll_presence(&mut self, now: Instant) -> (Option<Instant>, bool) {
+        let before = self.presence.state();
+        if let Some(request) = self.presence.poll(now)
+            && !self.presence_worker.request(request)
+        {
+            tracing::warn!("the presence thread is gone; the virtual device is not looked up");
+        }
+        let changed = self.presence_changed(before);
+        (self.presence.next_due(now), changed)
+    }
+
+    /// Takes a presence lookup's answer; returns whether the presence
+    /// changed.
+    fn on_presence(&mut self, result: PresenceResult) -> bool {
+        let before = self.presence.state();
+        let taken =
+            self.presence
+                .finished(result.id, result.generation, &result.result, Instant::now());
+        if taken && let Err(err) = &result.result {
+            tracing::debug!("the virtual device lookup failed: {err}");
+        }
+        self.presence_changed(before)
+    }
+
+    /// Whether the presence differs from `before`; a change is logged and
+    /// refreshes the tray.
+    fn presence_changed(&mut self, before: Presence) -> bool {
+        let now = self.presence.state();
+        if now == before {
+            return false;
+        }
+        tracing::debug!(?before, ?now, "virtual device presence changed");
+        self.refresh_tray();
+        true
     }
 
     /// Re-reads the config and swaps hotkeys, menu and sounds. On any error
@@ -376,6 +441,7 @@ impl Shell {
         // Also after a failure: a file that no longer loads disables the
         // mic toggle.
         self.tray_dirty = true;
+        self.sync_presence_target();
         result
     }
 
@@ -505,6 +571,7 @@ impl WindowHost for Host<'_> {
         let result = self.shell.controller.edit(edit);
         if result.is_ok() {
             self.shell.tray_dirty = true;
+            self.shell.sync_presence_target();
         }
         result
     }
@@ -856,6 +923,11 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_redraw();
                 }
             }
+            UserEvent::Presence(result) => {
+                if self.shell.on_presence(result) {
+                    self.request_redraw();
+                }
+            }
             UserEvent::AuditionExited => {
                 self.drain_audition_exits();
                 self.request_redraw();
@@ -914,7 +986,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let now = Instant::now();
         let (mut next, changed) = self.shell.poll(&mut self.next_mic_poll, now);
-        if changed {
+        let (presence, presence_changed) = self.shell.poll_presence(now);
+        next = earliest(next, presence);
+        if changed || presence_changed {
             self.request_redraw();
         }
         if self.painter.is_some() {
@@ -1158,6 +1232,110 @@ mod tests {
             assert_eq!(map.for_menu_id(id.as_ref()), Some(Action::Play(item.id)));
         }
         assert_eq!(map.for_menu_id("sound-999999"), None);
+    }
+
+    /// Runs the loop's deadlines with a fake clock: the mic poll
+    /// (`mic_on`), the presence tracker, the report panel's probes while the
+    /// window is shown, and a fake worker that answers each lookup 100 ms
+    /// later from `device_at`. Returns `(time, presence)` at every wake-up.
+    /// Every wake-up's deadline is never later than the presence's due
+    /// time.
+    fn run_loop(
+        mic_on: bool,
+        window_shown: bool,
+        device_at: impl Fn(Instant) -> bool,
+        start: Instant,
+        until: Instant,
+    ) -> Vec<(Instant, Presence)> {
+        use crate::config::MicConfig;
+        use crate::mic_report::ReportRefresher;
+        use crate::presence::PresenceRequest;
+
+        const ANSWER: Duration = Duration::from_millis(100);
+        let mut tracker = PresenceTracker::new(true);
+        tracker.set_target(MicConfig::default().target());
+        let mut report = ReportRefresher::new();
+        if window_shown {
+            report.show();
+        }
+        let mut next_mic_poll = None;
+        let mut pending: Option<(PresenceRequest, Instant)> = None;
+        let mut seen = Vec::new();
+        let mut now = start;
+        while now < until {
+            // The worker's answer, delivered as a loop event.
+            if let Some((request, _)) = pending.take_if(|(_, at)| *at <= now) {
+                let result = Ok(device_at(now).then(|| "CABLE Input".to_string()));
+                tracker.finished(request.id, request.generation, &result, now);
+            }
+            // `about_to_wait`.
+            let (_, mic_next) = mic_poll(mic_on, next_mic_poll, now);
+            next_mic_poll = mic_next;
+            if let Some(request) = tracker.poll(now) {
+                pending = Some((request, now + ANSWER));
+            }
+            let presence_due = tracker.next_due(now);
+            let mut next = earliest(mic_next, presence_due);
+            if window_shown {
+                if let Some(id) = report.poll(now) {
+                    report.finished(id, now);
+                }
+                next = earliest(next, report.next_due(now));
+            }
+            if let Some(due) = presence_due {
+                assert!(next.is_some_and(|next| next <= due), "{next:?} > {due:?}");
+            }
+            seen.push((now, tracker.state()));
+            // Asleep until the deadline or the worker's answer.
+            let wake = earliest(next, pending.as_ref().map(|(_, at)| *at));
+            now = wake.expect("the loop always has a wake-up").max(now);
+        }
+        seen
+    }
+
+    /// When the presence first reads `state` at or after `from`.
+    fn first_seen(seen: &[(Instant, Presence)], from: Instant, state: Presence) -> Instant {
+        seen.iter()
+            .find(|(at, seen)| *at >= from && *seen == state)
+            .map(|(at, _)| *at)
+            .unwrap_or_else(|| panic!("{state:?} never seen after {from:?}"))
+    }
+
+    #[test]
+    fn presence_changes_show_within_five_seconds_whatever_the_mic_and_window() {
+        let limit = Duration::from_secs(5);
+        for mic_on in [false, true] {
+            for window_shown in [false, true] {
+                let start = Instant::now();
+                let appears = start + Duration::from_millis(3_250);
+                let disappears = start + Duration::from_millis(17_700);
+                let device_at = |at: Instant| at >= appears && at < disappears;
+                let seen = run_loop(
+                    mic_on,
+                    window_shown,
+                    device_at,
+                    start,
+                    start + Duration::from_secs(30),
+                );
+                let case = format!("mic on {mic_on}, window shown {window_shown}");
+                assert!(
+                    first_seen(&seen, start, Presence::Absent) < appears,
+                    "{case}"
+                );
+                let present = first_seen(&seen, appears, Presence::Present);
+                assert!(
+                    present - appears <= limit,
+                    "{case}: {:?}",
+                    present - appears
+                );
+                let absent = first_seen(&seen, disappears, Presence::Absent);
+                assert!(
+                    absent - disappears <= limit,
+                    "{case}: {:?}",
+                    absent - disappears
+                );
+            }
+        }
     }
 
     #[test]

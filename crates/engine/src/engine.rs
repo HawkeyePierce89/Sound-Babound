@@ -241,6 +241,26 @@ pub fn probe_mic(settings: &MicSettings) -> MicProbe {
     }
 }
 
+/// The display name of the output device the mic sink would open for
+/// `pattern` (preferring one `prefer` names too, see [`MicSettings`]), or
+/// `None` when no output device matches. It opens no stream and does not
+/// touch the capture; it reads only the output list of the mic host. Other
+/// failures (no host, the backend's error) stay errors.
+pub fn find_mic_sink(pattern: &str, prefer: Option<&str>) -> Result<Option<String>, BuildError> {
+    found(CpalOutputFactory::mic_sink(pattern, prefer.map(str::to_owned)).find())
+}
+
+/// A mic sink lookup as presence: a device name is found, no matching
+/// device ([`BuildError::DeviceNotFound`]) is `None`, any other error stays.
+/// Pure.
+fn found(result: Result<String, BuildError>) -> Result<Option<String>, BuildError> {
+    match result {
+        Ok(name) => Ok(Some(name)),
+        Err(BuildError::DeviceNotFound(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Push `command` onto one path's queue. A rejected command (and the sound
 /// it holds) is dropped here, on the caller's thread, never on the realtime
 /// thread.
@@ -714,6 +734,26 @@ mod tests {
     use crate::{BuildError, DeviceEvent};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_missing_mic_sink_is_absent_and_other_failures_stay_errors() {
+        assert_eq!(
+            found(Ok("CABLE Input".into())).unwrap(),
+            Some("CABLE Input".into())
+        );
+        assert_eq!(
+            found(Err(BuildError::DeviceNotFound("Cable".into()))).unwrap(),
+            None
+        );
+        assert!(matches!(
+            found(Err(BuildError::NoDevice)),
+            Err(BuildError::NoDevice)
+        ));
+        assert!(matches!(
+            found(Err(BuildError::Backend("server gone".into()))),
+            Err(BuildError::Backend(_))
+        ));
+    }
 
     const _: () = {
         const fn assert_send_sync<T: Send + Sync>() {}

@@ -668,6 +668,7 @@ mod tests {
             enabled: true,
             virtual_device: device.into(),
             device_prefer: None,
+            device_explicit: true,
             sound_gain: 0.5,
             mic_gain: 2.0,
         }

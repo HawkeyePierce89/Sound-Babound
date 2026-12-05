@@ -440,6 +440,9 @@ pub struct MicConfig {
     /// (missing or blank in the file), `None` for a pattern the user set,
     /// which keeps first-match semantics.
     pub device_prefer: Option<String>,
+    /// Whether the file sets a non-blank `virtual_device`, even one that
+    /// spells the platform default.
+    pub device_explicit: bool,
     /// Clamped to [`crate::hotkeys::MIN_GAIN`, `crate::hotkeys::MAX_GAIN`].
     pub sound_gain: f32,
     /// Clamped to [`crate::hotkeys::MIN_GAIN`, `crate::hotkeys::MAX_GAIN`].
@@ -453,10 +456,36 @@ impl Default for MicConfig {
             enabled: false,
             virtual_device: platform::default_virtual_device().to_string(),
             device_prefer: platform::default_virtual_device_preference().map(str::to_owned),
+            device_explicit: false,
             sound_gain: default_gain(),
             mic_gain: default_gain(),
         }
     }
+}
+
+impl MicConfig {
+    /// The virtual device this table names: what presence, the missing
+    /// device block and the install compare.
+    pub fn target(&self) -> DeviceTarget {
+        DeviceTarget {
+            pattern: self.virtual_device.clone(),
+            prefer: self.device_prefer.clone(),
+            explicit: self.device_explicit,
+        }
+    }
+}
+
+/// The virtual device the `[mic]` table names: the mic sink's pattern and
+/// preference, and whether the file set the pattern itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceTarget {
+    /// The mic sink's device pattern ([`MicConfig::virtual_device`]).
+    pub pattern: String,
+    /// Which of the matching devices to prefer
+    /// ([`MicConfig::device_prefer`]).
+    pub prefer: Option<String>,
+    /// Whether the file sets the pattern ([`MicConfig::device_explicit`]).
+    pub explicit: bool,
 }
 
 /// Edits the config file at `path` in place: reads it, parses it as a typed

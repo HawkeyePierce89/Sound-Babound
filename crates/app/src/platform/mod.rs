@@ -14,7 +14,9 @@ mod windows;
 pub mod unix_endpoint;
 
 #[cfg(target_os = "linux")]
-pub use linux::{InstanceTransport, instance_endpoint, launch_activation_token};
+pub use linux::{
+    InstanceTransport, detects_virtual_device, instance_endpoint, launch_activation_token,
+};
 #[cfg(target_os = "linux")]
 pub use linux::{
     VirtualMic, attach_parent_console, create_virtual_mic, default_virtual_device,
@@ -39,6 +41,13 @@ pub use windows::{
     hotkey_style, open_platform, start_tray, virtual_device_missing_hint, virtual_input_exclusions,
     virtual_mic_hint, virtual_mic_not_found,
 };
+
+/// Whether the app looks up the virtual device the user installs: everywhere
+/// but Linux, where the app creates its own.
+#[cfg(not(target_os = "linux"))]
+pub fn detects_virtual_device() -> bool {
+    true
+}
 
 /// The activation token a launch forwards to the running instance: only
 /// Linux desktops hand one out.
