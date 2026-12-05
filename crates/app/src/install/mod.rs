@@ -53,6 +53,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod archive;
 #[cfg(test)]
+mod embed;
+#[cfg(test)]
 pub mod fake;
 pub mod flow;
 pub mod note;

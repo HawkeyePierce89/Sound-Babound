@@ -292,12 +292,12 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 - Modify: `crates/app/src/install/mod.rs`
 - Modify: `scripts/build-windows.ps1`
 
-- [ ] `embed.rs` holds the production decision. It is included by `build.rs` through `#[path]`, as `pin.rs` is, and is `#[cfg(test)]` in the app, so it uses the test-only `pin::check`.
+- [x] `embed.rs` holds the production decision. It is included by `build.rs` through `#[path]`, as `pin.rs` is, and is `#[cfg(test)]` in the app, so it uses the test-only `pin::check`.
   - `Target { arch, os, env }` and the one `embeds(&Target)` predicate.
   - `decide(target, require, source, out_dir, pin) -> Result<Decision { generated, warning }, String>`.
   - When `require` is set and the target does not embed, it fails before reading the pack.
-- [ ] `build.rs` keeps only the env reading, the `rerun-if` lines, the watch, and the printing of the decision's warning and file.
-- [ ] Tests in `embed.rs`, with TempDir fixtures and the pin of fixture bytes:
+- [x] `build.rs` keeps only the env reading, the `rerun-if` lines, the watch, and the printing of the decision's warning and file.
+- [x] Tests in `embed.rs`, with TempDir fixtures and the pin of fixture bytes:
   - a valid pack on `x86_64`/`windows`/`msvc` copies exactly the verified bytes, and the generated text includes that file;
   - a corrupt pack fails even when optional;
   - a missing pack warns and gives `None` when optional, and fails when required;
@@ -306,14 +306,14 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
   - the predicate's OS, architecture and toolchain parts are each varied alone.
 
   The hash tests stay only in `pin.rs`.
-- [ ] `build-windows.ps1`:
+- [x] `build-windows.ps1`:
   - save the previous value of `SOUND_BABOUND_REQUIRE_VBCABLE`, or its absence;
   - set it to `1` only around `cargo build --release -p sound-babound --target x86_64-pc-windows-msvc`;
   - restore it in `finally`, on success and on failure;
   - exit with cargo's code after the `finally`.
 
   Name the output `target/x86_64-pc-windows-msvc/release/sound-babound.exe`.
-- [ ] Run `cargo test -p sound-babound` and `cargo check --workspace --target x86_64-pc-windows-msvc`. The "no VB-CABLE pack" warning is expected. Both must pass before Task 9.
+- [x] Run `cargo test -p sound-babound` and `cargo check --workspace --target x86_64-pc-windows-msvc`. The "no VB-CABLE pack" warning is expected. Both must pass before Task 9.
 
 ### Task 9: The presence test drives the production scheduling step
 
