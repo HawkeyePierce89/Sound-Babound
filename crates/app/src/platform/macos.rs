@@ -135,40 +135,42 @@ pub fn with_tray_icon(builder: TrayIconBuilder) -> anyhow::Result<TrayIconBuilde
     Ok(builder.with_icon_templated(crate::icon::tray_icon([0, 0, 0])?))
 }
 
-/// The mic sink's device when the config names none: BlackHole, matched by
-/// name, so "BlackHole 2ch" and "BlackHole 16ch" both qualify. When several
-/// are installed, [`default_virtual_device_preference`] picks the 2ch one.
+/// The mic sink's device when the config names none: "Sound-Babound Mic",
+/// the app's own loopback driver (`crates/mic-driver`), matched by name.
 pub fn default_virtual_device() -> &'static str {
-    "BlackHole"
+    "Sound-Babound Mic"
 }
 
 /// Which of the devices [`default_virtual_device`] names the mic sink
-/// prefers: "BlackHole 2ch", the one the setup hint tells the user to
-/// install and pick in the call app, over "BlackHole 16ch" or "64ch".
+/// prefers: none, since the driver makes exactly one device.
 pub fn default_virtual_device_preference() -> Option<&'static str> {
-    Some("2ch")
+    None
 }
 
-/// The inputs the capture must never open. BlackHole's input carries the
-/// same name as its output, so the pattern alone covers it.
+/// The inputs the capture must never open. A virtual cable's input carries
+/// the same name as its output, so the pattern alone covers it. The engine
+/// adds the driver's own device on top, whatever the pattern
+/// (`BUILTIN_VIRTUAL_INPUTS`).
 pub fn virtual_input_exclusions(pattern: &str) -> Vec<String> {
     vec![pattern.to_string()]
 }
 
 /// What the user does to get the virtual microphone.
 pub fn virtual_mic_hint() -> &'static str {
-    "install BlackHole 2ch, then choose \"BlackHole 2ch\" as the microphone in the call app"
+    "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), then choose \
+     \"Sound-Babound Mic\" as the microphone in the call app"
 }
 
 /// The tray status when no output matches the virtual device pattern.
 pub fn virtual_mic_not_found() -> &'static str {
-    "not found, install BlackHole"
+    "not found, install the Sound-Babound Mic driver"
 }
 
 /// What `mic-check` suggests when no output matches the virtual device
 /// pattern.
 pub fn virtual_device_missing_hint() -> &'static str {
-    "install BlackHole 2ch (or set [mic] virtual_device to the output of the virtual cable you use)"
+    "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh); BlackHole or another \
+     virtual cable still works: set [mic] virtual_device to its output"
 }
 
 /// The app's microphone permission. `AVAudioApplication` exists from
@@ -240,12 +242,27 @@ mod tests {
     }
 
     #[test]
-    fn mic_defaults_target_blackhole() {
-        assert_eq!(default_virtual_device(), "BlackHole");
-        assert_eq!(default_virtual_device_preference(), Some("2ch"));
+    fn mic_defaults_target_the_sound_babound_mic_driver() {
+        assert_eq!(default_virtual_device(), "Sound-Babound Mic");
+        assert_eq!(default_virtual_device_preference(), None);
+        assert_eq!(
+            virtual_input_exclusions("Sound-Babound Mic"),
+            ["Sound-Babound Mic"]
+        );
         assert_eq!(virtual_input_exclusions("BlackHole"), ["BlackHole"]);
-        assert!(virtual_mic_hint().contains("BlackHole"));
-        assert!(virtual_mic_not_found().contains("install BlackHole"));
+        assert!(virtual_mic_hint().contains("scripts/install-driver-macos.sh"));
+        assert!(virtual_mic_hint().contains("\"Sound-Babound Mic\" as the microphone"));
+        assert_eq!(
+            virtual_mic_not_found(),
+            "not found, install the Sound-Babound Mic driver"
+        );
+        let missing = virtual_device_missing_hint();
+        assert!(
+            missing.contains("install the Sound-Babound Mic driver"),
+            "{missing}"
+        );
+        assert!(missing.contains("BlackHole"), "{missing}");
+        assert!(missing.contains("[mic] virtual_device"), "{missing}");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/engine", "crates/app"]
+members = ["crates/engine", "crates/app", "crates/mic-driver"]
 resolver = "3"
 
 [workspace.package]
@@ -26,7 +26,13 @@ libc = "0.2"
 
 # Engine, macOS
 objc2-core-audio = { version = "0.3", default-features = false }
-objc2-core-foundation = "0.3"
+objc2-core-foundation = { version = "0.3", default-features = false }
+# Mic driver (macOS): the CoreAudio base types (ASBD, timestamps, channel layout)
+objc2-core-audio-types = { version = "0.3", default-features = false }
+# Mic driver: the model check of the ring (only under `cfg(loom)`) and the
+# link-time panic check of the realtime code (only under `cfg(no_panic_check)`)
+loom = "0.7"
+no-panic = "0.1"
 
 # Engine, Windows
 windows = { version = "0.62", features = [
