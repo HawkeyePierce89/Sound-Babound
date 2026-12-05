@@ -1,4 +1,4 @@
-//! Turns a key press in the settings window into a hotkey in the config's
+//! Turns a key press in the main window's hotkey field into a hotkey in the config's
 //! syntax. Plain Rust: the view hands over the UI library's key name and
 //! modifier flags.
 
@@ -432,6 +432,32 @@ mod tests {
             hotkey_text(ctrl_alt, "F5"),
             KeyCapture::Set("Ctrl+Alt+F5".to_owned())
         );
+    }
+
+    #[test]
+    fn any_counts_every_modifier() {
+        assert!(!Mods::default().any());
+        for mods in [
+            Mods {
+                cmd_or_ctrl: true,
+                ..Mods::default()
+            },
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            ALL_MODS,
+        ] {
+            assert!(mods.any(), "{mods:?}");
+        }
     }
 
     #[test]

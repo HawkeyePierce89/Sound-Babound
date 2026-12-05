@@ -1,14 +1,125 @@
 //! Linux glue.
 
+use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
+use gtk::glib;
+use winit::event_loop::ActiveEventLoop;
+use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+use winit::platform::wayland::ActiveEventLoopExtWayland;
+use winit::window::{ActivationToken, WindowAttributes};
 
-use super::HotkeyKeys;
+use super::{HotkeyKeys, HotkeyStyle};
+use crate::lifecycle::OpenPlatform;
+use crate::tray::{TrayHost, TrayModel};
+use crate::tray_menu::IconTray;
 
 /// No-op: a Linux binary always keeps the console it was launched from.
 pub fn attach_parent_console() {}
+
+/// The window lifecycle's platform: the backend the winit loop runs on.
+pub fn open_platform(event_loop: &ActiveEventLoop) -> OpenPlatform {
+    if event_loop.is_wayland() {
+        OpenPlatform::Wayland
+    } else {
+        OpenPlatform::X11
+    }
+}
+
+/// Hands a new window the activation token of the launch or show request
+/// that opens it, so the compositor (Wayland) or the window manager (X11
+/// startup notification) may give it the focus.
+pub fn with_activation_token(
+    attributes: WindowAttributes,
+    token: Option<&str>,
+) -> WindowAttributes {
+    match token {
+        Some(token) => {
+            attributes.with_activation_token(ActivationToken::from_raw(token.to_string()))
+        }
+        None => attributes,
+    }
+}
+
+/// How long the tray thread may take to initialize GTK and create the icon.
+const TRAY_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// The tray icon, on the GTK thread only.
+    static TRAY: RefCell<Option<IconTray>> = const { RefCell::new(None) };
+}
+
+/// Starts the tray on a GTK thread of its own: it initializes GTK, creates
+/// the icon and runs `gtk::main`, so the tray keeps working while the winit
+/// loop has no window. Fails if GTK cannot start (no display) or the icon
+/// cannot be created.
+pub fn start_tray(model: &TrayModel) -> anyhow::Result<Box<dyn TrayHost>> {
+    let (started, start) = mpsc::channel();
+    let model = model.clone();
+    thread::Builder::new()
+        .name("gtk-tray".to_string())
+        .spawn(move || {
+            if let Err(err) = gtk::init() {
+                let _ = started.send(Err(anyhow!("could not start GTK for the tray: {err}")));
+                return;
+            }
+            match IconTray::create(&model) {
+                Ok(tray) => TRAY.with(|slot| *slot.borrow_mut() = Some(tray)),
+                Err(err) => {
+                    let _ = started.send(Err(err));
+                    return;
+                }
+            }
+            // Reported from inside the main loop: from then on the loop owns
+            // the default context, so every `invoke` from another thread
+            // runs here, never on the caller's thread.
+            glib::idle_add_once(move || {
+                let _ = started.send(Ok(()));
+            });
+            gtk::main();
+            // Drops the icon on its own thread.
+            TRAY.with(|slot| slot.borrow_mut().take());
+        })
+        .context("could not start the tray thread")?;
+    match start.recv_timeout(TRAY_START_TIMEOUT) {
+        Ok(Ok(())) => Ok(Box::new(GtkTray)),
+        Ok(Err(err)) => Err(err),
+        Err(_) => bail!("the tray thread did not start within {TRAY_START_TIMEOUT:?}"),
+    }
+}
+
+/// The handle of the GTK thread's tray: each model goes to the thread
+/// through the default main context, which the thread runs.
+struct GtkTray;
+
+impl TrayHost for GtkTray {
+    fn set_model(&mut self, model: &TrayModel) {
+        let model = model.clone();
+        glib::MainContext::default().invoke(move || {
+            TRAY.with(|slot| {
+                if let Some(tray) = slot.borrow_mut().as_mut() {
+                    tray.set_model(&model);
+                }
+            });
+        });
+    }
+}
+
+impl Drop for GtkTray {
+    /// Removes the icon and ends `gtk::main`; the thread then exits. It is
+    /// not joined: the shutdown never waits on GTK.
+    fn drop(&mut self) {
+        glib::MainContext::default().invoke(|| {
+            TRAY.with(|slot| slot.borrow_mut().take());
+            gtk::main_quit();
+        });
+    }
+}
 
 /// Whether the desktop session is Wayland, judged by `XDG_SESSION_TYPE`
 /// and `WAYLAND_DISPLAY`.
@@ -53,7 +164,7 @@ pub fn virtual_mic_not_found() -> &'static str {
 /// What `mic-check` suggests when no output matches the virtual device
 /// pattern.
 pub fn virtual_device_missing_hint() -> &'static str {
-    "the tray creates it while the mic is on; mic-check does not, so start the tray with the mic on (or set [mic] virtual_device to an existing output)"
+    "the app creates it while the mic is on; mic-check does not, so start the app with the mic on (or set [mic] virtual_device to an existing output)"
 }
 
 /// Runs `pactl` with `args` and returns its stdout. A missing `pactl`, a
@@ -138,15 +249,51 @@ pub fn create_virtual_mic() -> anyhow::Result<Option<VirtualMic>> {
     VirtualMic::create().map(Some)
 }
 
+/// The single-instance endpoint: a Unix socket.
+pub type InstanceTransport = super::unix_endpoint::UnixTransport;
+
+/// The single-instance lock file and socket of this user and desktop
+/// session: `instance-<display>.lock` and `.sock` in a private
+/// `sound-babound` directory (see [`super::instance_dir`]).
+pub fn instance_endpoint() -> anyhow::Result<(std::path::PathBuf, InstanceTransport)> {
+    let dir = super::instance_dir(std::env::var_os("XDG_RUNTIME_DIR"), dirs::cache_dir()).context(
+        "found no per-user directory for the instance lock \
+             (XDG_RUNTIME_DIR and HOME are not set)",
+    )?;
+    super::unix_endpoint::private_dir(&dir)
+        .with_context(|| format!("could not prepare {}", dir.display()))?;
+    let name = super::instance_name(|key| std::env::var_os(key));
+    Ok((
+        dir.join(format!("{name}.lock")),
+        InstanceTransport::new(dir.join(format!("{name}.sock"))),
+    ))
+}
+
+/// The activation token the desktop gave this launch, which a second launch
+/// forwards so the owner may raise its window.
+pub fn launch_activation_token() -> Option<String> {
+    super::activation_token(|key| std::env::var_os(key))
+}
+
 /// Which key a hotkey names: global-hotkey grabs an X11 hotkey on the keycode that the current
 /// keyboard mapping gives its keysym, so it follows the layout.
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
 }
 
+/// Text labels; the Cmd modifier is the Super key on Linux.
+pub fn hotkey_style() -> HotkeyStyle {
+    HotkeyStyle::Text { meta: "Super" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkeys_name_cmd_super() {
+        assert_eq!(hotkey_style(), HotkeyStyle::Text { meta: "Super" });
+    }
 
     #[test]
     fn mic_defaults_target_the_pactl_device() {

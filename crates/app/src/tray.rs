@@ -1,0 +1,507 @@
+//! The tray menu as plain data, and the mic indicator. Pure.
+//!
+//! [`TrayModel`] is the whole tray menu, built from the committed board and
+//! the mic status line's text. A [`TrayHost`] (the tray of each shell)
+//! applies it to its menu. [`mic_indicator`] is the main window's compact
+//! mic state, fed by the same live status as the tray's status line
+//! ([`tray_mic_status`]).
+
+use babound_engine::{CaptureStatus, MicStatus};
+
+use crate::actions::{
+    self, ActionMap, MENU_OPEN, MENU_OPEN_CONFIG, MENU_QUIT, MENU_RELOAD, MENU_STOP_ALL,
+    MENU_TOGGLE_MIC,
+};
+use crate::virtual_mic::DeviceWait;
+
+/// The text of the item that shows the main window.
+pub const OPEN_LABEL: &str = "Open Sound-Babound";
+
+/// The placeholder listed when the board has no sounds.
+pub const NO_SOUNDS_LABEL: &str = "No sounds configured";
+
+/// One clickable or informational menu item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayItem {
+    /// The menu id a click reports; `None` for an item that only informs
+    /// (the mic status line, the empty-list placeholder).
+    pub id: Option<String>,
+    pub text: String,
+    pub enabled: bool,
+}
+
+impl TrayItem {
+    fn action(id: &str, text: &str, enabled: bool) -> TrayItem {
+        TrayItem {
+            id: Some(id.to_owned()),
+            text: text.to_owned(),
+            enabled,
+        }
+    }
+
+    fn info(text: &str) -> TrayItem {
+        TrayItem {
+            id: None,
+            text: text.to_owned(),
+            enabled: false,
+        }
+    }
+}
+
+/// An entry of the tray menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayEntry {
+    Item(TrayItem),
+    Separator,
+}
+
+/// The tray menu, top to bottom: the mic status line and the mic toggle,
+/// "Open Sound-Babound", the sounds in display order, then Stop all, Reload
+/// config, Open config folder and Quit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrayModel {
+    pub entries: Vec<TrayEntry>,
+}
+
+impl TrayModel {
+    /// The menu for the board `map`. `mic_status` is the status line's text
+    /// (see [`actions::mic_status_label`]); `config_broken` disables the mic
+    /// toggle, since an edit of a file that does not load is refused. A sound
+    /// that cannot play is listed disabled.
+    pub fn new(map: &ActionMap, mic_status: &str, config_broken: bool) -> TrayModel {
+        let mut entries = vec![
+            TrayEntry::Item(TrayItem::info(mic_status)),
+            TrayEntry::Item(TrayItem::action(
+                MENU_TOGGLE_MIC,
+                actions::mic_toggle_label(map.mic().enabled),
+                !config_broken,
+            )),
+            TrayEntry::Separator,
+            TrayEntry::Item(TrayItem::action(MENU_OPEN, OPEN_LABEL, true)),
+            TrayEntry::Separator,
+        ];
+        if map.sound_items().is_empty() {
+            entries.push(TrayEntry::Item(TrayItem::info(NO_SOUNDS_LABEL)));
+        }
+        entries.extend(map.sound_items().iter().map(|item| {
+            TrayEntry::Item(TrayItem::action(
+                &item.menu_id,
+                &item.label,
+                item.unplayable.is_none(),
+            ))
+        }));
+        entries.push(TrayEntry::Separator);
+        for (id, text) in [
+            (MENU_STOP_ALL, "Stop all"),
+            (MENU_RELOAD, "Reload config"),
+            (MENU_OPEN_CONFIG, "Open config folder"),
+        ] {
+            entries.push(TrayEntry::Item(TrayItem::action(id, text, true)));
+        }
+        entries.push(TrayEntry::Separator);
+        entries.push(TrayEntry::Item(TrayItem::action(MENU_QUIT, "Quit", true)));
+        TrayModel { entries }
+    }
+
+    /// Whether `other` has the same entries with the same ids in the same
+    /// order, so a host can update texts and enabled states in place
+    /// instead of building a new menu.
+    pub fn same_shape(&self, other: &TrayModel) -> bool {
+        self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .all(|pair| match pair {
+                    (TrayEntry::Separator, TrayEntry::Separator) => true,
+                    (TrayEntry::Item(a), TrayEntry::Item(b)) => a.id == b.id,
+                    _ => false,
+                })
+    }
+}
+
+/// A tray that shows a [`TrayModel`]: each shell's tray icon implements it.
+pub trait TrayHost {
+    /// Makes the menu show `model`. A failure is logged; the previous menu
+    /// stays.
+    fn set_model(&mut self, model: &TrayModel);
+}
+
+/// The tray's mic status: the virtual mic's wait state while the mic path
+/// waits for its device, otherwise the engine's status (asked only then).
+/// Pure.
+///
+/// A device being created (or a stopped mic stream that has yet to end)
+/// shows as starting; a failed create shows as not found for its pattern,
+/// which makes the mic poll retry it.
+pub fn tray_mic_status(
+    wait: Option<DeviceWait<'_>>,
+    engine: impl FnOnce() -> MicStatus,
+) -> MicStatus {
+    match wait {
+        Some(DeviceWait::Pending) => MicStatus::Starting,
+        Some(DeviceWait::Unavailable(pattern)) => MicStatus::NotFound(pattern.to_string()),
+        None => engine(),
+    }
+}
+
+/// The overall state the mic indicator shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndicatorState {
+    /// The mic is off in the config.
+    Off,
+    /// The device, the mic sink or the capture is starting.
+    Starting,
+    /// The mic sink and the capture run: sounds and the microphone reach the
+    /// call.
+    On,
+    /// Something keeps the mic from working fully; the text says what.
+    Problem,
+}
+
+/// The main window's compact mic state: a state for its color and a short
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Indicator {
+    pub state: IndicatorState,
+    pub text: String,
+}
+
+/// What a running mic sink without the microphone still does.
+const SOUNDS_STILL_REACH: &str = "sounds still reach the call";
+
+/// The mic indicator for the committed `[mic] enabled` and the live
+/// `status` (from [`tray_mic_status`]). Pure.
+///
+/// - Off: the mic is off in the config.
+/// - Starting: a pending device, mic sink or capture.
+/// - On: the mic sink and the capture run.
+/// - Problem: the mic sink is missing or failed, or the capture is denied or
+///   unavailable. A running mic sink without the capture says that sounds
+///   still reach the call. The mic enabled with the path off means its start
+///   failed (the log says why).
+pub fn mic_indicator(enabled: bool, status: &MicStatus) -> Indicator {
+    let (state, text) = if !enabled {
+        (IndicatorState::Off, "Mic off".to_string())
+    } else {
+        match status {
+            MicStatus::Off => (
+                IndicatorState::Problem,
+                "Mic not running, see log".to_string(),
+            ),
+            MicStatus::Starting => (IndicatorState::Starting, "Mic starting…".to_string()),
+            MicStatus::NotFound(_) => (
+                IndicatorState::Problem,
+                "Virtual mic device not found".to_string(),
+            ),
+            MicStatus::Failed(_) => (
+                IndicatorState::Problem,
+                "Virtual mic error, see log".to_string(),
+            ),
+            MicStatus::Active { capture, .. } => match capture {
+                CaptureStatus::Running(_) => (IndicatorState::On, "Mic on".to_string()),
+                CaptureStatus::Starting => {
+                    (IndicatorState::Starting, "Microphone starting…".to_string())
+                }
+                CaptureStatus::Disabled => (
+                    IndicatorState::Problem,
+                    format!("Microphone access denied; {SOUNDS_STILL_REACH}"),
+                ),
+                CaptureStatus::Unavailable { kind, .. } => (
+                    IndicatorState::Problem,
+                    format!(
+                        "Microphone unavailable ({}); {SOUNDS_STILL_REACH}",
+                        actions::capture_unavailable_reason(*kind)
+                    ),
+                ),
+            },
+        }
+    };
+    Indicator { state, text }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use babound_engine::BuildErrorKind;
+
+    use super::*;
+    use crate::actions::{Action, Soundboard};
+    use crate::config;
+
+    fn board(text: &str) -> Soundboard {
+        Soundboard::load(&config::parse(text).unwrap(), Path::new("/cfg"))
+    }
+
+    fn item(entry: &TrayEntry) -> &TrayItem {
+        match entry {
+            TrayEntry::Item(item) => item,
+            TrayEntry::Separator => panic!("a separator where an item was expected"),
+        }
+    }
+
+    /// The model's entries as `(id, text, enabled)`, separators as `"---"`.
+    fn rows(model: &TrayModel) -> Vec<(Option<&str>, &str, bool)> {
+        model
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                TrayEntry::Separator => (None, "---", false),
+                TrayEntry::Item(item) => (item.id.as_deref(), item.text.as_str(), item.enabled),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_model_lists_mic_open_sounds_then_the_fixed_items() {
+        let board = board(
+            "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n\
+             [[sound]]\nname = \"Chime\"\npath = \"builtin:demo\"\n\
+             [mic]\nenabled = true\n",
+        );
+        let map = board.map();
+        let model = TrayModel::new(map, "Virtual mic: starting", false);
+        let rows = rows(&model);
+
+        assert_eq!(
+            rows[..5],
+            [
+                (None, "Virtual mic: starting", false),
+                (Some(MENU_TOGGLE_MIC), "Mic to call: on", true),
+                (None, "---", false),
+                (Some(MENU_OPEN), OPEN_LABEL, true),
+                (None, "---", false),
+            ]
+        );
+        let sounds = &rows[5..5 + map.sound_items().len()];
+        let mut labels: Vec<&str> = config::listed_builtins()
+            .iter()
+            .map(|builtin| builtin.label)
+            .collect();
+        labels.extend(["Gone", "Chime"]);
+        assert_eq!(
+            sounds.iter().map(|(_, text, _)| *text).collect::<Vec<_>>(),
+            labels
+        );
+        for ((id, text, enabled), sound) in sounds.iter().zip(map.sound_items()) {
+            assert_eq!(*id, Some(sound.menu_id.as_str()));
+            assert_eq!(
+                map.for_menu_id(&sound.menu_id),
+                Some(Action::Play(sound.id))
+            );
+            // Only the unknown built-in cannot play.
+            assert_eq!(*enabled, *text != "Gone", "{text}");
+        }
+        assert_eq!(
+            rows[5 + map.sound_items().len()..],
+            [
+                (None, "---", false),
+                (Some(MENU_STOP_ALL), "Stop all", true),
+                (Some(MENU_RELOAD), "Reload config", true),
+                (Some(MENU_OPEN_CONFIG), "Open config folder", true),
+                (None, "---", false),
+                (Some(MENU_QUIT), "Quit", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_config_disables_only_the_mic_toggle() {
+        let board = board("");
+        let ok = TrayModel::new(board.map(), "Virtual mic: off", false);
+        let broken = TrayModel::new(board.map(), "Virtual mic: off", true);
+        let toggle = |model: &TrayModel| item(&model.entries[1]).clone();
+        assert_eq!(toggle(&ok).text, "Mic to call: off");
+        assert!(toggle(&ok).enabled);
+        assert!(!toggle(&broken).enabled);
+        // Everything else is the same, and the shape too.
+        let mut fixed = broken.clone();
+        if let TrayEntry::Item(item) = &mut fixed.entries[1] {
+            item.enabled = true;
+        }
+        assert_eq!(fixed, ok);
+        assert!(ok.same_shape(&broken));
+    }
+
+    #[test]
+    fn an_empty_board_lists_a_disabled_placeholder() {
+        let config = config::parse("").unwrap();
+        let (resolved, _) = crate::hotkeys::resolve(&config, Path::new("/cfg"));
+        let map = ActionMap::new(&resolved, Vec::new());
+        let model = TrayModel::new(&map, "Virtual mic: off", false);
+        assert_eq!(rows(&model)[5], (None, NO_SOUNDS_LABEL, false));
+    }
+
+    #[test]
+    fn the_shape_ignores_texts_and_states_but_not_ids() {
+        let off = board("");
+        let base = TrayModel::new(off.map(), "Virtual mic: off", false);
+        // A new status text and a toggled mic keep the shape.
+        let on = board_with_mic_on();
+        let changed = TrayModel::new(on.map(), "Virtual mic: starting", true);
+        assert_ne!(base, changed);
+        assert!(base.same_shape(&changed));
+        // Another sound list does not.
+        let more = board("[[sound]]\nname = \"Chime\"\npath = \"builtin:demo\"\n");
+        let longer = TrayModel::new(more.map(), "Virtual mic: off", false);
+        assert!(!base.same_shape(&longer));
+        // Nor does the same length with other ids, or a separator in place
+        // of an item.
+        let mut renamed = base.clone();
+        if let TrayEntry::Item(item) = &mut renamed.entries[3] {
+            item.id = Some("other".to_string());
+        }
+        assert!(!base.same_shape(&renamed));
+        let mut split = base.clone();
+        split.entries[3] = TrayEntry::Separator;
+        assert!(!base.same_shape(&split));
+    }
+
+    fn board_with_mic_on() -> Soundboard {
+        board("[mic]\nenabled = true\n")
+    }
+
+    #[test]
+    fn tray_mic_status_maps_the_device_wait() {
+        // A device being created shows as starting, without asking the engine.
+        let unasked = || -> MicStatus { panic!("the engine is not asked while waiting") };
+        assert_eq!(
+            tray_mic_status(Some(DeviceWait::Pending), unasked),
+            MicStatus::Starting
+        );
+        // A failed create shows as not found for its pattern.
+        assert_eq!(
+            tray_mic_status(Some(DeviceWait::Unavailable("Sound-Babound")), unasked),
+            MicStatus::NotFound("Sound-Babound".to_string())
+        );
+        // Without a wait, the engine's status stands.
+        for engine in [
+            MicStatus::Off,
+            MicStatus::Starting,
+            MicStatus::NotFound("BlackHole".to_string()),
+        ] {
+            let expected = engine.clone();
+            assert_eq!(tray_mic_status(None, move || engine), expected);
+        }
+    }
+
+    fn active(capture: CaptureStatus) -> MicStatus {
+        MicStatus::Active {
+            device: "BlackHole 2ch".to_string(),
+            capture,
+        }
+    }
+
+    fn unavailable(kind: BuildErrorKind) -> CaptureStatus {
+        CaptureStatus::Unavailable {
+            kind,
+            error: "boom".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_indicator_is_off_whenever_the_mic_is_off() {
+        for status in [
+            MicStatus::Off,
+            MicStatus::Starting,
+            MicStatus::NotFound("BlackHole".to_string()),
+            MicStatus::Failed("boom".to_string()),
+            active(CaptureStatus::Running("Built-in".to_string())),
+        ] {
+            let indicator = mic_indicator(false, &status);
+            assert_eq!(indicator.state, IndicatorState::Off, "{status:?}");
+            assert_eq!(indicator.text, "Mic off");
+        }
+    }
+
+    #[test]
+    fn the_indicator_maps_every_live_state() {
+        let state = |status: MicStatus| mic_indicator(true, &status).state;
+        // Starting: a pending device or mic sink (the tray status), or the
+        // capture.
+        assert_eq!(
+            state(tray_mic_status(
+                Some(DeviceWait::Pending),
+                || unreachable!()
+            )),
+            IndicatorState::Starting
+        );
+        assert_eq!(state(MicStatus::Starting), IndicatorState::Starting);
+        assert_eq!(
+            state(active(CaptureStatus::Starting)),
+            IndicatorState::Starting
+        );
+        // On: the mic sink and the capture run.
+        assert_eq!(
+            state(active(CaptureStatus::Running("Built-in".to_string()))),
+            IndicatorState::On
+        );
+        // Problem: the mic sink missing (also a failed device create) or
+        // failed, the path not running, the capture denied or unavailable.
+        assert_eq!(
+            state(tray_mic_status(
+                Some(DeviceWait::Unavailable("Sound-Babound")),
+                || unreachable!()
+            )),
+            IndicatorState::Problem
+        );
+        for status in [
+            MicStatus::NotFound("BlackHole".to_string()),
+            MicStatus::Failed("boom".to_string()),
+            MicStatus::Off,
+            active(CaptureStatus::Disabled),
+            active(unavailable(BuildErrorKind::NoDevice)),
+            active(unavailable(BuildErrorKind::FeedbackExcluded)),
+        ] {
+            assert_eq!(state(status.clone()), IndicatorState::Problem, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_indicator_texts_say_what_is_wrong() {
+        let text = |status: MicStatus| mic_indicator(true, &status).text;
+        assert_eq!(
+            text(active(CaptureStatus::Running("Built-in".to_string()))),
+            "Mic on"
+        );
+        assert_eq!(text(MicStatus::Starting), "Mic starting…");
+        assert_eq!(
+            text(active(CaptureStatus::Starting)),
+            "Microphone starting…"
+        );
+        assert_eq!(
+            text(MicStatus::NotFound("BlackHole".to_string())),
+            "Virtual mic device not found"
+        );
+        assert_eq!(
+            text(MicStatus::Failed("boom".to_string())),
+            "Virtual mic error, see log"
+        );
+        assert_eq!(text(MicStatus::Off), "Mic not running, see log");
+    }
+
+    #[test]
+    fn a_running_sink_without_the_microphone_says_sounds_still_reach_the_call() {
+        let denied = mic_indicator(true, &active(CaptureStatus::Disabled)).text;
+        assert_eq!(
+            denied,
+            "Microphone access denied; sounds still reach the call"
+        );
+        for (kind, reason) in [
+            (BuildErrorKind::NoDevice, "no input device"),
+            (
+                BuildErrorKind::FeedbackExcluded,
+                "default input is the virtual mic device",
+            ),
+            (BuildErrorKind::DeviceNotFound, "input device not found"),
+            (BuildErrorKind::Backend, "error, see log"),
+        ] {
+            let text = mic_indicator(true, &active(unavailable(kind))).text;
+            assert_eq!(
+                text,
+                format!("Microphone unavailable ({reason}); sounds still reach the call")
+            );
+        }
+    }
+}

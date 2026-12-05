@@ -1,4 +1,4 @@
-//! The virtual mic status report: what `mic-check` prints and the settings
+//! The virtual mic status report: what `mic-check` prints and the main
 //! window shows. It reads the `[mic]` table without creating the config
 //! file, resolves the devices without opening a stream and formats the
 //! result as text.
@@ -7,6 +7,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use babound_engine::{BuildError, MicProbe, MicSettings, StreamInfo, probe_mic};
 
@@ -16,7 +19,7 @@ use crate::hotkeys::resolve_mic;
 use crate::platform::{self, MicrophoneAccess};
 
 /// The status of the virtual mic with the config file at `path`, for the
-/// settings window's background refresher: the `[mic]` table (read without
+/// main window's report refresher: the `[mic]` table (read without
 /// creating the file), the microphone permission and the devices the mic
 /// path would open. It opens no stream, and it probes the devices even with
 /// the mic off, so the setup can be checked before turning it on.
@@ -82,7 +85,7 @@ pub fn mic_config_at(path: &Path) -> (MicConfig, Vec<String>) {
     }
 }
 
-/// Everything `mic-check` and the settings window report on.
+/// Everything `mic-check` and the main window report on.
 #[derive(Debug)]
 pub struct MicCheck {
     /// The config file, when its path could be determined.
@@ -97,7 +100,7 @@ pub struct MicCheck {
     pub probe: MicProbe,
 }
 
-/// The `mic-check` report, also shown by the settings window.
+/// The `mic-check` report, also shown by the main window.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MicReport {
     /// The report, one item per line.
@@ -225,6 +228,156 @@ pub fn access_text(access: MicrophoneAccess) -> &'static str {
         MicrophoneAccess::Denied => "denied",
         MicrophoneAccess::Undetermined => "not asked yet (the first capture asks)",
         MicrophoneAccess::Unknown => "unknown (readable from macOS 14); the capture is tried",
+    }
+}
+
+/// How long the report waits after a probe ends before it asks for the next
+/// one.
+pub const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When the main window's full mic report asks for a fresh probe. Pure.
+///
+/// A probe is requested only while the report is shown, nothing is in
+/// flight and [`REPORT_INTERVAL`] has passed since the last one ended (the
+/// first after showing it is due at once). At most one probe is ever in
+/// flight, also across hide and reopen: a probe blocked on a sound server
+/// that stopped answering holds every later request back until it ends.
+/// Each request gets an id; a result whose id predates a hide or an
+/// [`invalidate`](ReportRefresher::invalidate) is stale and not shown.
+#[derive(Debug, Default)]
+pub struct ReportRefresher {
+    /// Whether the report is shown.
+    shown: bool,
+    /// The id of the probe in flight.
+    in_flight: Option<u64>,
+    /// The id the next request gets.
+    next_id: u64,
+    /// The first id whose result is still current.
+    valid_from: u64,
+    /// When the last probe ended; `None` makes the next one due at once.
+    last_done: Option<Instant>,
+}
+
+impl ReportRefresher {
+    pub fn new() -> ReportRefresher {
+        ReportRefresher::default()
+    }
+
+    /// The report is shown: the next probe is due at once (once nothing is
+    /// in flight).
+    pub fn show(&mut self) {
+        if !self.shown {
+            self.shown = true;
+            self.last_done = None;
+        }
+    }
+
+    /// The report is hidden (its panel collapsed, or the window gone): no
+    /// probe is requested, and the result of one requested before is
+    /// dropped. A probe in flight stays in flight until it ends.
+    pub fn hide(&mut self) {
+        self.shown = false;
+        self.valid_from = self.next_id;
+    }
+
+    /// Whether the report is shown.
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+
+    /// The config changed: the result of a probe requested before is stale,
+    /// and the next probe is due at once.
+    pub fn invalidate(&mut self) {
+        self.valid_from = self.next_id;
+        self.last_done = None;
+    }
+
+    /// Whether a probe is in flight.
+    #[cfg(test)]
+    pub fn in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// When the next probe is due: `None` while hidden or while one is in
+    /// flight (its result wakes the loop).
+    pub fn next_due(&self, now: Instant) -> Option<Instant> {
+        if !self.shown || self.in_flight.is_some() {
+            return None;
+        }
+        Some(self.last_done.map_or(now, |done| done + REPORT_INTERVAL))
+    }
+
+    /// The id of a probe to request now, if one is due; it is then in
+    /// flight.
+    pub fn poll(&mut self, now: Instant) -> Option<u64> {
+        if self.next_due(now)? > now {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.in_flight = Some(id);
+        Some(id)
+    }
+
+    /// The probe `id` ended at `now`: whether its result is current and
+    /// shown. Ending the probe in flight lets the next one start: after the
+    /// interval if its result was shown, at once if it was stale. An unknown
+    /// id changes nothing.
+    pub fn finished(&mut self, id: u64, now: Instant) -> bool {
+        if self.in_flight != Some(id) {
+            return false;
+        }
+        self.in_flight = None;
+        let current = self.shown && id >= self.valid_from;
+        if current {
+            self.last_done = Some(now);
+        }
+        current
+    }
+}
+
+/// A probe's result, tagged with the id [`ReportRefresher::poll`] gave it.
+#[derive(Debug)]
+pub struct ProbeResult {
+    pub id: u64,
+    pub check: MicCheck,
+}
+
+/// The one long-lived thread that runs the report's probes
+/// ([`status_check`] in the app) off the UI thread, in request order.
+///
+/// Dropping it closes the request channel: the thread ends after the probe
+/// it runs, if any. It is never joined, since a probe can block on a sound
+/// server that stopped answering.
+pub struct ProbeWorker {
+    requests: mpsc::Sender<(u64, PathBuf)>,
+}
+
+impl ProbeWorker {
+    /// Starts the thread: each request runs `probe` on its config path and
+    /// hands the result to `deliver` (in the app, a loop event).
+    pub fn spawn(
+        probe: impl Fn(&Path) -> MicCheck + Send + 'static,
+        deliver: impl Fn(ProbeResult) + Send + 'static,
+    ) -> io::Result<ProbeWorker> {
+        let (requests, received) = mpsc::channel::<(u64, PathBuf)>();
+        thread::Builder::new()
+            .name("mic-report-probe".to_string())
+            .spawn(move || {
+                for (id, path) in received {
+                    deliver(ProbeResult {
+                        id,
+                        check: probe(&path),
+                    });
+                }
+            })?;
+        Ok(ProbeWorker { requests })
+    }
+
+    /// Queues the probe `id` of the config file at `path`. False if the
+    /// thread is gone (a probe panicked).
+    pub fn request(&self, id: u64, path: PathBuf) -> bool {
+        self.requests.send((id, path)).is_ok()
     }
 }
 
@@ -610,5 +763,126 @@ mod tests {
             "{}",
             report.text
         );
+    }
+
+    #[test]
+    fn the_refresher_probes_only_while_shown_and_every_interval() {
+        let start = Instant::now();
+        let mut refresher = ReportRefresher::new();
+        // Hidden: nothing is due.
+        assert_eq!(refresher.next_due(start), None);
+        assert_eq!(refresher.poll(start), None);
+
+        refresher.show();
+        assert!(refresher.shown());
+        assert_eq!(refresher.next_due(start), Some(start));
+        let first = refresher.poll(start).unwrap();
+        assert!(refresher.in_flight());
+        assert_eq!(refresher.next_due(start), None);
+        assert_eq!(refresher.poll(start), None);
+
+        // The result is shown; the next probe waits out the interval from
+        // its end.
+        let done = start + Duration::from_millis(300);
+        assert!(refresher.finished(first, done));
+        assert_eq!(refresher.next_due(done), Some(done + REPORT_INTERVAL));
+        assert_eq!(refresher.poll(done + Duration::from_millis(999)), None);
+        let second = refresher.poll(done + REPORT_INTERVAL).unwrap();
+        assert_ne!(second, first);
+        // A repeated or unknown result changes nothing.
+        assert!(!refresher.finished(first, done + REPORT_INTERVAL));
+        assert!(refresher.in_flight());
+    }
+
+    #[test]
+    fn the_refresher_stops_while_hidden_and_drops_results_from_before() {
+        let start = Instant::now();
+        let mut refresher = ReportRefresher::new();
+        refresher.show();
+        let before = refresher.poll(start).unwrap();
+        refresher.hide();
+        assert!(!refresher.shown());
+        // The probe still ends, but its result is not shown, and nothing new
+        // starts while hidden.
+        let later = start + Duration::from_secs(5);
+        assert!(!refresher.finished(before, later));
+        assert!(!refresher.in_flight());
+        assert_eq!(refresher.next_due(later), None);
+        assert_eq!(refresher.poll(later), None);
+        // Shown again: a probe is due at once, and its result is current.
+        refresher.show();
+        let after = refresher.poll(later).unwrap();
+        assert!(refresher.finished(after, later));
+    }
+
+    #[test]
+    fn an_invalidated_result_is_dropped_and_the_next_probe_is_due_at_once() {
+        let start = Instant::now();
+        let mut refresher = ReportRefresher::new();
+        refresher.show();
+        let stale = refresher.poll(start).unwrap();
+        refresher.invalidate();
+        // Still one probe in flight: the invalidation starts no second one.
+        assert_eq!(refresher.poll(start), None);
+        let done = start + Duration::from_millis(100);
+        assert!(!refresher.finished(stale, done));
+        // Due at once, not after the interval.
+        assert_eq!(refresher.next_due(done), Some(done));
+        let fresh = refresher.poll(done).unwrap();
+        assert!(refresher.finished(fresh, done));
+    }
+
+    #[test]
+    fn the_refresher_never_starts_a_second_probe_while_one_is_blocked() {
+        // The probe blocks until the test releases it.
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let (results, delivered) = mpsc::channel::<ProbeResult>();
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&probes);
+        let worker = ProbeWorker::spawn(
+            move |path| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                gate.lock().unwrap().recv().unwrap();
+                let mut check = check(found(), MicrophoneAccess::Granted);
+                check.config = Some(path.to_path_buf());
+                check
+            },
+            move |result| results.send(result).unwrap(),
+        )
+        .unwrap();
+        let path = PathBuf::from("/cfg/config.toml");
+
+        let mut now = Instant::now();
+        let mut refresher = ReportRefresher::new();
+        refresher.show();
+        let first = refresher.poll(now).unwrap();
+        assert!(worker.request(first, path.clone()));
+        // Blocked: polls long past the interval, a hide and a reopen request
+        // nothing more.
+        for _ in 0..3 {
+            now += REPORT_INTERVAL * 3;
+            assert_eq!(refresher.poll(now), None);
+            refresher.hide();
+            refresher.show();
+            assert_eq!(refresher.poll(now), None);
+        }
+        assert!(delivered.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Released: the stale result (requested before the hide) ends the
+        // probe without being shown, and the next one starts at once.
+        release.send(()).unwrap();
+        let result = delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(result.id, first);
+        assert_eq!(result.check.config.as_deref(), Some(path.as_path()));
+        assert!(!refresher.finished(result.id, now));
+        let second = refresher.poll(now).unwrap();
+        assert!(worker.request(second, path.clone()));
+        release.send(()).unwrap();
+        let result = delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(result.id, second);
+        assert!(refresher.finished(result.id, now));
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

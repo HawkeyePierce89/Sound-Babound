@@ -1,7 +1,7 @@
 //! TOML configuration: raw serde model, default template, path resolution,
 //! the validated [`ResolvedConfig`] produced by [`crate::hotkeys::resolve`],
-//! and the comment-preserving [`update_config`] editor with its
-//! [`set_mic_enabled`] writer.
+//! and the comment-preserving [`update_config`] editing sequence that
+//! [`crate::config_edit::edit_config`] runs every edit through.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use babound_engine::{LoadError, Sound};
 use global_hotkey::hotkey::HotKey;
 use serde::Deserialize;
-use toml_edit::{DocumentMut, Item, Value};
+use toml_edit::{DocumentMut, Value};
 
+use crate::config_edit::Committed;
 use crate::platform;
 
 /// Prefix shared by all built-in sound paths.
@@ -52,6 +53,12 @@ impl PartialEq for BuiltinSound {
 
 impl Eq for BuiltinSound {}
 
+impl std::hash::Hash for BuiltinSound {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
 macro_rules! builtin_sound {
     ($name:literal, $label:literal, $file:expr) => {
         BuiltinSound {
@@ -66,16 +73,16 @@ macro_rules! builtin_sound {
     };
 }
 
-/// Every built-in sound: the demo chime first, then the CC0 set in the order of
-/// `scripts/convert-sounds.sh`'s `sources.txt` (credits in
-/// `assets/sounds/SOURCES.md`).
+/// Every built-in sound: the demo chime first, then the CC0 set in display
+/// order, Rimshot first (credits in `assets/sounds/SOURCES.md`, which follows
+/// `scripts/convert-sounds.sh`'s `sources.txt` order).
 pub static BUILTIN_SOUNDS: &[BuiltinSound] = &[
     builtin_sound!("demo", "Demo chime", "demo.wav"),
+    builtin_sound!("rimshot", "Rimshot"),
     builtin_sound!("airhorn", "Air horn"),
     builtin_sound!("drumroll", "Drum roll"),
     builtin_sound!("crickets", "Crickets"),
     builtin_sound!("applause", "Applause"),
-    builtin_sound!("rimshot", "Rimshot"),
     builtin_sound!("sad-trombone", "Sad trombone"),
     builtin_sound!("bell", "Bell"),
     builtin_sound!("buzzer", "Buzzer"),
@@ -85,8 +92,19 @@ pub static BUILTIN_SOUNDS: &[BuiltinSound] = &[
     builtin_sound!("slide-whistle", "Slide whistle"),
 ];
 
-/// The demo chime, the default of the headless `play`.
+/// The demo chime. It stays in the registry so existing configs that name
+/// `builtin:demo` keep working; the default template no longer lists it.
+#[cfg(test)]
 pub static DEMO: &BuiltinSound = &BUILTIN_SOUNDS[0];
+
+/// Rimshot, the sound the headless `play` plays without an argument.
+pub static DEFAULT_SOUND: &BuiltinSound = &BUILTIN_SOUNDS[1];
+
+/// The built-in sounds the main list always shows, in display order: every
+/// registry entry except the demo chime.
+pub fn listed_builtins() -> &'static [BuiltinSound] {
+    BUILTIN_SOUNDS.get(1..).unwrap_or_default()
+}
 
 /// Looks a built-in sound up by name (the part after `builtin:`), ignoring case.
 pub fn builtin(name: &str) -> Option<&'static BuiltinSound> {
@@ -98,9 +116,10 @@ pub fn builtin(name: &str) -> Option<&'static BuiltinSound> {
 /// Commented config template written on first start.
 pub const DEFAULT_CONFIG: &str = r#"# Sound-Babound configuration.
 #
-# Edit this file, then choose "Reload config" in the tray menu.
-# "Settings…" in the tray menu adds, removes and renames sounds and sets
-# their hotkeys; it keeps the comments and every other key in this file.
+# The main window lists the sounds, plays each one and sets its hotkey; it
+# adds sound files and removes them. Every change there is saved here at
+# once, keeping the comments and every other key in this file. If you edit
+# this file by hand, choose "Reload config" in the tray menu.
 #
 # Hotkey syntax: modifiers and one key joined with "+", for example
 #   "CmdOrCtrl+Shift+1", "Ctrl+Alt+F5", "Cmd+Shift+A", "Alt+Space".
@@ -111,7 +130,8 @@ pub const DEFAULT_CONFIG: &str = r#"# Sound-Babound configuration.
 #   Num0-Num9 (numpad), and punctuation such as Minus, Equal, Comma, Period,
 #   Slash, Semicolon, Quote, Backquote, BracketLeft, BracketRight, Backslash.
 # Names are case-insensitive. An invalid or duplicate hotkey is skipped with
-# a warning in the log; the sound stays playable from the tray menu.
+# a warning in the log; the sound stays playable from the window and the
+# tray menu.
 
 # Overall volume applied to every sound, from 0.0 (silent) to 4.0.
 # Default: 1.0.
@@ -119,6 +139,11 @@ master_gain = 1.0
 
 # Hotkey that stops every sound that is playing. Optional.
 stop_all_hotkey = "CmdOrCtrl+Shift+0"
+
+# What closing the main window does ("Minimize to tray" in the window): true
+# hides it and keeps the app running in the tray (the hotkeys keep working),
+# false quits the app. Default: true.
+# minimize_to_tray = true
 
 # Mic to call: send the sounds, mixed with your microphone, into a voice or
 # video call through a virtual audio cable. Off by default. The tray item
@@ -140,18 +165,23 @@ enabled = false
 sound_gain = 1.0
 mic_gain = 1.0
 
-# One [[sound]] block per sound.
-#   name   - label shown in the tray menu (required)
+# One [[sound]] block per sound, in the order the main window shows them.
+#   name   - label shown in the main window and the tray menu (required)
 #   path   - audio file (WAV, FLAC, OGG Vorbis or MP3), required. Absolute
 #            paths are used as-is; relative paths are resolved against the
 #            folder this file lives in. "builtin:<name>" plays a sound
 #            embedded in the app. The built-in sounds are listed below; their
 #            credits are in SOURCES.md (crates/app/assets/sounds/ in the
-#            source), and "Add built-in…" in the settings window adds them.
-#   hotkey - global hotkey that plays the sound (optional). The built-in
-#            sounds have none: set one in the settings window, or add a
-#            hotkey line here.
+#            source). The main window always lists every built-in sound,
+#            with or without an entry here.
+#   hotkey - global hotkey that plays the sound (optional). Set one in the
+#            main window, or add a hotkey line here.
 #   gain   - per-sound volume from 0.0 to 4.0 (optional, default 1.0)
+[[sound]]
+name = "Rimshot"
+path = "builtin:rimshot"
+hotkey = "CmdOrCtrl+Shift+1"
+
 [[sound]]
 name = "Air horn"
 path = "builtin:airhorn"
@@ -167,10 +197,6 @@ path = "builtin:crickets"
 [[sound]]
 name = "Applause"
 path = "builtin:applause"
-
-[[sound]]
-name = "Rimshot"
-path = "builtin:rimshot"
 
 [[sound]]
 name = "Sad trombone"
@@ -222,6 +248,13 @@ pub struct RawConfig {
     pub sounds: Vec<RawSound>,
     #[serde(default)]
     pub mic: RawMic,
+    /// Whether closing the main window hides it (true) or quits the app.
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
+}
+
+fn default_minimize_to_tray() -> bool {
+    true
 }
 
 impl Default for RawConfig {
@@ -231,6 +264,7 @@ impl Default for RawConfig {
             stop_all_hotkey: None,
             sounds: Vec::new(),
             mic: RawMic::default(),
+            minimize_to_tray: default_minimize_to_tray(),
         }
     }
 }
@@ -285,7 +319,7 @@ pub fn load(path: &Path) -> Result<RawConfig> {
 }
 
 /// Where a sound's audio comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SoundSource {
     /// A sound embedded in the app.
     Builtin(&'static BuiltinSound),
@@ -335,13 +369,50 @@ impl SoundSource {
     }
 }
 
-/// A validated sound entry.
+/// Who holds a hotkey another entry also asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyOwner {
+    /// `stop_all_hotkey`.
+    StopAll,
+    /// The `[[sound]]` entry at this index of the file.
+    Sound(usize),
+}
+
+/// What became of a sound entry's hotkey during validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyOutcome {
+    /// No hotkey (missing or blank), or the entry's path does not resolve,
+    /// so it claims none.
+    None,
+    /// The entry holds this hotkey.
+    Claimed(HotKey),
+    /// The hotkey text does not parse.
+    Invalid,
+    /// An earlier owner already holds the same hotkey.
+    Duplicate { owner: HotkeyOwner },
+}
+
+impl HotkeyOutcome {
+    /// The hotkey this entry holds, if it claimed one.
+    pub fn claimed(self) -> Option<HotKey> {
+        match self {
+            HotkeyOutcome::Claimed(hotkey) => Some(hotkey),
+            _ => None,
+        }
+    }
+}
+
+/// A validated sound entry. Every `[[sound]]` entry of the file has one, in
+/// file order, including those whose path does not resolve.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSound {
+    /// The entry's index in the file's `[[sound]]` array.
+    pub index: usize,
     pub name: String,
-    pub source: SoundSource,
-    /// `None` when the entry has no hotkey or its hotkey was skipped.
-    pub hotkey: Option<HotKey>,
+    /// `Err(reason)` when the path does not resolve (an unknown built-in or
+    /// an empty path); such an entry is listed but cannot play.
+    pub source: Result<SoundSource, String>,
+    pub hotkey: HotkeyOutcome,
     /// Clamped to [`crate::hotkeys::MIN_GAIN`, `crate::hotkeys::MAX_GAIN`].
     pub gain: f32,
 }
@@ -354,6 +425,8 @@ pub struct ResolvedConfig {
     pub stop_all_hotkey: Option<HotKey>,
     pub sounds: Vec<ResolvedSound>,
     pub mic: MicConfig,
+    /// Whether closing the main window hides it (true) or quits the app.
+    pub minimize_to_tray: bool,
 }
 
 /// The validated `[mic]` table.
@@ -386,33 +459,46 @@ impl Default for MicConfig {
     }
 }
 
-/// Edits the config file at `path` in place: reads it, parses it into a
-/// [`DocumentMut`], runs `edit` on the document and replaces the file with
-/// the result atomically (a temp file in the same folder, then a rename), so
-/// a crash leaves either the old or the new file. A symlink is written
-/// through to the file it points at. Every key, comment and blank line that
-/// `edit` leaves alone is kept. A file that is not valid TOML, or an `edit`
-/// that fails, leaves the file untouched and is reported as an error naming
-/// the path.
+/// Edits the config file at `path` in place: reads it, parses it as a typed
+/// [`RawConfig`] and as a [`DocumentMut`], runs `edit` on the document (with
+/// the typed config to check against) and replaces the file with the result
+/// atomically (a temp file in the same folder, then a rename), so a crash
+/// leaves either the old or the new file. A symlink is written through to
+/// the file it points at. Every key, comment and blank line that `edit`
+/// leaves alone is kept. A file that does not parse as a config (bad TOML or
+/// a wrong field type), an `edit` that fails, or a result that would not
+/// parse, leaves the file untouched and is reported as an error naming the
+/// path. Returns the new text, its typed config and the typed config the
+/// edit was made on.
 ///
 /// The whole read, edit and write runs under an exclusive lock on a lock
-/// file next to the config (see [`lock_config`]), so two editors (the tray
-/// toggling `[mic] enabled` and the settings window saving its sounds) never
+/// file next to the config (see [`lock_config`]), so two editors (say, the
+/// tray toggling `[mic] enabled` and another process editing a sound) never
 /// both edit the same version and lose one change: the second one reads the
 /// file the first one wrote.
-pub fn update_config(path: &Path, edit: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
+pub fn update_config(
+    path: &Path,
+    edit: impl FnOnce(&mut DocumentMut, &RawConfig) -> Result<()>,
+) -> Result<Committed> {
     // Write through a symlink to the file it points at.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let failed = || format!("failed to update config {}", path.display());
     let _lock =
         lock_config(&path).with_context(|| format!("failed to lock config {}", path.display()))?;
     let text = fs::read_to_string(&path)
         .with_context(|| format!("failed to read config {}", path.display()))?;
+    let before = parse(&text).with_context(failed)?;
     let mut doc: DocumentMut = text
         .parse()
         .map_err(|err| anyhow!("invalid config: {err}"))
-        .with_context(|| format!("failed to update config {}", path.display()))?;
-    edit(&mut doc).with_context(|| format!("failed to update config {}", path.display()))?;
-    write_atomically(&path, &doc.to_string())
+        .with_context(failed)?;
+    edit(&mut doc, &before).with_context(failed)?;
+    let text = doc.to_string();
+    let raw = parse(&text)
+        .context("the edit would leave an invalid config")
+        .with_context(failed)?;
+    write_atomically(&path, &text)?;
+    Ok(Committed { text, raw, before })
 }
 
 /// How long [`update_config`] waits for another editor's lock. An edit holds
@@ -463,31 +549,6 @@ fn lock_name(name: &OsStr) -> OsString {
     lock.push(name);
     lock.push(".lock");
     lock
-}
-
-/// Sets `[mic] enabled` in the config file at `path`, creating the table if
-/// it is missing, through [`update_config`].
-pub fn set_mic_enabled(path: &Path, enabled: bool) -> Result<()> {
-    update_config(path, |doc| set_enabled(doc, enabled))
-}
-
-/// Sets `[mic] enabled` to `enabled` in `doc`.
-fn set_enabled(doc: &mut DocumentMut, enabled: bool) -> Result<()> {
-    let mic = doc.entry("mic").or_insert_with(toml_edit::table);
-    if let Some(table) = mic.as_table_mut() {
-        // A table only implied by `[mic.x]` headers would not print its keys.
-        table.set_implicit(false);
-    }
-    let Some(mic) = mic.as_table_like_mut() else {
-        bail!("`mic` is not a table");
-    };
-    match mic.get_mut("enabled").and_then(Item::as_value_mut) {
-        Some(value) => replace_value(value, Value::from(enabled)),
-        None => {
-            mic.insert("enabled", toml_edit::value(enabled));
-        }
-    }
-    Ok(())
 }
 
 /// Replaces `value` with `new`, keeping its spacing and any trailing comment
@@ -567,7 +628,13 @@ fn create_temp(candidates: impl IntoIterator<Item = PathBuf>) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_edit::ConfigEdit;
     use crate::test_support::TempDir;
+
+    /// Sets `[mic] enabled` through the one edit path.
+    fn set_mic_enabled(path: &Path, enabled: bool) -> Result<()> {
+        crate::config_edit::edit_config(path, ConfigEdit::SetMicEnabled(enabled)).map(drop)
+    }
 
     fn write_config(dir: &TempDir, text: &str) -> PathBuf {
         let path = dir.path().join("config.toml");
@@ -586,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn default_template_lists_the_builtin_set_without_hotkeys() {
+    fn default_template_lists_the_builtin_set_with_rimshot_on_a_hotkey() {
         let raw = parse(DEFAULT_CONFIG).unwrap();
         assert_eq!(raw.master_gain, 1.0);
         assert_eq!(raw.stop_all_hotkey.as_deref(), Some("CmdOrCtrl+Shift+0"));
@@ -602,8 +669,12 @@ mod tests {
             .map(|sound| (sound.name.clone(), sound.path.clone()))
             .collect();
         assert_eq!(listed, expected);
-        for sound in &raw.sounds {
+        assert_eq!(raw.sounds[0].name, "Rimshot");
+        assert_eq!(raw.sounds[0].hotkey.as_deref(), Some("CmdOrCtrl+Shift+1"));
+        for sound in &raw.sounds[1..] {
             assert_eq!(sound.hotkey, None, "{}", sound.name);
+        }
+        for sound in &raw.sounds {
             assert_eq!(sound.gain, 1.0, "{}", sound.name);
             assert!(
                 matches!(
@@ -617,6 +688,27 @@ mod tests {
         // The file example stays commented out.
         assert!(DEFAULT_CONFIG.contains("# hotkey = \"CmdOrCtrl+Shift+2\""));
         assert_eq!(raw.mic, RawMic::default());
+        // The setting is documented, commented out, and means true.
+        assert!(DEFAULT_CONFIG.contains("\n# minimize_to_tray = true\n"));
+        assert!(raw.minimize_to_tray);
+        // The old dialog's wording is gone.
+        assert!(!DEFAULT_CONFIG.contains("Settings…"));
+        assert!(!DEFAULT_CONFIG.contains("Add built-in"));
+        assert!(!DEFAULT_CONFIG.contains("settings window"));
+    }
+
+    #[test]
+    fn minimize_to_tray_defaults_to_true_and_parses_both_values() {
+        assert!(parse("").unwrap().minimize_to_tray);
+        assert!(parse("master_gain = 0.5\n").unwrap().minimize_to_tray);
+        assert!(parse("minimize_to_tray = true\n").unwrap().minimize_to_tray);
+        assert!(
+            !parse("minimize_to_tray = false\n")
+                .unwrap()
+                .minimize_to_tray
+        );
+        let err = parse("minimize_to_tray = \"no\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("minimize_to_tray"), "{err:#}");
     }
 
     #[test]
@@ -650,91 +742,6 @@ mod tests {
         assert!(!mic.enabled);
         assert_eq!(mic.virtual_device, platform::default_virtual_device());
         assert_eq!((mic.sound_gain, mic.mic_gain), (1.0, 1.0));
-    }
-
-    #[test]
-    fn set_mic_enabled_flips_only_the_enabled_value_of_the_template() {
-        let dir = TempDir::new("config-mic-template");
-        let path = write_config(&dir, DEFAULT_CONFIG);
-        assert_eq!(DEFAULT_CONFIG.matches("enabled = false").count(), 1);
-
-        set_mic_enabled(&path, true).unwrap();
-        let on = fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            on,
-            DEFAULT_CONFIG.replace("enabled = false", "enabled = true")
-        );
-        assert!(parse(&on).unwrap().mic.enabled);
-
-        set_mic_enabled(&path, false).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
-        // No temp file is left behind, only the edit lock.
-        assert_eq!(files_in(&dir), [".config.toml.lock", "config.toml"]);
-    }
-
-    #[test]
-    fn set_mic_enabled_keeps_a_trailing_comment_and_other_mic_keys() {
-        let dir = TempDir::new("config-mic-comment");
-        let path = write_config(
-            &dir,
-            "[mic]\nenabled = false # off for now\nmic_gain = 0.5 # quiet\n",
-        );
-        set_mic_enabled(&path, true).unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "[mic]\nenabled = true # off for now\nmic_gain = 0.5 # quiet\n"
-        );
-    }
-
-    #[test]
-    fn set_mic_enabled_adds_the_table_and_keeps_everything_else() {
-        let dir = TempDir::new("config-mic-add");
-        let text = "# My sounds.\nmaster_gain = 0.5 # a bit quieter\n\n\
-                    # The horn.\n[[sound]]\nname = \"horn\"\npath = \"horn.wav\"\n";
-        let path = write_config(&dir, text);
-        set_mic_enabled(&path, true).unwrap();
-        let updated = fs::read_to_string(&path).unwrap();
-        assert!(updated.starts_with(text), "{updated}");
-        let raw = parse(&updated).unwrap();
-        assert!(raw.mic.enabled);
-        assert_eq!(raw.master_gain, 0.5);
-        assert_eq!(raw.sounds.len(), 1);
-        assert_eq!(raw.sounds[0].name, "horn");
-
-        // A [mic] table without `enabled` gets the key.
-        let path = write_config(&dir, "[mic]\nmic_gain = 0.5\n");
-        set_mic_enabled(&path, true).unwrap();
-        let raw = parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(raw.mic.enabled);
-        assert_eq!(raw.mic.mic_gain, 0.5);
-    }
-
-    #[test]
-    fn set_mic_enabled_handles_inline_and_implicit_tables() {
-        let dir = TempDir::new("config-mic-inline");
-        let path = write_config(&dir, "mic = { enabled = false, mic_gain = 0.5 }\n");
-        set_mic_enabled(&path, true).unwrap();
-        let raw = parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(raw.mic.enabled);
-        assert_eq!(raw.mic.mic_gain, 0.5);
-
-        let path = write_config(&dir, "[mic.extra]\nx = 1\n");
-        set_mic_enabled(&path, true).unwrap();
-        let raw = parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(raw.mic.enabled);
-    }
-
-    #[test]
-    fn set_mic_enabled_fails_cleanly_on_a_malformed_file() {
-        let dir = TempDir::new("config-mic-malformed");
-        for text in ["master_gain = [\n", "mic = 5\n"] {
-            let path = write_config(&dir, text);
-            let err = set_mic_enabled(&path, true).unwrap_err();
-            let msg = format!("{err:#}");
-            assert!(msg.contains("config.toml"), "{msg}");
-            assert_eq!(fs::read_to_string(&path).unwrap(), text);
-            assert_eq!(files_in(&dir), [".config.toml.lock", "config.toml"]);
-        }
     }
 
     #[test]
@@ -798,7 +805,7 @@ mod tests {
                 let path = path.clone();
                 std::thread::spawn(move || {
                     for _ in 0..10 {
-                        update_config(&path, |doc| {
+                        update_config(&path, |doc, _| {
                             let count = doc["count"].as_integer().unwrap_or(0);
                             // Widen the window between the read and the write.
                             std::thread::sleep(Duration::from_millis(2));
@@ -867,41 +874,6 @@ mod tests {
             files_in(&dir),
             [".config.toml.lock", ".config.toml.tmp", "config.toml"]
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn set_mic_enabled_writes_through_a_symlink_and_keeps_the_mode() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let dir = TempDir::new("config-mic-symlink");
-        let target = dir.path().join("real.toml");
-        fs::write(&target, "master_gain = 0.5\n").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-        let link = dir.path().join("config.toml");
-        symlink(&target, &link).unwrap();
-
-        set_mic_enabled(&link, true).unwrap();
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        let raw = parse(&fs::read_to_string(&target).unwrap()).unwrap();
-        assert!(raw.mic.enabled);
-        assert_eq!(raw.master_gain, 0.5);
-        let mode = fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[test]
-    fn set_mic_enabled_on_a_missing_file_names_the_path() {
-        let dir = TempDir::new("config-mic-missing");
-        let path = dir.path().join("missing.toml");
-        let err = set_mic_enabled(&path, true).unwrap_err();
-        assert!(format!("{err:#}").contains("missing.toml"), "{err:#}");
-        assert!(!path.exists());
     }
 
     #[test]
@@ -1076,6 +1048,9 @@ mod tests {
             );
         }
         assert_eq!(BUILTIN_SOUNDS[0].name, "demo");
+        assert_eq!(BUILTIN_SOUNDS[1].name, "rimshot");
+        assert_eq!(DEFAULT_SOUND, builtin("rimshot").unwrap());
+        assert_eq!(BUILTIN_SOUNDS.len(), 13);
     }
 
     #[test]
@@ -1107,32 +1082,39 @@ mod tests {
         for row in &rows {
             assert!(row.ends_with("| CC0 1.0 |"), "not CC0: {row}");
         }
-        // Both follow `sources.txt` order.
+        // `SOURCES.md` follows `sources.txt` order and the registry follows
+        // display order, so they are compared as sets.
         let listed: Vec<&str> = rows
             .iter()
             .filter_map(|row| row.strip_prefix("| `builtin:")?.split('`').next())
             .collect();
-        let expected: Vec<&str> = BUILTIN_SOUNDS
+        let listed_set: std::collections::BTreeSet<&str> = listed.iter().copied().collect();
+        assert_eq!(listed_set.len(), listed.len(), "duplicate row: {listed:?}");
+        let expected: std::collections::BTreeSet<&str> = BUILTIN_SOUNDS
             .iter()
             .filter(|entry| entry.name != "demo")
             .map(|entry| entry.name)
             .collect();
-        assert_eq!(listed, expected);
+        assert_eq!(listed_set, expected);
     }
 
     #[test]
-    fn every_ogg_in_the_assets_folder_is_a_registry_entry() {
-        let mut found = 0;
+    fn the_ogg_files_in_the_assets_folder_are_the_registry_without_the_demo() {
+        let mut found = std::collections::BTreeSet::new();
         for item in fs::read_dir(sounds_dir()).unwrap() {
             let path = item.unwrap().path();
             if path.extension().and_then(OsStr::to_str) != Some("ogg") {
                 continue;
             }
-            found += 1;
             let stem = path.file_stem().and_then(OsStr::to_str).unwrap();
-            assert!(builtin(stem).is_some(), "{stem}.ogg is not in the registry");
+            found.insert(stem.to_owned());
         }
-        assert_eq!(found, BUILTIN_SOUNDS.len() - 1);
+        let expected: std::collections::BTreeSet<String> = BUILTIN_SOUNDS
+            .iter()
+            .filter(|entry| entry.name != "demo")
+            .map(|entry| entry.name.to_owned())
+            .collect();
+        assert_eq!(found, expected);
     }
 
     #[test]

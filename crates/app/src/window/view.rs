@@ -1,0 +1,1491 @@
+//! The main window's egui view.
+//!
+//! Only this file (and the painter) knows egui. The view draws the
+//! [`WindowModel`] and turns clicks and keys into calls on the pure parts:
+//! edits come from the model as `ConfigEdit`s and go to the shell through
+//! [`WindowHost::edit`]; the hotkey field drives [`HotkeyCapture`]; the
+//! Play buttons drive [`Auditions`]; the indicator chip opens the
+//! [`ReportPanel`].
+//!
+//! Every change is written through at once: there is no Save or Cancel.
+//! After each edit (successful or not) the model is read again from the
+//! shell's committed state, so the window always shows what is on disk.
+//!
+//! The file picker runs asynchronously: the shell creates the
+//! [`audio_file_dialog`]'s future on the loop thread with the window as
+//! parent and hands it to [`spawn_blocking_on`]; the result comes back as a
+//! [`PickerResult`] tagged with the window generation it was asked for, and
+//! a result for an older window is dropped.
+
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::Instant;
+
+use anyhow::Result;
+use babound_engine::MicStatus;
+use egui::{
+    Align, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel, RichText,
+    ScrollArea, Slider, TextEdit, TextStyle, ThemePreference, Ui, Vec2,
+};
+
+use crate::config_edit::ConfigEdit;
+use crate::controller::Invalidated;
+use crate::hotkey_capture::HotkeyCapture;
+use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
+use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
+use crate::mic_report::ProbeResult;
+use crate::platform::{self, HotkeyKeys, HotkeyStyle};
+use crate::sound_list::SoundId;
+use crate::tray::{IndicatorState, mic_indicator};
+use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
+use crate::window::keys::{self, KeyCapture, Mods};
+use crate::window::layout::{
+    COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, columns, elide_end, elide_middle,
+};
+use crate::window::model::{
+    AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, Snapshot, WindowModel,
+};
+use crate::window::report::{ReportPanel, ReportText};
+
+/// The window's title, also its heading.
+pub const TITLE: &str = "Sound-Babound";
+
+/// The notice shown where global hotkeys cannot work.
+pub const WAYLAND_NOTICE: &str = "Global hotkeys are not available in this Wayland session. \
+     Play sounds from the tray menu or with the Play buttons.";
+
+/// The master volume slider's tooltip: auditions do not follow it.
+pub const GAIN_TOOLTIP: &str = "The volume of the sounds sent to the call and played \
+     on this computer. The window's Play buttons always play at full volume (1.0).";
+
+/// The hotkey field's tooltip.
+const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
+     clicking the field again or elsewhere cancels.";
+
+/// The room the banner keeps for its Reload button, beside the path.
+const RELOAD_WIDTH: f32 = 72.0;
+
+/// The Play button's tooltip.
+const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
+     never into the call.";
+
+/// What the view needs from the shell: the committed state and the calls
+/// that change it.
+pub trait WindowHost {
+    /// The controller's committed state.
+    fn snapshot(&self) -> Snapshot<'_>;
+    /// Saves and applies an edit (`Controller::edit`, plus whatever the
+    /// shell refreshes after it, such as the tray menu).
+    fn edit(&mut self, edit: ConfigEdit) -> Result<()>;
+    /// Re-reads the config file (`Controller::reload`).
+    fn reload(&mut self) -> Result<Invalidated>;
+    /// Suspends the hotkeys (`Controller::suspend`), then posts the
+    /// capture's ack through the loop, which comes back as
+    /// [`WindowView::capture_ack`].
+    fn suspend_hotkeys(&mut self, id: CaptureId);
+    /// Registers the latest committed bindings again (`Controller::resume`).
+    fn resume_hotkeys(&mut self);
+    /// The live mic status (`tray::tray_mic_status`).
+    fn mic_status(&self) -> MicStatus;
+    /// Opens the file picker with the window as parent; its result comes
+    /// back as [`WindowView::picked`] with `tag`.
+    fn open_picker(&mut self, tag: u64);
+    /// Queues the report probe `id` on the probe worker; its result comes
+    /// back as [`WindowView::probe_finished`].
+    fn request_probe(&mut self, id: u64);
+}
+
+/// What the view takes from the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewPlatform {
+    /// How hotkeys are spelled.
+    pub style: HotkeyStyle,
+    /// Which of egui's two key names the hotkey field records.
+    pub keys: HotkeyKeys,
+    /// Whether global hotkeys work (false on Wayland: a notice says so).
+    pub hotkeys_supported: bool,
+    /// The report's advice for a virtual device that is not found.
+    pub missing_hint: &'static str,
+}
+
+impl ViewPlatform {
+    /// The running platform's.
+    pub fn current() -> ViewPlatform {
+        ViewPlatform {
+            style: platform::hotkey_style(),
+            keys: platform::hotkey_keys(),
+            hotkeys_supported: platform::global_hotkeys_supported(),
+            missing_hint: platform::virtual_device_missing_hint(),
+        }
+    }
+}
+
+/// A file picker's result, tagged with the window generation it was asked
+/// for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerResult {
+    pub tag: u64,
+    /// `None` when the picker was cancelled.
+    pub path: Option<PathBuf>,
+}
+
+/// The two views of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// The sound list.
+    List,
+    /// The settings: minimize to tray, the Stop all hotkey, the volume.
+    Settings,
+}
+
+/// Something the user did while a frame was drawn, carried out once it is.
+#[derive(Debug, Clone, PartialEq)]
+enum Intent {
+    Edit(ConfigEdit),
+    SetName(SoundId, String),
+    CommitName(SoundId),
+    /// The row's remove button. The edit is made when the intent is
+    /// carried out, after the earlier intents of the frame (a name the
+    /// click committed), so it targets the entry as they left it.
+    Remove(SoundId),
+    Capture(CaptureTarget),
+    Audition(SoundId),
+    AddSound,
+    Reload,
+    ToggleReport,
+    SwitchPage,
+    GainDraft(f32),
+    GainCommit(f32),
+    DismissMessage,
+}
+
+/// The main window's view state; see the module docs.
+pub struct WindowView<S> {
+    model: WindowModel,
+    capture: HotkeyCapture,
+    auditions: Auditions<S>,
+    report: ReportPanel,
+    platform: ViewPlatform,
+    page: Page,
+    /// The last failed edit, audition or pick.
+    message: Option<String>,
+    /// The master volume while its slider is dragged.
+    gain_draft: Option<f32>,
+    /// The window generation: async results tagged with an older one land
+    /// on no window and are dropped. Bumped by
+    /// [`forget_async_tags`](WindowView::forget_async_tags).
+    generation: u64,
+    /// Whether a picker of this generation is open.
+    picker_open: bool,
+    /// The list's columns in the last frame.
+    last_columns: Option<Columns>,
+}
+
+impl<S: AuditionSpawner> WindowView<S> {
+    /// The view of `host`'s committed state. Only reads.
+    pub fn new(host: &impl WindowHost, auditions: Auditions<S>, platform: ViewPlatform) -> Self {
+        WindowView {
+            model: WindowModel::new(host.snapshot(), platform.style),
+            capture: HotkeyCapture::new(),
+            auditions,
+            report: ReportPanel::new(platform.missing_hint),
+            platform,
+            page: Page::List,
+            message: None,
+            gain_draft: None,
+            generation: 0,
+            picker_open: false,
+            last_columns: None,
+        }
+    }
+
+    /// Reads the committed state again (after an edit made elsewhere, such
+    /// as the tray's mic toggle). Stops an audition and ends a capture
+    /// aimed at a row that is gone.
+    pub fn refresh(&mut self, host: &mut impl WindowHost) {
+        let removed = self.model.refresh(host.snapshot());
+        for id in removed {
+            self.auditions.sound_removed(id);
+            if self
+                .capture
+                .target_removed(CaptureTarget::Sound(id))
+                .is_some()
+            {
+                host.resume_hotkeys();
+            }
+        }
+        if !self.model.editable() {
+            self.finish_capture(CaptureEnd::Reload, host);
+        }
+    }
+
+    /// The config was reloaded (from the tray or the banner), `ok` if it
+    /// loaded: every draft is dropped, and after a successful reload every
+    /// sound id is stale, so the audition stops and a capture ends.
+    pub fn config_reloaded(&mut self, host: &mut impl WindowHost, ok: bool) {
+        self.model.reload(host.snapshot());
+        self.report.invalidate();
+        self.gain_draft = None;
+        if ok {
+            self.auditions.invalidate();
+            self.finish_capture(CaptureEnd::Reload, host);
+        } else if !self.model.editable() {
+            self.finish_capture(CaptureEnd::Reload, host);
+        }
+    }
+
+    /// The capture's ack came back through the loop: arms the field if it
+    /// is the pending request.
+    pub fn capture_ack(&mut self, id: CaptureId) -> bool {
+        self.capture.ack(id)
+    }
+
+    /// An audition's child exited; a failure's message is shown.
+    pub fn audition_exited(&mut self, id: u64, report: ExitReport) {
+        if let Some(message) = self.auditions.exited(id, report) {
+            self.message = Some(message);
+        }
+    }
+
+    /// Stop all (from the tray or its hotkey) stops the audition too.
+    pub fn stop_all(&mut self) {
+        self.auditions.stop_all();
+    }
+
+    /// A file picker came back. A result for an older window is dropped;
+    /// a picked file is added as a new entry.
+    pub fn picked(&mut self, result: PickerResult, host: &mut impl WindowHost) {
+        if result.tag != self.generation {
+            tracing::debug!(tag = result.tag, "stale file picker result dropped");
+            return;
+        }
+        self.picker_open = false;
+        let Some(path) = result.path else {
+            return;
+        };
+        match self.model.add_file(&path) {
+            Ok(Some(edit)) => self.apply(edit, host),
+            Ok(None) => {}
+            Err(message) => self.message = Some(message),
+        }
+    }
+
+    /// A report probe came back.
+    pub fn probe_finished(&mut self, result: ProbeResult, now: Instant) -> bool {
+        self.report.finished(result, now)
+    }
+
+    /// Requests a report probe if one is due. The shell calls it when the
+    /// loop wakes for [`next_due`](WindowView::next_due); every frame does
+    /// too.
+    pub fn tick(&mut self, host: &mut impl WindowHost, now: Instant) {
+        if let Some(id) = self.report.poll(now) {
+            host.request_probe(id);
+        }
+    }
+
+    /// When the view next needs the loop to wake (a report probe).
+    pub fn next_due(&self, now: Instant) -> Option<Instant> {
+        self.report.next_due(now)
+    }
+
+    /// Hiding, step 1: stops the audition and reaps its child.
+    pub fn stop_audition(&mut self) {
+        self.auditions.stop();
+    }
+
+    /// Ends the capture, if any, for `reason`; returns whether the hotkeys
+    /// must be resumed.
+    pub fn end_capture(&mut self, reason: CaptureEnd) -> bool {
+        self.capture.end(reason).is_some()
+    }
+
+    /// Hiding: drops every draft (names, hotkeys and the volume).
+    pub fn drop_drafts(&mut self) {
+        self.model.drop_drafts();
+        self.gain_draft = None;
+    }
+
+    /// Hiding: forgets the window's async work. A picker or probe result
+    /// asked for before now is dropped, and the report panel collapses.
+    /// The view returns to the sound list and its message is cleared, so
+    /// the next window starts fresh.
+    pub fn forget_async_tags(&mut self) {
+        self.generation += 1;
+        self.picker_open = false;
+        self.report.close();
+        self.page = Page::List;
+        self.message = None;
+    }
+
+    /// The shutdown: cancels the capture without a resume and refuses later
+    /// requests.
+    pub fn shutdown_capture(&mut self) {
+        self.capture.shutdown();
+    }
+
+    /// Draws one frame into `ui` (the root of the pass).
+    pub fn ui(&mut self, ui: &mut Ui, host: &mut impl WindowHost) {
+        self.tick(host, Instant::now());
+        if !ui.input(|input| input.focused) {
+            self.finish_capture(CaptureEnd::FocusLost, host);
+        }
+        self.capture_keys(ui.ctx(), host);
+
+        let mut intents = Vec::new();
+        let status = host.mic_status();
+        Panel::top("header")
+            .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
+            .show(ui, |ui| self.header(ui, &status, &mut intents));
+        if self.message.is_some() {
+            Panel::bottom("message")
+                .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
+                .show(ui, |ui| self.message_line(ui, &mut intents));
+        }
+        CentralPanel::default()
+            .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
+            .show(ui, |ui| {
+                self.banner(ui, &mut intents);
+                match self.page {
+                    Page::List => self.list(ui, &mut intents),
+                    Page::Settings => self.settings(ui, &mut intents),
+                }
+            });
+
+        // A click anywhere but on a hotkey field cancels the capture.
+        let field_clicked = intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Capture(_)));
+        if !field_clicked && ui.input(|input| input.pointer.any_click()) {
+            self.finish_capture(CaptureEnd::Cancel, host);
+        }
+        for intent in intents {
+            self.carry_out(intent, host);
+        }
+    }
+
+    /// Carries out one intent of the frame.
+    fn carry_out(&mut self, intent: Intent, host: &mut impl WindowHost) {
+        match intent {
+            Intent::Edit(edit) => self.apply(edit, host),
+            Intent::SetName(id, text) => self.model.set_name(id, &text),
+            Intent::CommitName(id) => {
+                if let Some(edit) = self.model.commit_name(id) {
+                    self.apply(edit, host);
+                }
+            }
+            Intent::Remove(id) => {
+                if let Some(edit) = self.model.remove(id) {
+                    self.apply(edit, host);
+                }
+            }
+            Intent::Capture(target) => {
+                for effect in self.capture.request(target) {
+                    match effect {
+                        CaptureEffect::Suspend(id) => host.suspend_hotkeys(id),
+                        CaptureEffect::Resume => host.resume_hotkeys(),
+                    }
+                }
+            }
+            Intent::Audition(id) => {
+                let name = self.model.row(id).map(|row| row.name).unwrap_or_default();
+                let Some(source) = self.model.source(id) else {
+                    return;
+                };
+                match self.auditions.toggle(id, &name, source) {
+                    Ok(()) if self.auditions.playing().is_some() => self.message = None,
+                    Ok(()) => {}
+                    Err(message) => self.message = Some(message),
+                }
+            }
+            Intent::AddSound => {
+                if !self.picker_open {
+                    self.picker_open = true;
+                    host.open_picker(self.generation);
+                }
+            }
+            Intent::Reload => {
+                let ok = match host.reload() {
+                    Ok(Invalidated) => {
+                        self.message = None;
+                        true
+                    }
+                    Err(err) => {
+                        self.message = Some(format!("{err:#}"));
+                        false
+                    }
+                };
+                self.config_reloaded(host, ok);
+            }
+            Intent::ToggleReport => self.report.toggle(),
+            Intent::SwitchPage => {
+                self.finish_capture(CaptureEnd::ViewSwitch, host);
+                self.gain_draft = None;
+                self.page = match self.page {
+                    Page::List => Page::Settings,
+                    Page::Settings => Page::List,
+                };
+            }
+            Intent::GainDraft(gain) => self.gain_draft = Some(gain),
+            Intent::GainCommit(gain) => {
+                self.gain_draft = None;
+                if let Some(edit) = self.model.set_master_gain(gain) {
+                    self.apply(edit, host);
+                }
+            }
+            Intent::DismissMessage => self.message = None,
+        }
+    }
+
+    /// Saves `edit` and reads the committed state again.
+    fn apply(&mut self, edit: ConfigEdit, host: &mut impl WindowHost) {
+        match host.edit(edit) {
+            Ok(()) => self.message = None,
+            Err(err) => self.message = Some(format!("{err:#}")),
+        }
+        self.report.invalidate();
+        self.refresh(host);
+    }
+
+    /// Ends the capture for `reason`, resuming the hotkeys if it ended one.
+    fn finish_capture(&mut self, reason: CaptureEnd, host: &mut impl WindowHost) {
+        if self.end_capture(reason) {
+            host.resume_hotkeys();
+        }
+    }
+
+    /// While a field captures, takes every key event (and the clipboard
+    /// events egui makes of some shortcuts) away from the other widgets;
+    /// once the field is armed, the first press that sets or clears it ends
+    /// the capture.
+    fn capture_keys(&mut self, ctx: &egui::Context, host: &mut impl WindowHost) {
+        if self.capture.target().is_none() {
+            return;
+        }
+        let armed = self.capture.is_armed();
+        let keys = self.platform.keys;
+        let mut pressed = None;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| match event {
+                Event::Key {
+                    key,
+                    physical_key,
+                    pressed: down,
+                    repeat,
+                    modifiers,
+                } => {
+                    if armed && *down && !*repeat && pressed.is_none() {
+                        let mods = Mods::from_ui(
+                            modifiers.command,
+                            modifiers.ctrl,
+                            modifiers.mac_cmd,
+                            modifiers.alt,
+                            modifiers.shift,
+                        );
+                        match keys::capture_text(
+                            keys,
+                            mods,
+                            key.name(),
+                            physical_key.map(|key| key.name()),
+                        ) {
+                            KeyCapture::Ignore => {}
+                            capture => pressed = Some(capture),
+                        }
+                    }
+                    false
+                }
+                // egui-winit turns the clipboard shortcuts (CmdOrCtrl+C, X
+                // and V, and Shift+Delete, Ctrl+Insert and Shift+Insert on
+                // Windows) into these instead of key events. They stay out
+                // of the field on purpose, since a global hotkey on them
+                // would take copy and paste from every app.
+                Event::Text(_)
+                | Event::Copy
+                | Event::Cut
+                | Event::Paste(_)
+                | Event::PasteImage(_) => false,
+                _ => true,
+            });
+        });
+        let Some(key) = pressed else {
+            return;
+        };
+        let Some(captured) = self.capture.key(key) else {
+            return;
+        };
+        if let Some(edit) = self.model.captured(captured.target, captured.hotkey) {
+            self.apply(edit, host);
+        }
+        if captured.resume.is_some() {
+            host.resume_hotkeys();
+        }
+    }
+
+    /// The title, the mic toggle, the indicator chip, the gear, the Wayland
+    /// notice and, when open, the full report.
+    fn header(&self, ui: &mut Ui, status: &MicStatus, intents: &mut Vec<Intent>) {
+        let enabled = self.model.mic_enabled();
+        let indicator = mic_indicator(enabled, status);
+        ui.horizontal(|ui| {
+            ui.heading(TITLE);
+            ui.add_space(COLUMN_GAP);
+            let mut on = enabled;
+            if ui
+                .add_enabled(self.model.editable(), Checkbox::new(&mut on, "Mic to call"))
+                .on_hover_text("Sends the sounds, and your microphone, into the call")
+                .changed()
+                && let Some(edit) = self.model.set_mic_enabled(on)
+            {
+                intents.push(Intent::Edit(edit));
+            }
+            let color = indicator_color(ui, indicator.state);
+            let chip = RichText::new(format!("● {}", indicator.text)).color(color);
+            if ui
+                .selectable_label(self.report.is_open(), chip)
+                .on_hover_text("Shows the full virtual mic report")
+                .clicked()
+            {
+                intents.push(Intent::ToggleReport);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .selectable_label(self.page == Page::Settings, RichText::new("⚙").size(18.0))
+                    .on_hover_text("Settings")
+                    .clicked()
+                {
+                    intents.push(Intent::SwitchPage);
+                }
+            });
+        });
+        if !self.platform.hotkeys_supported {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().warn_fg_color, WAYLAND_NOTICE);
+        }
+        if self.report.is_open() {
+            ui.add_space(4.0);
+            Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match self.report.text() {
+                    ReportText::Checking => {
+                        ui.weak("Checking…");
+                    }
+                    ReportText::Report(report) => {
+                        ui.monospace(report.text.trim_end());
+                    }
+                }
+            });
+        }
+    }
+
+    /// The banner of a config file that did not load, with Reload.
+    fn banner(&self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        let Some(banner) = self.model.banner() else {
+            return;
+        };
+        let error = ui.visuals().error_fg_color;
+        Frame::group(ui.style())
+            .stroke((1.0, error))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.colored_label(
+                    error,
+                    "The config file could not be loaded. Nothing can be changed until it loads.",
+                );
+                ui.label(banner.error);
+                ui.horizontal(|ui| {
+                    // The path's start and its file name stay; the full
+                    // path is the tooltip when it is cut.
+                    let font = TextStyle::Body.resolve(ui.style());
+                    let width = ui.available_width() - RELOAD_WIDTH - COLUMN_GAP;
+                    let path = banner.path.display().to_string();
+                    let elided = elide_middle(&path, width.max(0.0), measure(ui.ctx(), &font));
+                    let label = ui.weak(elided.text);
+                    if let Some(full) = elided.tooltip {
+                        label.on_hover_text(full);
+                    }
+                    if ui.button("Reload").clicked() {
+                        intents.push(Intent::Reload);
+                    }
+                });
+            });
+        ui.add_space(COLUMN_GAP);
+    }
+
+    /// The last error, with a button to dismiss it.
+    fn message_line(&self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        let Some(message) = &self.message else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                intents.push(Intent::DismissMessage);
+            }
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        });
+    }
+
+    /// The sound list and "Add sound…".
+    fn list(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        let width = (ui.available_width() - SCROLL_BAR_WIDTH).max(0.0);
+        let columns = columns(width);
+        self.last_columns = Some(columns);
+        let rows = self.model.rows();
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+                for row in &rows {
+                    self.row(ui, row, columns, intents);
+                }
+                ui.add_space(COLUMN_GAP);
+                if ui
+                    .add_enabled(
+                        self.model.editable() && !self.picker_open,
+                        Button::new("Add sound…"),
+                    )
+                    .on_hover_text("Adds an audio file (WAV, FLAC, OGG or MP3) as a new sound")
+                    .clicked()
+                {
+                    intents.push(Intent::AddSound);
+                }
+            });
+    }
+
+    /// One row: name, Play/Stop, the hotkey field and remove, then its
+    /// problems.
+    fn row(&self, ui: &mut Ui, row: &RowView, columns: Columns, intents: &mut Vec<Intent>) {
+        ui.horizontal(|ui| {
+            cell(ui, columns.name, |ui| {
+                if row.name_editable {
+                    let mut text = row.name.clone();
+                    let response =
+                        ui.add(TextEdit::singleline(&mut text).desired_width(columns.name));
+                    if response.changed() {
+                        intents.push(Intent::SetName(row.id, text));
+                    }
+                    if response.lost_focus() {
+                        intents.push(Intent::CommitName(row.id));
+                    }
+                } else {
+                    let font = TextStyle::Body.resolve(ui.style());
+                    let elided = elide_end(&row.name, columns.name, measure(ui.ctx(), &font));
+                    let response = ui.label(elided.text);
+                    if let Some(full) = elided.tooltip {
+                        response.on_hover_text(full);
+                    }
+                }
+            });
+            cell(ui, columns.play, |ui| {
+                let playing = self.auditions.playing() == Some(row.id);
+                let button = Button::new(if playing { "Stop" } else { "Play" })
+                    .min_size(Vec2::new(columns.play, 0.0));
+                let response = ui.add_enabled(row.playable.is_ok(), button);
+                let response = match &row.playable {
+                    Ok(()) => response.on_hover_text(PLAY_TOOLTIP),
+                    Err(reason) => response.on_disabled_hover_text(reason),
+                };
+                if response.clicked() {
+                    intents.push(Intent::Audition(row.id));
+                }
+            });
+            cell(ui, columns.hotkey, |ui| {
+                let target = CaptureTarget::Sound(row.id);
+                if self.hotkey_field(
+                    ui,
+                    target,
+                    &row.hotkey_label,
+                    row.hotkey_draft,
+                    columns.hotkey,
+                ) {
+                    intents.push(Intent::Capture(target));
+                }
+            });
+            cell(ui, columns.remove, |ui| {
+                if row.removable
+                    && ui
+                        .add(Button::new("🗙").min_size(Vec2::new(columns.remove, 0.0)))
+                        .on_hover_text("Removes this sound from the list")
+                        .clicked()
+                {
+                    intents.push(Intent::Remove(row.id));
+                }
+            });
+        });
+        for problem in &row.problems {
+            ui.colored_label(ui.visuals().error_fg_color, self.model.describe(problem));
+        }
+        if row.refused {
+            ui.colored_label(ui.visuals().warn_fg_color, REFUSED_TEXT);
+        }
+    }
+
+    /// The settings view.
+    fn settings(&self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        let editable = self.model.editable();
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.heading("Settings");
+
+        let mut minimize = self.model.minimize_to_tray();
+        if ui
+            .add_enabled(editable, Checkbox::new(&mut minimize, "Minimize to tray"))
+            .on_hover_text(
+                "On: closing the window keeps the app running in the tray. Off: closing the window quits.",
+            )
+            .changed()
+            && let Some(edit) = self.model.set_minimize_to_tray(minimize)
+        {
+            intents.push(Intent::Edit(edit));
+        }
+
+        let stop_all = self.model.stop_all();
+        ui.horizontal(|ui| {
+            ui.label("Stop all hotkey");
+            if self.hotkey_field(
+                ui,
+                CaptureTarget::StopAll,
+                &stop_all.hotkey_label,
+                stop_all.hotkey_draft,
+                crate::window::layout::HOTKEY_WIDTH,
+            ) {
+                intents.push(Intent::Capture(CaptureTarget::StopAll));
+            }
+        });
+        if let Some(problem) = stop_all.problem {
+            let text = self.model.describe(&Problem::Hotkey(problem));
+            ui.colored_label(ui.visuals().error_fg_color, text);
+        }
+        if stop_all.refused {
+            ui.colored_label(ui.visuals().warn_fg_color, REFUSED_TEXT);
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Master volume");
+            let mut gain = self.gain_draft.unwrap_or(self.model.master_gain());
+            let response = ui
+                .add_enabled(
+                    editable,
+                    Slider::new(&mut gain, MIN_GAIN..=MAX_GAIN).fixed_decimals(2),
+                )
+                .on_hover_text(GAIN_TOOLTIP);
+            if response.changed() {
+                intents.push(Intent::GainDraft(gain));
+            }
+            // Committed on release; a keyboard change has no drag.
+            if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                intents.push(Intent::GainCommit(gain));
+            }
+        });
+    }
+
+    /// A hotkey field: the binding's label, "Waiting…" until the capture's
+    /// ack, then "Press a key…". Returns whether it was clicked.
+    fn hotkey_field(
+        &self,
+        ui: &mut Ui,
+        target: CaptureTarget,
+        label: &str,
+        draft: bool,
+        width: f32,
+    ) -> bool {
+        let state = self.capture.state();
+        let text = match state {
+            CaptureState::Requested { target: t, .. } if t == target => {
+                RichText::new("Waiting…").weak()
+            }
+            CaptureState::Armed { target: t } if t == target => RichText::new("Press a key…"),
+            _ if label.is_empty() => RichText::new("None").weak(),
+            _ => {
+                let font = TextStyle::Button.resolve(ui.style());
+                let inner = width - 2.0 * ui.spacing().button_padding.x;
+                let elided = elide_end(label, inner, measure(ui.ctx(), &font));
+                let text = RichText::new(elided.text);
+                if draft {
+                    text.italics().color(ui.visuals().error_fg_color)
+                } else {
+                    text
+                }
+            }
+        };
+        let capturing = self.capture.target() == Some(target);
+        // While the config is broken nothing can be saved, so nothing is
+        // captured either.
+        ui.add_enabled(
+            self.model.editable(),
+            Button::new(text)
+                .selected(capturing)
+                .min_size(Vec2::new(width, 0.0)),
+        )
+        .on_hover_text(HOTKEY_TOOLTIP)
+        .clicked()
+    }
+}
+
+/// Sets up the context's look: the system theme, and the spacing and type
+/// sizes the layout assumes. Call once per context.
+pub fn setup_context(ctx: &egui::Context) {
+    ctx.set_theme(ThemePreference::System);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(COLUMN_GAP, 6.0);
+        style.spacing.button_padding = Vec2::new(8.0, 4.0);
+        style.spacing.interact_size.y = ROW_HEIGHT - 6.0;
+        let sizes = [
+            (TextStyle::Heading, FontId::proportional(20.0)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Monospace, FontId::monospace(12.5)),
+            (TextStyle::Small, FontId::proportional(11.0)),
+        ];
+        for (style_name, font) in sizes {
+            style.text_styles.insert(style_name, font);
+        }
+    });
+}
+
+/// The indicator chip's color for `state`.
+fn indicator_color(ui: &Ui, state: IndicatorState) -> Color32 {
+    let visuals = ui.visuals();
+    match state {
+        IndicatorState::Off => visuals.weak_text_color(),
+        IndicatorState::Starting => visuals.warn_fg_color,
+        IndicatorState::On => Color32::from_rgb(0x2e, 0xa0, 0x43),
+        IndicatorState::Problem => visuals.error_fg_color,
+    }
+}
+
+/// A fixed-width cell of a row, its content centered vertically.
+fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, ROW_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_width(width);
+            add(ui);
+        },
+    );
+}
+
+/// Measures text in `font`, for the elision helpers.
+fn measure(ctx: &egui::Context, font: &FontId) -> impl Fn(&str) -> f32 {
+    let ctx = ctx.clone();
+    let font = font.clone();
+    move |text: &str| {
+        ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        })
+    }
+}
+
+/// The "Add sound…" picker: one audio file. The shell sets the window as
+/// its parent and creates its future on the loop thread.
+pub fn audio_file_dialog() -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_title("Add sound")
+        .add_filter("Audio", AUDIO_EXTENSIONS)
+}
+
+/// Wakes the thread blocked in [`block_on`].
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Runs `future` to completion on this thread, parking it between polls.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = TaskContext::from_waker(&waker);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        thread::park();
+    }
+}
+
+/// Blocks on `future` on a helper thread and hands its output to
+/// `deliver` there (in the app, a loop event through the proxy).
+pub fn spawn_blocking_on<F>(
+    future: F,
+    deliver: impl FnOnce(F::Output) + Send + 'static,
+) -> io::Result<()>
+where
+    F: Future + Send + 'static,
+{
+    thread::Builder::new()
+        .name("file-picker".to_string())
+        .spawn(move || deliver(block_on(future)))
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::actions::Soundboard;
+    use crate::config::{self, BUILTIN_SOUNDS};
+    use crate::config_edit::EntryTarget;
+    use crate::controller::{ConfigState, Revision};
+    use crate::hotkeys;
+    use crate::sound_list::ListChange;
+    use crate::window::audition::RunningAudition;
+    use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
+    use crate::window::layout::{DEFAULT_SIZE, list_width};
+
+    /// Every egui key either maps to a config key name that a hotkey can use
+    /// or is listed as unsupported, so a key egui renames or adds shows up
+    /// here instead of being silently ignored by the window.
+    #[test]
+    fn every_egui_key_is_mapped_or_listed_as_unsupported() {
+        let mut wrong = Vec::new();
+        for key in egui::Key::ALL {
+            let name = key.name();
+            match config_key_name(name) {
+                Some(_) if UNSUPPORTED_UI_KEYS.contains(&name) => {
+                    wrong.push(format!("{name} is both mapped and listed as unsupported"));
+                }
+                Some(config) => {
+                    if hotkeys::parse_hotkey(&format!("CmdOrCtrl+Shift+{config}")).is_err() {
+                        wrong.push(format!(
+                            "{name} maps to {config}, which parse_hotkey rejects"
+                        ));
+                    }
+                }
+                None if UNSUPPORTED_UI_KEYS.contains(&name) => {}
+                None => wrong.push(format!(
+                    "{name} is neither mapped nor listed as unsupported"
+                )),
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "egui keys out of step:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    struct Killed;
+
+    impl RunningAudition for Killed {
+        fn kill(&mut self) {}
+    }
+
+    /// Records the auditions it starts; nothing is played.
+    #[derive(Default)]
+    struct FakeSpawner {
+        spawned: Vec<(u64, String)>,
+    }
+
+    impl AuditionSpawner for FakeSpawner {
+        fn spawn(&mut self, id: u64, target: &OsStr) -> Result<Box<dyn RunningAudition>> {
+            self.spawned
+                .push((id, target.to_string_lossy().into_owned()));
+            Ok(Box::new(Killed))
+        }
+    }
+
+    /// The committed state of a config text, and a record of the calls.
+    struct FakeHost {
+        state: ConfigState,
+        board: Soundboard,
+        refused: HashSet<u32>,
+        edits: Vec<ConfigEdit>,
+        suspended: Vec<CaptureId>,
+        resumes: usize,
+        pickers: Vec<u64>,
+        probes: Vec<u64>,
+        /// What the next `edit` does: fail with this text, or commit this
+        /// config text with this list change. `None`: commit nothing new.
+        next_edit: Option<Result<(String, ListChange), String>>,
+        /// What the next `reload` does: install this config text with fresh
+        /// ids, or fail and leave the config broken with this error.
+        /// `None`: succeed without a change.
+        next_reload: Option<Result<String, String>>,
+    }
+
+    impl FakeHost {
+        fn of(text: &str) -> FakeHost {
+            let raw = config::parse(text).unwrap();
+            FakeHost {
+                board: Soundboard::load(&raw, Path::new("/cfg")),
+                state: ConfigState::Ok(Revision { number: 1, raw }),
+                refused: HashSet::new(),
+                edits: Vec::new(),
+                suspended: Vec::new(),
+                resumes: 0,
+                pickers: Vec::new(),
+                probes: Vec::new(),
+                next_edit: None,
+                next_reload: None,
+            }
+        }
+    }
+
+    impl WindowHost for FakeHost {
+        fn snapshot(&self) -> Snapshot<'_> {
+            Snapshot {
+                state: &self.state,
+                list: self.board.list(),
+                map: self.board.map(),
+                refused: &self.refused,
+            }
+        }
+
+        fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+            self.edits.push(edit);
+            match self.next_edit.take() {
+                None => Ok(()),
+                Some(Err(error)) => Err(anyhow::anyhow!(error)),
+                Some(Ok((text, change))) => {
+                    let raw = config::parse(&text).unwrap();
+                    self.board.rebuild(&raw, Path::new("/cfg"), change);
+                    self.state = ConfigState::Ok(Revision { number: 2, raw });
+                    Ok(())
+                }
+            }
+        }
+
+        fn reload(&mut self) -> Result<Invalidated> {
+            match self.next_reload.take() {
+                None => Ok(Invalidated),
+                Some(Err(error)) => {
+                    self.state = ConfigState::Broken {
+                        error: error.clone(),
+                        path: PathBuf::from("/cfg/config.toml"),
+                    };
+                    Err(anyhow::anyhow!(error))
+                }
+                Some(Ok(text)) => {
+                    let raw = config::parse(&text).unwrap();
+                    self.board = self.board.reloaded(&raw, Path::new("/cfg"));
+                    self.state = ConfigState::Ok(Revision { number: 2, raw });
+                    Ok(Invalidated)
+                }
+            }
+        }
+
+        fn suspend_hotkeys(&mut self, id: CaptureId) {
+            self.suspended.push(id);
+        }
+
+        fn resume_hotkeys(&mut self) {
+            self.resumes += 1;
+        }
+
+        fn mic_status(&self) -> MicStatus {
+            MicStatus::Off
+        }
+
+        fn open_picker(&mut self, tag: u64) {
+            self.pickers.push(tag);
+        }
+
+        fn request_probe(&mut self, id: u64) {
+            self.probes.push(id);
+        }
+    }
+
+    const PLATFORM: ViewPlatform = ViewPlatform {
+        style: HotkeyStyle::Text { meta: "Super" },
+        keys: HotkeyKeys::Layout,
+        hotkeys_supported: true,
+        missing_hint: "install the cable",
+    };
+
+    fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
+        WindowView::new(host, Auditions::new(FakeSpawner::default()), PLATFORM)
+    }
+
+    fn input(events: Vec<Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(DEFAULT_SIZE.width, DEFAULT_SIZE.height),
+            )),
+            events,
+            ..egui::RawInput::default()
+        }
+    }
+
+    /// Runs one frame of `view` in `ctx`.
+    fn frame(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+        events: Vec<Event>,
+    ) {
+        ctx.run_ui(input(events), |ui| view.ui(ui, host))
+            .drop_without_applying_deltas();
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// At the default size, with the default fonts and the view's style,
+    /// every built-in label fits its name column without elision.
+    #[test]
+    fn the_built_in_labels_fit_the_default_size() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        // Two frames: the first one lays the panels out.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+
+        let columns = view.last_columns.unwrap();
+        let expected = columns_at(DEFAULT_SIZE.width);
+        assert!(
+            (columns.name - expected.name).abs() < 1.0,
+            "name column {} in the view, {} from the layout",
+            columns.name,
+            expected.name
+        );
+        let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
+        let listed: Vec<_> = config::listed_builtins().iter().collect();
+        assert_eq!(listed.len(), 12);
+        for entry in listed {
+            let elided = elide_end(entry.label, columns.name, measure(&ctx, &font));
+            assert_eq!(elided.tooltip, None, "{} is elided", entry.label);
+        }
+        // The default list shows every built-in, Rimshot first.
+        let rows = view.model.rows();
+        assert_eq!(rows[0].name, "Rimshot");
+        assert!(
+            BUILTIN_SOUNDS
+                .iter()
+                .skip(1)
+                .all(|entry| rows.iter().any(|row| row.name == entry.label))
+        );
+    }
+
+    fn columns_at(window_width: f32) -> Columns {
+        columns(list_width(window_width))
+    }
+
+    #[test]
+    fn a_capture_waits_for_the_ack_then_saves_the_pressed_hotkey() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        assert_eq!(host.suspended.len(), 1);
+        // A press before the ack is swallowed and ignored.
+        let ctrl_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let release = Event::Key {
+            key: egui::Key::F7,
+            physical_key: Some(egui::Key::F7),
+            pressed: false,
+            repeat: false,
+            modifiers: ctrl_shift,
+        };
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![key(egui::Key::F7, ctrl_shift), release],
+        );
+        assert!(host.edits.is_empty());
+        assert_eq!(view.capture.target(), Some(CaptureTarget::StopAll));
+
+        assert!(view.capture_ack(host.suspended[0]));
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![key(egui::Key::F7, ctrl_shift)],
+        );
+        assert_eq!(
+            host.edits,
+            vec![ConfigEdit::SetStopAllHotkey(Some(
+                "CmdOrCtrl+Shift+F7".to_string()
+            ))]
+        );
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 1);
+    }
+
+    #[test]
+    fn focus_loss_and_a_view_switch_end_the_capture_with_one_resume() {
+        let ctx = egui::Context::default();
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        let mut unfocused = input(Vec::new());
+        unfocused.focused = false;
+        ctx.run_ui(unfocused, |ui| view.ui(ui, &mut host))
+            .drop_without_applying_deltas();
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 1);
+
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        view.carry_out(Intent::SwitchPage, &mut host);
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 2);
+        assert_eq!(view.page, Page::Settings);
+    }
+
+    #[test]
+    fn a_picker_result_for_an_older_window_is_dropped() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        view.carry_out(Intent::AddSound, &mut host);
+        // A second click while it is open opens nothing.
+        view.carry_out(Intent::AddSound, &mut host);
+        assert_eq!(host.pickers, vec![0]);
+
+        view.forget_async_tags();
+        let stale = PickerResult {
+            tag: 0,
+            path: Some(PathBuf::from("/music/old.wav")),
+        };
+        view.picked(stale, &mut host);
+        assert!(host.edits.is_empty());
+
+        view.carry_out(Intent::AddSound, &mut host);
+        assert_eq!(host.pickers, vec![0, 1]);
+        let current = PickerResult {
+            tag: 1,
+            path: Some(PathBuf::from("/music/new.wav")),
+        };
+        view.picked(current, &mut host);
+        assert_eq!(
+            host.edits,
+            vec![ConfigEdit::AddSound {
+                name: "new".to_string(),
+                path: "/music/new.wav".to_string(),
+            }]
+        );
+        // The picker can open again.
+        view.carry_out(Intent::AddSound, &mut host);
+        assert_eq!(host.pickers, vec![0, 1, 1]);
+
+        // A cancelled pick adds nothing and lets it open again.
+        let cancelled = PickerResult { tag: 1, path: None };
+        view.picked(cancelled, &mut host);
+        assert_eq!(host.edits.len(), 1);
+        view.carry_out(Intent::AddSound, &mut host);
+        assert_eq!(host.pickers, vec![0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn stop_all_stops_the_audition() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        let rimshot = view.model.rows()[0].id;
+        view.carry_out(Intent::Audition(rimshot), &mut host);
+        assert_eq!(view.auditions.playing(), Some(rimshot));
+        view.stop_all();
+        assert_eq!(view.auditions.playing(), None);
+    }
+
+    /// The default list plus one user entry, "Mine" (entry 0).
+    const WITH_MINE: &str = "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\n";
+
+    #[test]
+    fn a_failed_edit_shows_its_error_until_an_edit_succeeds() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        host.next_edit = Some(Err("disk full".to_string()));
+        view.carry_out(Intent::GainCommit(0.5), &mut host);
+        assert_eq!(view.message.as_deref(), Some("disk full"));
+
+        view.carry_out(Intent::GainCommit(0.25), &mut host);
+        assert_eq!(view.message, None);
+    }
+
+    #[test]
+    fn removing_a_row_whose_rename_the_click_committed_targets_the_renamed_entry() {
+        let mut host = FakeHost::of(WITH_MINE);
+        let mut view = view(&host);
+        let mine = view.model.rows().last().unwrap().id;
+
+        // The click on remove takes the focus from the edited name, so the
+        // frame commits the rename first, then removes.
+        view.carry_out(Intent::SetName(mine, "Yours".to_owned()), &mut host);
+        let renamed = WITH_MINE.replace("Mine", "Yours");
+        host.next_edit = Some(Ok((renamed.clone(), ListChange::Metadata)));
+        view.carry_out(Intent::CommitName(mine), &mut host);
+        view.carry_out(Intent::Remove(mine), &mut host);
+
+        let raw = config::parse(&renamed).unwrap();
+        assert_eq!(host.edits.len(), 2);
+        assert_eq!(
+            host.edits[1],
+            ConfigEdit::RemoveSound {
+                target: EntryTarget::Entry {
+                    index: 0,
+                    expected: raw.sounds[0].clone(),
+                },
+            }
+        );
+        assert_eq!(view.message, None);
+    }
+
+    #[test]
+    fn removing_a_row_stops_only_its_audition_and_ends_its_capture() {
+        let mut host = FakeHost::of(WITH_MINE);
+        let mut view = view(&host);
+        let rows = view.model.rows();
+        let mine = rows.last().unwrap().id;
+        assert_eq!(rows.last().unwrap().name, "Mine");
+
+        // A capture aimed at the removed row ends with one resume.
+        view.carry_out(Intent::Audition(mine), &mut host);
+        view.carry_out(Intent::Capture(CaptureTarget::Sound(mine)), &mut host);
+        host.next_edit = Some(Ok((String::new(), ListChange::Removed(0))));
+        view.carry_out(Intent::Remove(mine), &mut host);
+        assert_eq!(view.auditions.playing(), None);
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 1);
+        assert!(view.model.rows().iter().all(|row| row.id != mine));
+
+        // Another row's audition and capture survive a removal.
+        let mut host = FakeHost::of(WITH_MINE);
+        let mut other = self::view(&host);
+        let rimshot = other.model.rows()[0].id;
+        let mine = other.model.rows().last().unwrap().id;
+        other.carry_out(Intent::Audition(rimshot), &mut host);
+        other.carry_out(Intent::Capture(CaptureTarget::Sound(rimshot)), &mut host);
+        host.next_edit = Some(Ok((String::new(), ListChange::Removed(0))));
+        other.carry_out(Intent::Remove(mine), &mut host);
+        assert_eq!(other.auditions.playing(), Some(rimshot));
+        assert_eq!(other.capture.target(), Some(CaptureTarget::Sound(rimshot)));
+        assert_eq!(host.resumes, 0);
+    }
+
+    #[test]
+    fn a_reload_stops_the_audition_and_ends_the_capture() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        let rimshot = view.model.rows()[0].id;
+        view.carry_out(Intent::Audition(rimshot), &mut host);
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        view.message = Some("an old failure".to_string());
+
+        host.next_reload = Some(Ok(config::DEFAULT_CONFIG.to_string()));
+        view.carry_out(Intent::Reload, &mut host);
+        assert_eq!(view.auditions.playing(), None);
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 1);
+        assert_eq!(view.message, None);
+        // Every row has a fresh id.
+        assert!(view.model.rows().iter().all(|row| row.id != rimshot));
+    }
+
+    #[test]
+    fn a_failed_reload_shows_the_error_and_ends_the_capture_of_the_broken_config() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        let rimshot = view.model.rows()[0].id;
+        view.carry_out(Intent::Audition(rimshot), &mut host);
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+
+        host.next_reload = Some(Err("bad toml".to_string()));
+        view.carry_out(Intent::Reload, &mut host);
+        assert_eq!(view.message.as_deref(), Some("bad toml"));
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 1);
+        // The board was kept, so its ids and the audition still stand.
+        assert_eq!(view.auditions.playing(), Some(rimshot));
+    }
+
+    #[test]
+    fn the_gain_slider_commits_once_on_release() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        view.carry_out(Intent::GainDraft(0.5), &mut host);
+        assert!(host.edits.is_empty());
+        view.carry_out(Intent::GainCommit(0.5), &mut host);
+        assert_eq!(host.edits, vec![ConfigEdit::SetMasterGain(0.5)]);
+        assert_eq!(view.gain_draft, None);
+    }
+
+    #[test]
+    fn the_open_report_requests_one_probe_per_tick() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        let now = Instant::now();
+        view.tick(&mut host, now);
+        assert!(host.probes.is_empty());
+        view.carry_out(Intent::ToggleReport, &mut host);
+        view.tick(&mut host, now);
+        view.tick(&mut host, now);
+        assert_eq!(host.probes, vec![0]);
+        assert_eq!(view.next_due(now), None);
+    }
+
+    #[test]
+    fn block_on_waits_for_a_wake_from_another_thread() {
+        struct Flag {
+            set: Arc<AtomicBool>,
+            started: bool,
+        }
+
+        impl Future for Flag {
+            type Output = &'static str;
+
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<Self::Output> {
+                if self.set.load(Ordering::SeqCst) {
+                    return Poll::Ready("done");
+                }
+                if !self.started {
+                    self.started = true;
+                    let set = Arc::clone(&self.set);
+                    let waker = cx.waker().clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(20));
+                        set.store(true, Ordering::SeqCst);
+                        waker.wake();
+                    });
+                }
+                Poll::Pending
+            }
+        }
+
+        let future = Flag {
+            set: Arc::new(AtomicBool::new(false)),
+            started: false,
+        };
+        let (sender, received) = mpsc::channel();
+        spawn_blocking_on(future, move |output| sender.send(output).unwrap()).unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "done"
+        );
+        assert_eq!(block_on(async { 7 }), 7);
+    }
+}

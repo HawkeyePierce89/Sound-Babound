@@ -10,29 +10,80 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(unix)]
+pub mod unix_endpoint;
+
+#[cfg(target_os = "linux")]
+pub use linux::{InstanceTransport, instance_endpoint, launch_activation_token};
 #[cfg(target_os = "linux")]
 pub use linux::{
     VirtualMic, attach_parent_console, create_virtual_mic, default_virtual_device,
-    default_virtual_device_preference, global_hotkeys_supported, hotkey_keys,
-    virtual_device_missing_hint, virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
+    default_virtual_device_preference, global_hotkeys_supported, hotkey_keys, hotkey_style,
+    open_platform, start_tray, virtual_device_missing_hint, virtual_input_exclusions,
+    virtual_mic_hint, virtual_mic_not_found, with_activation_token,
 };
 #[cfg(target_os = "macos")]
+pub use macos::{InstanceTransport, instance_endpoint};
+#[cfg(target_os = "macos")]
 pub use macos::{
-    attach_parent_console, default_virtual_device, default_virtual_device_preference, hotkey_keys,
-    microphone_access, prepare_event_loop, virtual_device_missing_hint, virtual_input_exclusions,
-    virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
+    activate, attach_parent_console, default_virtual_device, default_virtual_device_preference,
+    hotkey_keys, hotkey_style, install_reopen_handler, microphone_access, open_platform,
+    prepare_event_loop, set_accessory, set_regular, start_tray, virtual_device_missing_hint,
+    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
 };
+#[cfg(target_os = "windows")]
+pub use windows::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "windows")]
 pub use windows::{
     attach_parent_console, default_virtual_device, default_virtual_device_preference, hotkey_keys,
-    virtual_device_missing_hint, virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
+    hotkey_style, open_platform, start_tray, virtual_device_missing_hint, virtual_input_exclusions,
+    virtual_mic_hint, virtual_mic_not_found,
 };
+
+/// The activation token a launch forwards to the running instance: only
+/// Linux desktops hand one out.
+#[cfg(not(target_os = "linux"))]
+pub fn launch_activation_token() -> Option<String> {
+    None
+}
+
+/// Only Linux windows take an activation token.
+#[cfg(not(target_os = "linux"))]
+pub fn with_activation_token(
+    attributes: winit::window::WindowAttributes,
+    _token: Option<&str>,
+) -> winit::window::WindowAttributes {
+    attributes
+}
+
+/// Fallback for every other OS: text labels, with the Cmd key named as on
+/// Linux.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn hotkey_style() -> HotkeyStyle {
+    HotkeyStyle::Text { meta: "Super" }
+}
 
 /// Fallback for every other OS: global-hotkey has no backend there, so the
 /// choice only shapes what the window records.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
+}
+
+/// Fallback for every other OS: the window lifecycle treats it like X11.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn open_platform(
+    _event_loop: &winit::event_loop::ActiveEventLoop,
+) -> crate::lifecycle::OpenPlatform {
+    crate::lifecycle::OpenPlatform::X11
+}
+
+/// Fallback for every other OS: the tray lives on the main thread.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn start_tray(
+    model: &crate::tray::TrayModel,
+) -> anyhow::Result<Box<dyn crate::tray::TrayHost>> {
+    Ok(Box::new(crate::tray_menu::IconTray::create(model)?))
 }
 
 /// Fallback for every other OS: nothing to attach.
@@ -98,7 +149,7 @@ pub fn create_virtual_mic() -> anyhow::Result<Option<VirtualMic>> {
 }
 
 /// Which key a global hotkey matches, which decides which of egui's two
-/// key names the settings window records.
+/// key names the main window records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyKeys {
     /// The hotkey is a key position, named as on a US layout (macOS: a
@@ -111,6 +162,19 @@ pub enum HotkeyKeys {
     /// AZERTY's digit row, or an AltGr character).
     #[allow(dead_code)] // macOS never returns it.
     Layout,
+}
+
+/// How the window spells a hotkey (see `hotkey_capture::hotkey_label`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyStyle {
+    /// macOS: the modifier symbols in `⌃⌥⇧⌘` order, then the key, with no
+    /// separator (`⇧⌘1`).
+    #[allow(dead_code)] // Only macOS returns it.
+    Symbols,
+    /// Elsewhere: names joined by `+` (`Ctrl+Shift+1`); `meta` is the
+    /// platform's name for the Cmd/Super modifier (`Win`, `Super`).
+    #[allow(dead_code)] // macOS never returns it.
+    Text { meta: &'static str },
 }
 
 /// Whether the app may record from the microphone, as the OS reports it.
@@ -142,9 +206,27 @@ pub fn microphone_access() -> MicrophoneAccess {
     MicrophoneAccess::Granted
 }
 
-/// Everywhere but macOS the tray app needs no event loop tweaks.
+/// Everywhere but macOS the event loop needs no tweaks.
 #[cfg(not(target_os = "macos"))]
-pub fn prepare_event_loop<T: 'static>(_event_loop: &mut tao::event_loop::EventLoop<T>) {}
+pub fn prepare_event_loop<T: 'static>(_builder: &mut winit::event_loop::EventLoopBuilder<T>) {}
+
+/// Only macOS has an activation policy: elsewhere a window always has its
+/// taskbar entry.
+#[cfg(not(target_os = "macos"))]
+pub fn set_regular() {}
+
+/// See [`set_regular`].
+#[cfg(not(target_os = "macos"))]
+pub fn set_accessory() {}
+
+/// Only macOS activates the app as a whole; elsewhere the window ops focus
+/// the window.
+#[cfg(not(target_os = "macos"))]
+pub fn activate() {}
+
+/// Only macOS has a Dock that reopens the app.
+#[cfg(not(target_os = "macos"))]
+pub fn install_reopen_handler(_on_reopen: Box<dyn Fn() + Send + Sync>) {}
 
 /// Template icons are a macOS concept. Elsewhere the icon is drawn in a
 /// neutral gray that stays visible on light and dark taskbars.
@@ -176,6 +258,69 @@ fn is_wayland_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
         Some("x11") | Some("tty") => false,
         _ => var("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
     }
+}
+
+/// `text` reduced to `[A-Za-z0-9._-]` (anything else becomes `_`), at most
+/// 64 characters, so it is safe in a file or pipe name; `default` when
+/// nothing is left.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn endpoint_tag(text: &str, default: &str) -> String {
+    let tag: String = text
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if tag.is_empty() {
+        default.to_string()
+    } else {
+        tag
+    }
+}
+
+/// The directory of the Linux single-instance lock and socket: in
+/// `XDG_RUNTIME_DIR` (private to the user), or else in the user's cache
+/// directory, never the shared temp dir. Each counts only if absolute.
+#[cfg(any(target_os = "linux", test))]
+fn instance_dir(
+    runtime_dir: Option<std::ffi::OsString>,
+    cache_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    runtime_dir
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or(cache_dir.filter(|dir| dir.is_absolute()))
+        .map(|dir| dir.join("sound-babound"))
+}
+
+/// The Linux instance files' base name, per desktop session: `instance-`
+/// and the display (`WAYLAND_DISPLAY`, else `DISPLAY`) as a tag, `none`
+/// without one. An X display `:0` becomes `_0`.
+#[cfg(any(target_os = "linux", test))]
+fn instance_name(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
+    let display = ["WAYLAND_DISPLAY", "DISPLAY"]
+        .into_iter()
+        .filter_map(var)
+        .map(|value| value.to_string_lossy().into_owned())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+    format!("instance-{}", endpoint_tag(&display, "none"))
+}
+
+/// The activation token the desktop gave this launch:
+/// `XDG_ACTIVATION_TOKEN` (Wayland), else `DESKTOP_STARTUP_ID` (X11).
+/// Empty or non-UTF-8 values do not count.
+#[cfg(any(target_os = "linux", test))]
+fn activation_token(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
+    ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+        .into_iter()
+        .filter_map(|key| var(key)?.into_string().ok())
+        .find(|value| !value.is_empty())
 }
 
 /// The null sink the Linux mic sink plays into.
@@ -556,7 +701,27 @@ mod tests {
         let err = lock_device(&path).unwrap_err();
         assert!(format!("{err:#}").contains("another Sound-Babound instance"));
         drop(first);
-        let again = lock_device(&path).unwrap();
+        // The OS may release the dropped file's lock a moment late (a
+        // concurrent fork can hold a duplicate of its descriptor), so the
+        // re-acquisition retries, but only on the contention error.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let again = loop {
+            match lock_device(&path) {
+                Ok(file) => break file,
+                Err(err) => {
+                    let text = format!("{err:#}");
+                    assert!(
+                        text.contains("another Sound-Babound instance"),
+                        "unexpected lock error: {text}"
+                    );
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the lock was not released within 2 s: {text}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        };
         drop(again);
     }
 
@@ -642,6 +807,65 @@ mod tests {
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| OsString::from(v))
         }
+    }
+
+    #[test]
+    fn endpoint_tags_keep_only_safe_characters() {
+        assert_eq!(endpoint_tag("wayland-0", "none"), "wayland-0");
+        assert_eq!(endpoint_tag(":0.1", "none"), "_0.1");
+        assert_eq!(endpoint_tag("a/b\\c d", "none"), "a_b_c_d");
+        assert_eq!(endpoint_tag("Ann Müller", "user"), "Ann_M_ller");
+        assert_eq!(endpoint_tag("", "none"), "none");
+        assert_eq!(endpoint_tag(&"x".repeat(100), "none").len(), 64);
+    }
+
+    #[test]
+    fn the_instance_lives_in_a_per_user_dir() {
+        let cache = Some(std::path::PathBuf::from("/home/ann/.cache"));
+        assert_eq!(
+            instance_dir(Some("/run/user/1000".into()), cache.clone()),
+            Some("/run/user/1000/sound-babound".into())
+        );
+        let in_cache = Some("/home/ann/.cache/sound-babound".into());
+        assert_eq!(instance_dir(Some("".into()), cache.clone()), in_cache);
+        assert_eq!(instance_dir(Some("run".into()), cache.clone()), in_cache);
+        assert_eq!(instance_dir(None, cache), in_cache);
+        // Never the shared temp dir.
+        assert_eq!(instance_dir(None, None), None);
+        assert_eq!(instance_dir(None, Some("cache".into())), None);
+    }
+
+    #[test]
+    fn the_instance_is_per_desktop_session() {
+        assert_eq!(
+            instance_name(env(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")])),
+            "instance-wayland-0"
+        );
+        assert_eq!(instance_name(env(&[("DISPLAY", ":1")])), "instance-_1");
+        assert_eq!(
+            instance_name(env(&[("WAYLAND_DISPLAY", ""), ("DISPLAY", ":0")])),
+            "instance-_0"
+        );
+        assert_eq!(instance_name(env(&[])), "instance-none");
+    }
+
+    #[test]
+    fn the_activation_token_comes_from_the_launch_environment() {
+        assert_eq!(
+            activation_token(env(&[
+                ("XDG_ACTIVATION_TOKEN", "wl-1"),
+                ("DESKTOP_STARTUP_ID", "x-1")
+            ])),
+            Some("wl-1".to_string())
+        );
+        assert_eq!(
+            activation_token(env(&[
+                ("XDG_ACTIVATION_TOKEN", ""),
+                ("DESKTOP_STARTUP_ID", "x-1")
+            ])),
+            Some("x-1".to_string())
+        );
+        assert_eq!(activation_token(env(&[])), None);
     }
 
     #[test]

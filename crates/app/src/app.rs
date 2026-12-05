@@ -1,0 +1,1172 @@
+//! The app: one winit event loop owning the tray, the global hotkeys, the
+//! engine and the main window.
+//!
+//! Everything runs on the main thread inside the loop. Menu clicks, hotkey
+//! presses, the virtual mic worker's replies, show requests from later
+//! launches, the capture's ack, the file picker's result, the report probes,
+//! audition exits and egui's repaint requests are forwarded into it as
+//! [`UserEvent`]s through an [`EventLoopProxy`]. What they do is decided by
+//! [`actions`], the [`Controller`], [`WithVirtualMic`], the window's
+//! [`WindowView`] and the pure [`lifecycle`](crate::lifecycle) decisions.
+//!
+//! The window is created on start and on every show request, and destroyed
+//! when it is hidden (closing it with "Minimize to tray" on); the loop, the
+//! tray and the hotkeys keep running without it. Quit, Cmd+Q and closing
+//! with "Minimize to tray" off all end in the one idempotent [`Shutdown`].
+
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use babound_engine::{Engine, MicStatus};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+use tray_icon::menu::{MenuEvent, MenuId};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::{UserAttentionType, Window, WindowAttributes, WindowId};
+
+use crate::actions::{self, Action, AudioControl, MENU_OPEN};
+use crate::config_edit::ConfigEdit;
+use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
+use crate::hotkey_capture::{CaptureEnd, CaptureId};
+use crate::instance::{self, Election, Instance};
+use crate::lifecycle::{
+    CloseDecision, HideOps, HideSteps, OpenPlatform, Shutdown, ShutdownSteps, WindowOp,
+    WindowState, close_decision, open_ops,
+};
+use crate::mic_report::{self, ProbeResult, ProbeWorker};
+use crate::tray::{TrayHost, TrayModel, tray_mic_status};
+use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
+use crate::window::audition::{Auditions, ExitReport, ProcessAudition};
+use crate::window::layout::{DEFAULT_SIZE, MIN_SIZE};
+use crate::window::model::Snapshot;
+use crate::window::painter::WindowPainter;
+use crate::window::view::{
+    self, PickerResult, TITLE, ViewPlatform, WindowHost, WindowView, setup_context,
+};
+use crate::{icon, paths, platform};
+
+/// How often the mic status line is refreshed while the mic is enabled.
+const MIC_POLL: Duration = Duration::from_secs(1);
+
+/// How often a master gain the engine rejected is sent again.
+const GAIN_RETRY: Duration = Duration::from_millis(100);
+
+/// The engine, with the virtual device the app creates itself on Linux,
+/// which a worker thread creates and unloads.
+type AppAudio = WithVirtualMic<Engine, DeviceWorker>;
+
+/// Events forwarded into the event loop.
+#[derive(Debug)]
+pub enum UserEvent {
+    /// A tray menu click.
+    Menu(MenuId),
+    /// A hotkey press, stamped with the suspension generation current when
+    /// it was forwarded.
+    HotKey { id: u32, generation: u64 },
+    /// A reply from the virtual mic worker thread.
+    Device(DeviceReply),
+    /// A later launch asked to show the app, with its activation token.
+    Show { token: Option<String> },
+    /// The tray's "Open Sound-Babound" or a Dock click (macOS reopen).
+    Open,
+    /// The hotkeys are suspended for capture `id` (posted behind every
+    /// hotkey event already queued).
+    CaptureAck(CaptureId),
+    /// The file picker came back.
+    PickerResult(PickerResult),
+    /// A report probe came back (boxed: the report is large).
+    ProbeResult(Box<ProbeResult>),
+    /// An audition child exited: its report waits on the exits channel.
+    AuditionExited,
+    /// egui asked for a frame after `delay`.
+    Repaint { delay: Duration },
+}
+
+/// Runs the app until it quits.
+///
+/// Startup: elect the single instance first (a later launch asks the
+/// running one to show itself and returns), then build the event loop and
+/// serve the instance endpoint with its proxy, create the default config if
+/// missing, start the engine and the device worker, and start the
+/// [`Controller`], which loads the board (the built-in default config if the
+/// file does not load; the path is kept, so a fixed file can be reloaded)
+/// and applies its master gain and mic settings. The tray, the hotkeys, the
+/// reopen handler and the window come once the loop runs, in `resumed`.
+pub fn run() -> Result<()> {
+    let token = platform::launch_activation_token();
+    let (guard, listener) = match instance::elect_here(token.as_deref())? {
+        Election::Owner { guard, listener } => (guard, listener),
+        Election::Delivered => {
+            tracing::info!("Sound-Babound is already running; asked it to show itself");
+            return Ok(());
+        }
+    };
+
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    platform::prepare_event_loop(&mut builder);
+    let event_loop = builder.build().context("could not start the event loop")?;
+    let proxy = event_loop.create_proxy();
+
+    let show_proxy = proxy.clone();
+    let instance = Instance::serve(guard, listener, std::process::id(), move |token| {
+        show_proxy.send_event(UserEvent::Show { token }).is_ok()
+    })?;
+
+    let config_path = match paths::ensure_default_config() {
+        Ok(path) => Some(path),
+        Err(err) => {
+            tracing::warn!("{err:#}");
+            None
+        }
+    };
+    let engine = Engine::start().context("failed to start the audio engine")?;
+    // Replies sent before the loop runs wait in its queue. A send fails
+    // only once the loop has ended, when nothing is left to tell.
+    let reply_proxy = proxy.clone();
+    let worker = DeviceWorker::spawn(platform::create_virtual_mic, move |reply| {
+        let _ = reply_proxy.send_event(UserEvent::Device(reply));
+    })?;
+    let controller = Controller::start(
+        config_path,
+        WithVirtualMic::new(engine, worker),
+        platform::microphone_access,
+    )?;
+    forward_events(proxy.clone(), controller.hotkey_generation());
+
+    let probe_proxy = proxy.clone();
+    let probes = ProbeWorker::spawn(mic_report::status_check, move |result| {
+        let _ = probe_proxy.send_event(UserEvent::ProbeResult(Box::new(result)));
+    })
+    .context("could not start the mic report thread")?;
+    let (exits, audition_exits) = mpsc::channel();
+    let exit_proxy = Mutex::new(proxy.clone());
+    let auditions = Auditions::new(ProcessAudition::new(
+        exits,
+        Arc::new(move || {
+            if let Ok(proxy) = exit_proxy.lock() {
+                let _ = proxy.send_event(UserEvent::AuditionExited);
+            }
+        }),
+    ));
+
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let repaint_proxy = Mutex::new(proxy.clone());
+    ctx.set_request_repaint_callback(move |info| {
+        if let Ok(proxy) = repaint_proxy.lock() {
+            let _ = proxy.send_event(UserEvent::Repaint { delay: info.delay });
+        }
+    });
+
+    let mut shell = Shell {
+        controller,
+        proxy,
+        probes,
+        tray: None,
+        mic_label: String::new(),
+        last_mic_status: MicStatus::Off,
+        tray_dirty: false,
+    };
+    shell.last_mic_status = shell.mic_status();
+    shell.mic_label = shell.current_mic_label();
+    let view = WindowView::new(&shell.host(None), auditions, ViewPlatform::current());
+    let mut app = App {
+        shell,
+        view,
+        audition_exits,
+        ctx,
+        painter: None,
+        next_mic_poll: None,
+        repaint_at: None,
+        instance: Some(instance),
+        shutdown: Shutdown::new(),
+        launch_token: token,
+        started: false,
+        attention_pending: false,
+        platform: None,
+    };
+    event_loop
+        .run_app(&mut app)
+        .context("the event loop failed")
+}
+
+/// When the mic status is next due: `(refresh now, next deadline)`. Pure.
+///
+/// With the mic off there is no deadline, so the event loop just waits.
+/// With it on, a missing or passed deadline means refresh now and wake again
+/// in [`MIC_POLL`]; otherwise the deadline stands.
+fn mic_poll(enabled: bool, next: Option<Instant>, now: Instant) -> (bool, Option<Instant>) {
+    if !enabled {
+        return (false, None);
+    }
+    match next {
+        Some(deadline) if deadline > now => (false, Some(deadline)),
+        _ => (true, Some(now + MIC_POLL)),
+    }
+}
+
+/// When a master gain the engine rejected is retried next: `None` with
+/// nothing pending. Pure.
+fn gain_retry_deadline(pending: bool, now: Instant) -> Option<Instant> {
+    pending.then(|| now + GAIN_RETRY)
+}
+
+/// The earlier of two optional deadlines. Pure.
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The event loop's control flow for the next wake-up deadline. Pure.
+fn control_flow_for(next: Option<Instant>) -> ControlFlow {
+    next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+}
+
+/// When egui's next frame is due, for a repaint request `delay` from `now`
+/// with `current` already scheduled: the earlier of both. `Duration::MAX`
+/// (or a delay past what an `Instant` holds) asks for no frame. Pure.
+fn repaint_deadline(current: Option<Instant>, delay: Duration, now: Instant) -> Option<Instant> {
+    let requested = if delay == Duration::MAX {
+        None
+    } else {
+        now.checked_add(delay)
+    };
+    earliest(current, requested)
+}
+
+/// The loop event of a menu click. Pure. "Open Sound-Babound" is the show
+/// request [`UserEvent::Open`]; every other item goes to the board's
+/// [`ActionMap`](actions::ActionMap).
+fn menu_event(id: MenuId) -> UserEvent {
+    if id.as_ref() == MENU_OPEN {
+        UserEvent::Open
+    } else {
+        UserEvent::Menu(id)
+    }
+}
+
+/// The window's state for [`open_ops`]: none, minimized or visible. Pure.
+fn window_state(exists: bool, minimized: Option<bool>) -> WindowState {
+    match (exists, minimized) {
+        (false, _) => WindowState::None,
+        (true, Some(true)) => WindowState::Minimized,
+        (true, _) => WindowState::Visible,
+    }
+}
+
+/// Sends menu clicks and hotkey presses into the event loop. Each press is
+/// stamped with the suspension generation of the moment, so the loop can
+/// drop a press made before a suspension.
+fn forward_events(proxy: EventLoopProxy<UserEvent>, generation: HotkeyGeneration) {
+    // The handlers must be `Sync`; the proxy only promises `Send`.
+    let menu_proxy = Mutex::new(proxy.clone());
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if let Ok(proxy) = menu_proxy.lock() {
+            let _ = proxy.send_event(menu_event(event.id));
+        }
+    }));
+    let hotkey_proxy = Mutex::new(proxy);
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        if event.state() == HotKeyState::Pressed
+            && let Ok(proxy) = hotkey_proxy.lock()
+        {
+            let _ = proxy.send_event(UserEvent::HotKey {
+                id: event.id(),
+                generation: generation.current(),
+            });
+        }
+    }));
+}
+
+/// Flashes the taskbar entry of `window` unless it has the focus: the OS
+/// may refuse to raise a window when another app is in front.
+fn request_attention_if_unfocused(window: &Window) {
+    if !window.has_focus() {
+        window.request_user_attention(Some(UserAttentionType::Informational));
+    }
+}
+
+/// The window's attributes: the title, the default and minimum sizes and
+/// the icon, plus the activation token on Linux.
+fn window_attributes(token: Option<&str>) -> WindowAttributes {
+    let mut attributes = Window::default_attributes()
+        .with_title(TITLE)
+        .with_inner_size(LogicalSize::new(DEFAULT_SIZE.width, DEFAULT_SIZE.height))
+        .with_min_inner_size(LogicalSize::new(MIN_SIZE.width, MIN_SIZE.height));
+    match icon::window_icon() {
+        Ok(icon) => attributes = attributes.with_window_icon(Some(icon)),
+        Err(err) => tracing::warn!("{err:#}"),
+    }
+    platform::with_activation_token(attributes, token)
+}
+
+/// The part of the app the window's view talks to (through [`Host`]) and
+/// the tray reads: the controller, the loop proxy, the probe worker and the
+/// tray.
+struct Shell {
+    /// The committed config, the audio (taken on quit) and the hotkeys.
+    controller: Controller<AppAudio>,
+    proxy: EventLoopProxy<UserEvent>,
+    probes: ProbeWorker,
+    /// The tray icon; `None` before `resumed`, after quit, or when it could
+    /// not be created.
+    tray: Option<Box<dyn TrayHost>>,
+    /// The text the mic status line shows.
+    mic_label: String,
+    /// The mic status last read, which the window's indicator shows. It
+    /// tells apart states the status line does not (a capture starting or
+    /// running), so a change of it repaints the window.
+    last_mic_status: MicStatus,
+    /// Whether an edit or reload from the window changed what the tray
+    /// shows.
+    tray_dirty: bool,
+}
+
+impl Shell {
+    /// The view's host for this frame; `window` parents the file picker.
+    fn host<'a>(&'a mut self, window: Option<&'a Window>) -> Host<'a> {
+        Host {
+            shell: self,
+            window,
+        }
+    }
+
+    /// Tells the engine to stop every sound.
+    fn stop_all(&mut self) {
+        if let Some(audio) = self.controller.audio()
+            && !audio.control().stop_all()
+        {
+            tracing::warn!("engine command queue is full; stop all dropped");
+        }
+    }
+
+    /// The tray's "Mic to call" toggle.
+    fn toggle_mic(&mut self) {
+        if let Err(err) = self.controller.toggle_mic() {
+            tracing::error!("{err:#}; the mic setting is unchanged");
+        }
+        self.refresh_mic_status();
+    }
+
+    /// Re-reads the config and swaps hotkeys, menu and sounds. On any error
+    /// the previous board stays in effect. Playing voices continue.
+    fn reload(&mut self) -> Result<Invalidated> {
+        let result = self.controller.reload();
+        match &result {
+            Ok(Invalidated) => {
+                let map = self.controller.map();
+                tracing::info!(
+                    sounds = map.sound_items().len(),
+                    hotkeys = self.controller.hotkey_count(),
+                    refused = self.controller.refused().len(),
+                    master_gain = map.master_gain(),
+                    "config reloaded"
+                );
+            }
+            Err(err) => tracing::error!("{err:#}; keeping the previous config"),
+        }
+        // Also after a failure: a file that no longer loads disables the
+        // mic toggle.
+        self.tray_dirty = true;
+        result
+    }
+
+    /// The tray menu for the committed board and the current status line.
+    fn tray_model(&self) -> TrayModel {
+        let broken = matches!(self.controller.config_state(), ConfigState::Broken { .. });
+        TrayModel::new(self.controller.map(), &self.mic_label, broken)
+    }
+
+    /// Shows the current [`TrayModel`] in the tray (unchanged entries stay).
+    fn refresh_tray(&mut self) {
+        self.tray_dirty = false;
+        let model = self.tray_model();
+        if let Some(tray) = &mut self.tray {
+            tray.set_model(&model);
+        }
+    }
+
+    /// Creates the app's own virtual device again if the mic sink cannot
+    /// find it because it is gone (a sound server restart drops it), or if
+    /// the mic path waits for it because creating it failed.
+    fn restore_virtual_mic(&mut self) {
+        if !matches!(self.mic_status(), MicStatus::NotFound(_)) {
+            return;
+        }
+        if let Some(audio) = self.controller.audio_mut() {
+            audio.restore_device(Instant::now());
+        }
+    }
+
+    /// The engine's current mic status, or not found while the mic path
+    /// waits for the virtual device to be created.
+    fn mic_status(&self) -> MicStatus {
+        self.controller.audio().map_or(MicStatus::Off, |audio| {
+            tray_mic_status(audio.waiting_for_device(), || audio.control().mic_status())
+        })
+    }
+
+    /// The status line's text for the engine's current mic status.
+    fn current_mic_label(&self) -> String {
+        actions::mic_status_label(&self.mic_status(), platform::virtual_mic_not_found())
+    }
+
+    /// Updates the status line and the rest of the tray; returns whether
+    /// the status changed (also a change the status line does not show,
+    /// such as a capture that went from starting to running, which the
+    /// window's indicator does). A changed status line is logged; one to an
+    /// active mic sink also logs how to use it.
+    fn refresh_mic_status(&mut self) -> bool {
+        let status = self.mic_status();
+        let label = actions::mic_status_label(&status, platform::virtual_mic_not_found());
+        let status_changed = status != self.last_mic_status;
+        if status_changed {
+            self.last_mic_status = status.clone();
+        }
+        let label_changed = label != self.mic_label;
+        if label_changed {
+            tracing::info!("{label}");
+            if matches!(status, MicStatus::Active { .. }) {
+                tracing::info!("{}", platform::virtual_mic_hint());
+            }
+            self.mic_label = label;
+        }
+        self.refresh_tray();
+        status_changed || label_changed
+    }
+
+    /// Retries a rejected master gain and refreshes the mic status when
+    /// due. Returns the next deadline of both (the gain retry while one is
+    /// pending; the mic refresh while the mic is enabled or a retired
+    /// virtual device waits for a mic stream that did not stop in time) and
+    /// whether the mic status changed.
+    fn poll(
+        &mut self,
+        next_mic_poll: &mut Option<Instant>,
+        now: Instant,
+    ) -> (Option<Instant>, bool) {
+        let Some(audio) = self.controller.audio() else {
+            return (None, false);
+        };
+        let (refresh, next) = mic_poll(
+            self.controller.map().mic().enabled || audio.has_retired_device(),
+            *next_mic_poll,
+            now,
+        );
+        let mut changed = false;
+        if refresh {
+            if let Some(audio) = self.controller.audio_mut() {
+                audio.release_retired();
+                if let Err(err) = audio.resume_mic() {
+                    tracing::error!("{err:#}; the mic path did not start");
+                }
+            }
+            self.controller.recheck_capture();
+            self.restore_virtual_mic();
+            changed = self.refresh_mic_status();
+        }
+        *next_mic_poll = next;
+        let gain = gain_retry_deadline(self.controller.retry_gain(), now);
+        (earliest(next, gain), changed)
+    }
+
+    /// Hands a virtual mic worker reply to the audio, which starts the mic
+    /// path once its device exists, and refreshes the status line. A reply
+    /// after quit is dropped.
+    fn on_device_reply(&mut self, reply: DeviceReply) {
+        if let Some(audio) = self.controller.audio_mut() {
+            audio.on_reply(reply);
+            self.refresh_mic_status();
+        }
+    }
+}
+
+/// The view's [`WindowHost`]: the shell for one call, with the window that
+/// parents the file picker.
+struct Host<'a> {
+    shell: &'a mut Shell,
+    window: Option<&'a Window>,
+}
+
+impl WindowHost for Host<'_> {
+    fn snapshot(&self) -> Snapshot<'_> {
+        Snapshot::of(&self.shell.controller)
+    }
+
+    fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+        let result = self.shell.controller.edit(edit);
+        if result.is_ok() {
+            self.shell.tray_dirty = true;
+        }
+        result
+    }
+
+    fn reload(&mut self) -> Result<Invalidated> {
+        self.shell.reload()
+    }
+
+    /// Suspends the hotkeys, then posts the ack: the loop delivers it after
+    /// every hotkey event already queued, which the suspension drops.
+    fn suspend_hotkeys(&mut self, id: CaptureId) {
+        self.shell.controller.suspend();
+        if self
+            .shell
+            .proxy
+            .send_event(UserEvent::CaptureAck(id))
+            .is_err()
+        {
+            tracing::debug!("the loop is gone; the capture ack was dropped");
+        }
+    }
+
+    fn resume_hotkeys(&mut self) {
+        self.shell.controller.resume();
+    }
+
+    fn mic_status(&self) -> MicStatus {
+        self.shell.mic_status()
+    }
+
+    /// Creates the picker's future here, on the loop thread, with the window
+    /// as parent, and blocks on it on a helper thread.
+    fn open_picker(&mut self, tag: u64) {
+        let mut dialog = view::audio_file_dialog();
+        if let Some(window) = self.window {
+            dialog = dialog.set_parent(window);
+        }
+        let proxy = self.shell.proxy.clone();
+        let deliver = move |file: Option<rfd::FileHandle>| {
+            let path = file.map(|file| file.path().to_path_buf());
+            let _ = proxy.send_event(UserEvent::PickerResult(PickerResult { tag, path }));
+        };
+        if let Err(err) = view::spawn_blocking_on(dialog.pick_file(), deliver) {
+            tracing::error!("cannot open the file picker: {err}");
+            let _ = self
+                .shell
+                .proxy
+                .send_event(UserEvent::PickerResult(PickerResult { tag, path: None }));
+        }
+    }
+
+    /// Queues the probe on the worker; without a config path it probes the
+    /// defaults (a missing file reads as the defaults).
+    fn request_probe(&mut self, id: u64) {
+        let path = self
+            .shell
+            .controller
+            .config_path()
+            .map_or_else(PathBuf::new, PathBuf::from);
+        if !self.shell.probes.request(id, path) {
+            tracing::warn!("the mic report thread is gone; the report is not refreshed");
+        }
+    }
+}
+
+/// Everything the event loop owns.
+struct App {
+    shell: Shell,
+    /// The window's view state; it outlives every window.
+    view: WindowView<ProcessAudition>,
+    /// Exit reports of audition children, announced by
+    /// [`UserEvent::AuditionExited`].
+    audition_exits: Receiver<(u64, ExitReport)>,
+    /// The egui context, kept across windows.
+    ctx: egui::Context,
+    /// The window with its GL surface; `None` while hidden.
+    painter: Option<WindowPainter>,
+    /// When the mic status line is refreshed next; `None` with the mic off.
+    next_mic_poll: Option<Instant>,
+    /// When egui wants its next frame.
+    repaint_at: Option<Instant>,
+    /// The single-instance lock and listener; taken on quit.
+    instance: Option<Instance<File>>,
+    /// The shutdown, run once by the first quit.
+    shutdown: Shutdown,
+    /// The launch's activation token, used by the first window.
+    launch_token: Option<String>,
+    /// Whether `resumed` has set up the tray, the hotkeys and the window.
+    started: bool,
+    /// Whether a new window asks for attention if its first frame shows it
+    /// unfocused (Windows and X11).
+    attention_pending: bool,
+    /// The window lifecycle's platform, known once the loop runs.
+    platform: Option<OpenPlatform>,
+}
+
+impl App {
+    /// Shows the app: runs the [`open_ops`] for the window's state.
+    fn open(&mut self, event_loop: &ActiveEventLoop, token: Option<&str>) {
+        if self.shutdown.has_run() {
+            return;
+        }
+        let platform = self.open_platform(event_loop);
+        let state = window_state(
+            self.painter.is_some(),
+            self.painter
+                .as_ref()
+                .and_then(|painter| painter.window().is_minimized()),
+        );
+        for op in open_ops(state, platform, token) {
+            match op {
+                WindowOp::SetRegular => platform::set_regular(),
+                WindowOp::Activate => platform::activate(),
+                WindowOp::Create { token } => self.create_window(event_loop, token.as_deref()),
+                WindowOp::Recreate { token } => {
+                    self.painter = None;
+                    self.create_window(event_loop, Some(&token));
+                }
+                WindowOp::Unminimize => {
+                    if let Some(painter) = &self.painter {
+                        painter.window().set_minimized(false);
+                    }
+                }
+                WindowOp::Focus => {
+                    if let Some(painter) = &self.painter {
+                        painter.window().focus_window();
+                    }
+                }
+                WindowOp::RequestAttentionIfUnfocused => match &self.painter {
+                    // A new window is still hidden: decided once its first
+                    // frame shows it.
+                    Some(painter) if !painter.is_shown() => self.attention_pending = true,
+                    Some(painter) => request_attention_if_unfocused(painter.window()),
+                    None => {}
+                },
+                WindowOp::RequestAttention => {
+                    if let Some(painter) = &self.painter {
+                        painter
+                            .window()
+                            .request_user_attention(Some(UserAttentionType::Informational));
+                    }
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn open_platform(&mut self, event_loop: &ActiveEventLoop) -> OpenPlatform {
+        *self
+            .platform
+            .get_or_insert_with(|| platform::open_platform(event_loop))
+    }
+
+    /// Creates the window, shown after its first frame. A failure is
+    /// logged; the app keeps running from the tray.
+    fn create_window(&mut self, event_loop: &ActiveEventLoop, token: Option<&str>) {
+        match WindowPainter::create(event_loop, window_attributes(token), &self.ctx) {
+            Ok(painter) => {
+                painter.window().request_redraw();
+                self.painter = Some(painter);
+                // The view reads the committed state again: the tray may
+                // have changed it while the window was hidden.
+                self.view.refresh(&mut self.shell.host(None));
+            }
+            Err(err) => {
+                tracing::error!("{err:#}; the window is not shown, use the tray");
+                if self.platform == Some(OpenPlatform::MacOs) {
+                    platform::set_accessory();
+                }
+            }
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(painter) = &self.painter {
+            painter.window().request_redraw();
+        }
+    }
+
+    /// Draws and presents one frame.
+    fn redraw(&mut self) {
+        let App {
+            shell,
+            view,
+            painter,
+            repaint_at,
+            attention_pending,
+            ..
+        } = self;
+        let Some(painter) = painter.as_mut() else {
+            return;
+        };
+        let delay = painter.run(|ui, window| view.ui(ui, &mut shell.host(Some(window))));
+        *repaint_at = repaint_deadline(None, delay, Instant::now());
+        match painter.paint() {
+            Ok(true) if std::mem::take(attention_pending) => {
+                request_attention_if_unfocused(painter.window());
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!("{err:#}"),
+        }
+        if shell.tray_dirty {
+            shell.refresh_mic_status();
+        }
+    }
+
+    /// Carries out a tray or hotkey action.
+    fn dispatch(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        tracing::debug!(?action, "action");
+        match action {
+            Action::Quit => self.quit(event_loop),
+            Action::Reload => {
+                let ok = self.shell.reload().is_ok();
+                self.view.config_reloaded(&mut self.shell.host(None), ok);
+                self.shell.refresh_mic_status();
+            }
+            Action::StopAll => {
+                self.shell.stop_all();
+                self.view.stop_all();
+            }
+            Action::ToggleMic => {
+                self.shell.toggle_mic();
+                self.view.refresh(&mut self.shell.host(None));
+            }
+            Action::Play(id) => self.shell.controller.play(id),
+            Action::OpenConfigFolder => open_config_folder(),
+        }
+        self.request_redraw();
+    }
+
+    /// Closing the window: hides it or quits, per "Minimize to tray".
+    fn close_requested(&mut self, event_loop: &ActiveEventLoop) {
+        match close_decision(self.shell.controller.minimize_to_tray()) {
+            CloseDecision::Hide => self.hide(event_loop),
+            CloseDecision::Quit => self.quit(event_loop),
+        }
+    }
+
+    /// Hides the window: the [`HideOps`] of the platform. Tray playback
+    /// keeps running.
+    fn hide(&mut self, event_loop: &ActiveEventLoop) {
+        let platform = self.open_platform(event_loop);
+        let App {
+            shell,
+            view,
+            painter,
+            repaint_at,
+            ..
+        } = self;
+        HideOps::new(platform).run(&mut AppHide {
+            shell,
+            view,
+            painter,
+        });
+        *repaint_at = None;
+    }
+
+    /// Runs the one shutdown ([`Shutdown`], idempotent: a second quit does
+    /// nothing).
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        let App {
+            shell,
+            view,
+            painter,
+            instance,
+            shutdown,
+            ..
+        } = self;
+        shutdown.run(&mut AppShutdown {
+            shell,
+            view,
+            painter,
+            instance,
+            event_loop,
+        });
+    }
+
+    /// Hands the audition exit reports waiting on the channel to the view.
+    fn drain_audition_exits(&mut self) {
+        while let Ok((id, report)) = self.audition_exits.try_recv() {
+            self.view.audition_exited(id, report);
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    /// Once the loop runs: the tray (a failure only warns), the hotkeys,
+    /// the reopen handler and the window, shown with the launch token.
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        match platform::start_tray(&self.shell.tray_model()) {
+            Ok(tray) => self.shell.tray = Some(tray),
+            Err(err) => tracing::warn!("{err:#}; running without a tray icon"),
+        }
+        self.shell.controller.install_hotkeys(Hotkeys::start());
+        tracing::info!(
+            sounds = self.shell.controller.map().sound_items().len(),
+            hotkeys = self.shell.controller.hotkey_count(),
+            refused = self.shell.controller.refused().len(),
+            "ready"
+        );
+        let reopen_proxy = Mutex::new(self.shell.proxy.clone());
+        platform::install_reopen_handler(Box::new(move || {
+            if let Ok(proxy) = reopen_proxy.lock() {
+                let _ = proxy.send_event(UserEvent::Open);
+            }
+        }));
+        let token = self.launch_token.take();
+        self.open(event_loop, token.as_deref());
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Menu(id) => {
+                if let Some(action) = self.shell.controller.map().for_menu_id(id.as_ref()) {
+                    self.dispatch(action, event_loop);
+                }
+            }
+            UserEvent::HotKey { id, generation } => {
+                if !self.shell.controller.accepts_hotkey(generation) {
+                    tracing::debug!(id, generation, "stale hotkey press dropped");
+                } else if let Some(action) = self.shell.controller.map().for_hotkey(id) {
+                    self.dispatch(action, event_loop);
+                }
+            }
+            UserEvent::Device(reply) => {
+                self.shell.on_device_reply(reply);
+                self.request_redraw();
+            }
+            UserEvent::Show { token } => self.open(event_loop, token.as_deref()),
+            UserEvent::Open => self.open(event_loop, None),
+            UserEvent::CaptureAck(id) => {
+                if self.view.capture_ack(id) {
+                    self.request_redraw();
+                }
+            }
+            UserEvent::PickerResult(result) => {
+                self.view.picked(result, &mut self.shell.host(None));
+                if self.shell.tray_dirty {
+                    self.shell.refresh_mic_status();
+                }
+                self.request_redraw();
+            }
+            UserEvent::ProbeResult(result) => {
+                if self.view.probe_finished(*result, Instant::now()) {
+                    self.request_redraw();
+                }
+            }
+            UserEvent::AuditionExited => {
+                self.drain_audition_exits();
+                self.request_redraw();
+            }
+            UserEvent::Repaint { delay } => {
+                if self.painter.is_some() {
+                    self.repaint_at = repaint_deadline(self.repaint_at, delay, Instant::now());
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Events of a window already destroyed (hidden or recreated) are
+        // dropped.
+        let Some(painter) = self
+            .painter
+            .as_mut()
+            .filter(|painter| painter.window().id() == id)
+        else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => self.close_requested(event_loop),
+            WindowEvent::RedrawRequested => self.redraw(),
+            event => {
+                // Focus gained: an attention request made while the window
+                // was not focused yet (X11 reports the focus late) is
+                // cleared, so the taskbar entry does not stay flagged.
+                if let WindowEvent::Focused(true) = event {
+                    painter.window().request_user_attention(None);
+                }
+                if painter.on_window_event(&event).repaint {
+                    painter.window().request_redraw();
+                }
+            }
+        }
+    }
+
+    /// After each batch of events: retries a rejected gain, refreshes the
+    /// mic status when due, asks for egui's and the report's frames when
+    /// due, and sleeps until the earliest of the next deadlines.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.shutdown.has_run() {
+            return;
+        }
+        // A new window is hidden until its first frame. Windows sends no
+        // `RedrawRequested` to a hidden window, so that frame is painted
+        // here directly (as eframe does) instead of waiting for one.
+        if self
+            .painter
+            .as_ref()
+            .is_some_and(|painter| !painter.is_shown())
+        {
+            self.redraw();
+        }
+        let now = Instant::now();
+        let (mut next, changed) = self.shell.poll(&mut self.next_mic_poll, now);
+        if changed {
+            self.request_redraw();
+        }
+        if self.painter.is_some() {
+            let report = self.view.next_due(now);
+            match earliest(self.repaint_at, report) {
+                Some(due) if due <= now => {
+                    self.repaint_at = None;
+                    self.request_redraw();
+                }
+                due => next = earliest(next, due),
+            }
+        }
+        event_loop.set_control_flow(control_flow_for(next));
+    }
+
+    /// The loop is ending (Cmd+Q from the app menu ends here too): the
+    /// shutdown, if it has not run yet.
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.quit(event_loop);
+    }
+}
+
+/// The hide steps over the app's parts.
+struct AppHide<'a> {
+    shell: &'a mut Shell,
+    view: &'a mut WindowView<ProcessAudition>,
+    painter: &'a mut Option<WindowPainter>,
+}
+
+impl HideSteps for AppHide<'_> {
+    fn stop_audition(&mut self) {
+        self.view.stop_audition();
+    }
+
+    fn end_capture(&mut self) -> bool {
+        self.view.end_capture(CaptureEnd::Hide)
+    }
+
+    fn resume_hotkeys(&mut self) {
+        self.shell.controller.resume();
+    }
+
+    fn drop_drafts(&mut self) {
+        self.view.drop_drafts();
+    }
+
+    fn forget_async_tags(&mut self) {
+        self.view.forget_async_tags();
+    }
+
+    fn destroy_window(&mut self) {
+        *self.painter = None;
+    }
+
+    fn set_accessory(&mut self) {
+        platform::set_accessory();
+    }
+}
+
+/// The shutdown steps over the app's parts.
+struct AppShutdown<'a> {
+    shell: &'a mut Shell,
+    view: &'a mut WindowView<ProcessAudition>,
+    painter: &'a mut Option<WindowPainter>,
+    instance: &'a mut Option<Instance<File>>,
+    event_loop: &'a ActiveEventLoop,
+}
+
+impl ShutdownSteps for AppShutdown<'_> {
+    /// Later launches get `QUITTING`; edits and reloads are refused.
+    fn stop_accepting(&mut self) {
+        if let Some(instance) = self.instance.as_ref() {
+            instance.begin_shutdown();
+        }
+        self.shell.controller.begin_shutdown();
+    }
+
+    fn settle_writes(&mut self) {
+        self.shell.controller.settle_writes();
+    }
+
+    /// The capture ends without a resume; every hotkey is unregistered.
+    fn cancel_capture_and_hotkeys(&mut self) {
+        self.view.shutdown_capture();
+        self.shell.controller.unregister_hotkeys();
+    }
+
+    fn stop_audition(&mut self) {
+        self.view.stop_audition();
+    }
+
+    /// The window goes, then the tray icon (on Linux its GTK thread ends).
+    fn close_window_and_tray(&mut self) {
+        *self.painter = None;
+        self.shell.tray = None;
+    }
+
+    /// Shuts the engine down, then drops the virtual device (or leaves it
+    /// loaded if a mic stream did not stop in time).
+    fn shutdown_audio(&mut self) {
+        if let Some(audio) = self.shell.controller.take_audio() {
+            audio.shutdown(Engine::shutdown);
+        }
+    }
+
+    /// Removes the instance endpoint, then releases its lock.
+    fn release_instance(&mut self) {
+        if let Some(instance) = self.instance.take() {
+            instance.finish();
+        }
+    }
+
+    fn exit_loop(&mut self) {
+        self.event_loop.exit();
+    }
+}
+
+/// Opens the config folder in the system file manager.
+fn open_config_folder() {
+    match paths::config_dir() {
+        Ok(dir) => {
+            if let Err(err) = opener::open(&dir) {
+                tracing::warn!(path = %dir.display(), "cannot open the config folder: {err}");
+            }
+        }
+        Err(err) => tracing::warn!("{err:#}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mic_poll_waits_with_the_mic_off() {
+        let now = Instant::now();
+        assert_eq!(mic_poll(false, None, now), (false, None));
+        // Turning the mic off drops a pending deadline.
+        assert_eq!(mic_poll(false, Some(now + MIC_POLL), now), (false, None));
+        assert_eq!(control_flow_for(None), ControlFlow::Wait);
+    }
+
+    #[test]
+    fn mic_poll_refreshes_every_second_with_the_mic_on() {
+        let now = Instant::now();
+        // Just turned on: refresh now, then wake in a second.
+        assert_eq!(mic_poll(true, None, now), (true, Some(now + MIC_POLL)));
+        // An event before the deadline keeps it and refreshes nothing.
+        let deadline = now + MIC_POLL;
+        let early = now + Duration::from_millis(300);
+        assert_eq!(
+            mic_poll(true, Some(deadline), early),
+            (false, Some(deadline))
+        );
+        // At or past the deadline: refresh and schedule the next one.
+        assert_eq!(
+            mic_poll(true, Some(deadline), deadline),
+            (true, Some(deadline + MIC_POLL))
+        );
+        let late = deadline + Duration::from_millis(50);
+        assert_eq!(
+            mic_poll(true, Some(deadline), late),
+            (true, Some(late + MIC_POLL))
+        );
+        assert_eq!(
+            control_flow_for(Some(deadline)),
+            ControlFlow::WaitUntil(deadline)
+        );
+    }
+
+    #[test]
+    fn a_pending_gain_wakes_the_loop_for_a_retry() {
+        let now = Instant::now();
+        assert_eq!(gain_retry_deadline(false, now), None);
+        assert_eq!(gain_retry_deadline(true, now), Some(now + GAIN_RETRY));
+    }
+
+    #[test]
+    fn the_loop_wakes_for_the_earliest_deadline() {
+        let now = Instant::now();
+        let soon = now + GAIN_RETRY;
+        let later = now + MIC_POLL;
+        assert_eq!(earliest(None, None), None);
+        assert_eq!(earliest(Some(later), None), Some(later));
+        assert_eq!(earliest(None, Some(soon)), Some(soon));
+        assert_eq!(earliest(Some(later), Some(soon)), Some(soon));
+        assert_eq!(earliest(Some(soon), Some(later)), Some(soon));
+        assert_eq!(
+            control_flow_for(earliest(Some(later), Some(soon))),
+            ControlFlow::WaitUntil(soon)
+        );
+    }
+
+    #[test]
+    fn a_repaint_request_keeps_the_earlier_frame() {
+        let now = Instant::now();
+        // No frame requested.
+        assert_eq!(repaint_deadline(None, Duration::MAX, now), None);
+        // Right away, or after the delay.
+        assert_eq!(repaint_deadline(None, Duration::ZERO, now), Some(now));
+        let soon = Duration::from_millis(16);
+        assert_eq!(repaint_deadline(None, soon, now), Some(now + soon));
+        // A later request does not push back a frame already due sooner.
+        assert_eq!(
+            repaint_deadline(Some(now + soon), Duration::from_secs(1), now),
+            Some(now + soon)
+        );
+        // A sooner one wins; "no frame" changes nothing.
+        assert_eq!(
+            repaint_deadline(Some(now + soon), Duration::ZERO, now),
+            Some(now)
+        );
+        assert_eq!(
+            repaint_deadline(Some(now + soon), Duration::MAX, now),
+            Some(now + soon)
+        );
+    }
+
+    #[test]
+    fn the_open_item_posts_a_show_request_and_the_rest_go_to_the_board() {
+        assert!(matches!(
+            menu_event(MenuId::new(MENU_OPEN)),
+            UserEvent::Open
+        ));
+        for id in [actions::MENU_QUIT, actions::MENU_TOGGLE_MIC, "sound-3"] {
+            match menu_event(MenuId::new(id)) {
+                UserEvent::Menu(menu) => assert_eq!(menu.as_ref(), id),
+                other => panic!("{id}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_sound_menu_id_maps_to_its_sound() {
+        let board = crate::actions::fallback_board().unwrap();
+        let map = board.map();
+        for item in map.sound_items() {
+            let UserEvent::Menu(id) = menu_event(MenuId::new(&item.menu_id)) else {
+                panic!("{} is not a board item", item.menu_id);
+            };
+            assert_eq!(map.for_menu_id(id.as_ref()), Some(Action::Play(item.id)));
+        }
+        assert_eq!(map.for_menu_id("sound-999999"), None);
+    }
+
+    #[test]
+    fn the_window_state_follows_existence_and_minimization() {
+        assert_eq!(window_state(false, None), WindowState::None);
+        assert_eq!(window_state(false, Some(true)), WindowState::None);
+        assert_eq!(window_state(true, Some(true)), WindowState::Minimized);
+        assert_eq!(window_state(true, Some(false)), WindowState::Visible);
+        // A platform that cannot tell (Wayland) counts as visible.
+        assert_eq!(window_state(true, None), WindowState::Visible);
+    }
+}

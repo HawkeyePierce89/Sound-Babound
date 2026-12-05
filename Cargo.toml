@@ -40,7 +40,6 @@ windows = { version = "0.62", features = [
 windows-core = "0.62"
 
 # App
-tao = "0.37"
 tray-icon = "0.26"
 global-hotkey = "0.9"
 serde = { version = "1", features = ["derive"] }
@@ -51,14 +50,29 @@ clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 opener = "0.9"
-# App: the settings window (egui on glow, no accesskit or persistence) and its
-# file picker (the xdg portal on Linux, so no gtk and no pkg-config)
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+# App: the main window's file picker (the xdg portal on Linux, so no gtk and
+# no pkg-config)
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+# App: the main window's view (eframe 0.37's egui features, plus the default fonts)
+egui = { version = "0.37", default-features = false, features = ["bytemuck", "default_fonts"] }
+# App: the event loop and the main window, rendered with egui through glow
+# (eframe 0.37's feature sets for its `glow`, `wayland` and `x11` features)
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+egui-winit = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
+egui_glow = { version = "0.37", default-features = false, features = ["winit", "wayland", "x11"] }
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "wgl", "glx", "x11", "wayland"] }
+glutin-winit = { version = "0.5", default-features = false, features = ["egl", "wgl", "glx", "x11", "wayland"] }
+glow = "0.17"
+
+# App, Linux: the tray's GTK thread (the version tray-icon uses)
+gtk = "0.18"
 
 # App, macOS
 objc2 = "0.6"
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioApplication"] }
+# App, macOS: the activation policy and the Dock's reopen event
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager"] }
 
 [profile.release]
 lto = true

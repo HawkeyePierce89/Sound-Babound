@@ -1,0 +1,1359 @@
+//! The main window's model: the rows and settings it shows, built from the
+//! controller's committed state, and the drafts the user is typing.
+//!
+//! The model is pure. It is built from a [`Snapshot`] of the controller
+//! (the [`ConfigState`], the sound list, the board's [`ActionMap`] and the
+//! hotkeys the OS refused) and only reads it: opening the window never
+//! writes the config file. Every change the user makes comes out as a
+//! [`ConfigEdit`] aimed at its [`EntryTarget`], for `Controller::edit`;
+//! after the edit (successful or not) the owner refreshes the model from
+//! the controller again.
+//!
+//! Drafts stay local to their row until they are valid:
+//!
+//! - A name draft is committed on Enter or focus loss
+//!   ([`WindowModel::commit_name`]). A blank one stays, marked
+//!   [`Problem::BlankName`].
+//! - A captured hotkey that does not parse or clashes with Stop all or
+//!   another committed binding stays as a hotkey draft, marked with its
+//!   [`HotkeyProblem`], and is not saved. A refresh drops a hotkey draft
+//!   whose problem went away (the field shows the committed binding again).
+//! - Hiding the window and reloading the config drop every draft.
+//!
+//! While the config is broken, the rows of the board in use are shown, a
+//! [`Banner`] names the error and the file, and no edit is produced.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use global_hotkey::hotkey::HotKey;
+
+use crate::actions::{Action, ActionMap, AudioControl};
+use crate::config::{HotkeyOutcome, HotkeyOwner, RawConfig, SoundSource};
+use crate::config_edit::{ConfigEdit, EntryTarget};
+use crate::controller::{ConfigState, Controller, HotkeyBackend};
+use crate::hotkey_capture::{
+    CaptureTarget, HotkeyProblem, draft_problem, hotkey_label, hotkey_label_of, stop_all_problem,
+};
+use crate::hotkeys::{MAX_GAIN, MIN_GAIN, hotkey_spec, parse_hotkey};
+use crate::platform::HotkeyStyle;
+use crate::sound_list::{SoundId, SoundList};
+
+/// The file extensions the file picker offers: the formats the engine
+/// decodes.
+pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "ogg", "mp3"];
+
+/// The text beside a hotkey that is saved but that the OS refused to
+/// register.
+pub const REFUSED_TEXT: &str = "Saved, but not available: another app may already use this hotkey.";
+
+/// What the model is built from: the controller's committed state.
+#[derive(Debug, Clone, Copy)]
+pub struct Snapshot<'a> {
+    pub state: &'a ConfigState,
+    pub list: &'a SoundList,
+    pub map: &'a ActionMap,
+    /// Ids of the committed hotkeys the OS refused.
+    pub refused: &'a HashSet<u32>,
+}
+
+impl<'a> Snapshot<'a> {
+    /// The controller's committed state.
+    pub fn of<A: AudioControl, H: HotkeyBackend>(controller: &'a Controller<A, H>) -> Snapshot<'a> {
+        Snapshot {
+            state: controller.config_state(),
+            list: controller.sound_list(),
+            map: controller.map(),
+            refused: controller.refused(),
+        }
+    }
+}
+
+/// Something wrong with a row or the Stop all field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// The name draft is empty or only whitespace.
+    BlankName,
+    /// The hotkey (committed or drafted) does not parse or clashes.
+    Hotkey(HotkeyProblem),
+}
+
+/// The banner of a config file that did not load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Banner<'a> {
+    pub error: &'a str,
+    pub path: &'a Path,
+}
+
+/// One row as the view shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowView {
+    pub id: SoundId,
+    /// The name draft, if there is one, else the committed name.
+    pub name: String,
+    /// Whether the name can be edited: not for a built-in's canonical row,
+    /// and not while the config is broken.
+    pub name_editable: bool,
+    /// The hotkey draft's label, if there is one, else the committed
+    /// binding's; empty for none.
+    pub hotkey_label: String,
+    /// Whether [`hotkey_label`](Self::hotkey_label) shows an unsaved draft.
+    pub hotkey_draft: bool,
+    /// `Err(reason)` when the sound cannot play (the Play button is
+    /// disabled with the reason as its tooltip).
+    pub playable: Result<(), String>,
+    /// Whether the row has a remove button (not a built-in's canonical row,
+    /// and not while the config is broken).
+    pub removable: bool,
+    /// The committed hotkey is saved, but the OS refused to register it.
+    pub refused: bool,
+    /// The name draft's problem first, then the hotkey's.
+    pub problems: Vec<Problem>,
+}
+
+/// The Stop all hotkey field as the view shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopAllView {
+    pub hotkey_label: String,
+    pub hotkey_draft: bool,
+    pub refused: bool,
+    pub problem: Option<HotkeyProblem>,
+}
+
+/// One row of the committed state.
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    id: SoundId,
+    name: String,
+    canonical: bool,
+    source: Result<SoundSource, String>,
+    /// The committed hotkey spec, trimmed; `None` for none, and while the
+    /// config is broken.
+    hotkey: Option<String>,
+    /// The committed binding's label.
+    label: String,
+    unplayable: Option<String>,
+    refused: bool,
+    /// The committed hotkey's problem.
+    problem: Option<HotkeyProblem>,
+    /// `None` while the config is broken: nothing can be edited.
+    target: Option<EntryTarget>,
+}
+
+/// The committed Stop all binding.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct StopAll {
+    hotkey: Option<String>,
+    label: String,
+    refused: bool,
+    problem: Option<HotkeyProblem>,
+}
+
+/// The window's model; see the module docs. Pure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowModel {
+    style: HotkeyStyle,
+    rows: Vec<Row>,
+    stop_all: StopAll,
+    /// The banner's error and path while the config is broken.
+    broken: Option<(String, std::path::PathBuf)>,
+    master_gain: f32,
+    minimize_to_tray: bool,
+    mic_enabled: bool,
+    name_drafts: HashMap<SoundId, String>,
+    hotkey_drafts: HashMap<CaptureTarget, String>,
+}
+
+impl WindowModel {
+    /// The model of `snapshot`, with no drafts. Only reads.
+    pub fn new(snapshot: Snapshot<'_>, style: HotkeyStyle) -> WindowModel {
+        let mut model = WindowModel {
+            style,
+            rows: Vec::new(),
+            stop_all: StopAll::default(),
+            broken: None,
+            master_gain: 1.0,
+            minimize_to_tray: true,
+            mic_enabled: false,
+            name_drafts: HashMap::new(),
+            hotkey_drafts: HashMap::new(),
+        };
+        model.read(snapshot);
+        model
+    }
+
+    /// Reads `snapshot` again after an edit (successful or not) or a status
+    /// change, keeping the drafts of rows that are still there. Returns the
+    /// ids of the rows that are gone, so the owner can stop an audition and
+    /// end a capture aimed at them. A hotkey draft whose problem went away
+    /// is dropped.
+    pub fn refresh(&mut self, snapshot: Snapshot<'_>) -> Vec<SoundId> {
+        let before: Vec<SoundId> = self.rows.iter().map(|row| row.id).collect();
+        self.read(snapshot);
+        let present: HashSet<SoundId> = self.rows.iter().map(|row| row.id).collect();
+        self.name_drafts.retain(|id, _| present.contains(id));
+        let drafts = std::mem::take(&mut self.hotkey_drafts);
+        self.hotkey_drafts = drafts
+            .into_iter()
+            .filter(|(target, draft)| self.draft_problem(*target, draft).is_some())
+            .collect();
+        if !self.editable() {
+            self.drop_drafts();
+        }
+        before
+            .into_iter()
+            .filter(|id| !present.contains(id))
+            .collect()
+    }
+
+    /// Reads `snapshot` after a reload (also a failed one): every draft is
+    /// dropped, since a successful reload gives every row a fresh id.
+    pub fn reload(&mut self, snapshot: Snapshot<'_>) {
+        self.drop_drafts();
+        self.read(snapshot);
+    }
+
+    /// Drops every draft (the window is hidden).
+    pub fn drop_drafts(&mut self) {
+        self.name_drafts.clear();
+        self.hotkey_drafts.clear();
+    }
+
+    /// Whether edits are possible: the config file loaded.
+    pub fn editable(&self) -> bool {
+        self.broken.is_none()
+    }
+
+    /// The banner of a config file that did not load.
+    pub fn banner(&self) -> Option<Banner<'_>> {
+        self.broken.as_ref().map(|(error, path)| Banner {
+            error,
+            path: path.as_path(),
+        })
+    }
+
+    pub fn master_gain(&self) -> f32 {
+        self.master_gain
+    }
+
+    pub fn minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray
+    }
+
+    pub fn mic_enabled(&self) -> bool {
+        self.mic_enabled
+    }
+
+    /// The rows in display order.
+    pub fn rows(&self) -> Vec<RowView> {
+        self.rows.iter().map(|row| self.row_view(row)).collect()
+    }
+
+    /// Row `id`, if it is listed.
+    pub fn row(&self, id: SoundId) -> Option<RowView> {
+        self.find(id).map(|row| self.row_view(row))
+    }
+
+    /// The resolved source of row `id`, for its audition (`Err(reason)`
+    /// when its path does not resolve).
+    pub fn source(&self, id: SoundId) -> Option<&Result<SoundSource, String>> {
+        self.find(id).map(|row| &row.source)
+    }
+
+    /// The Stop all field.
+    pub fn stop_all(&self) -> StopAllView {
+        let draft = self.hotkey_drafts.get(&CaptureTarget::StopAll);
+        match draft {
+            Some(draft) => StopAllView {
+                hotkey_label: hotkey_label(draft, self.style),
+                hotkey_draft: true,
+                refused: false,
+                problem: self.draft_problem(CaptureTarget::StopAll, draft),
+            },
+            None => StopAllView {
+                hotkey_label: self.stop_all.label.clone(),
+                hotkey_draft: false,
+                refused: self.stop_all.refused,
+                problem: self.stop_all.problem.clone(),
+            },
+        }
+    }
+
+    /// The name field of row `id` changed to `text` (every keystroke).
+    /// Ignored for a row whose name cannot be edited.
+    pub fn set_name(&mut self, id: SoundId, text: &str) {
+        if self.find(id).is_some_and(|row| self.name_editable(row)) {
+            self.name_drafts.insert(id, text.to_owned());
+        }
+    }
+
+    /// Enter or focus loss on row `id`'s name field: the rename to save,
+    /// trimmed. A blank draft stays (marked); an unchanged one is dropped
+    /// without an edit, and so is a saved one (a failed save shows the
+    /// committed name again, with the error).
+    pub fn commit_name(&mut self, id: SoundId) -> Option<ConfigEdit> {
+        let draft = self.name_drafts.get(&id)?;
+        let name = draft.trim().to_owned();
+        if name.is_empty() {
+            return None;
+        }
+        self.name_drafts.remove(&id);
+        let row = self.find(id)?;
+        if row.name == name {
+            return None;
+        }
+        Some(ConfigEdit::SetName {
+            target: row.target.clone()?,
+            name,
+        })
+    }
+
+    /// A capture of `target`'s field ended with `hotkey` (`None` clears
+    /// it). Returns the edit to save; nothing for an unchanged binding, for
+    /// a gone row, while broken, and for a hotkey that does not parse or
+    /// clashes, which stays as the field's marked draft instead.
+    pub fn captured(
+        &mut self,
+        target: CaptureTarget,
+        hotkey: Option<String>,
+    ) -> Option<ConfigEdit> {
+        if !self.editable() {
+            return None;
+        }
+        let committed = match target {
+            CaptureTarget::StopAll => self.stop_all.hotkey.clone(),
+            CaptureTarget::Sound(id) => self.find(id)?.hotkey.clone(),
+        };
+        let hotkey = hotkey_spec(hotkey.as_deref()).map(str::to_owned);
+        if let Some(spec) = &hotkey
+            && self.draft_problem(target, spec).is_some()
+        {
+            self.hotkey_drafts.insert(target, spec.clone());
+            return None;
+        }
+        self.hotkey_drafts.remove(&target);
+        if hotkey == committed {
+            return None;
+        }
+        match target {
+            CaptureTarget::StopAll => Some(ConfigEdit::SetStopAllHotkey(hotkey)),
+            CaptureTarget::Sound(id) => Some(ConfigEdit::SetHotkey {
+                target: self.find(id)?.target.clone()?,
+                hotkey,
+            }),
+        }
+    }
+
+    /// The remove button of row `id`.
+    pub fn remove(&self, id: SoundId) -> Option<ConfigEdit> {
+        let row = self.find(id)?;
+        if row.canonical {
+            return None;
+        }
+        Some(ConfigEdit::RemoveSound {
+            target: row.target.clone()?,
+        })
+    }
+
+    /// "Add sound…" picked the file at `path`: an entry stored as given,
+    /// named after the file stem, with no hotkey. A path that is not UTF-8
+    /// (which the config file cannot hold) is an error to show; nothing
+    /// while broken.
+    pub fn add_file(&self, path: &Path) -> Result<Option<ConfigEdit>, String> {
+        if !self.editable() {
+            return Ok(None);
+        }
+        let text = path
+            .to_str()
+            .ok_or_else(|| format!("{} is not a UTF-8 path", path.display()))?;
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Some(ConfigEdit::AddSound {
+            name,
+            path: text.to_owned(),
+        }))
+    }
+
+    /// The master volume slider was released at `gain` (clamped to
+    /// [`MIN_GAIN`, `MAX_GAIN`]); nothing if unchanged.
+    pub fn set_master_gain(&self, gain: f32) -> Option<ConfigEdit> {
+        let gain = if gain.is_nan() {
+            1.0
+        } else {
+            gain.clamp(MIN_GAIN, MAX_GAIN)
+        };
+        (self.editable() && gain != self.master_gain).then_some(ConfigEdit::SetMasterGain(gain))
+    }
+
+    /// The "Minimize to tray" checkbox; nothing if unchanged.
+    pub fn set_minimize_to_tray(&self, on: bool) -> Option<ConfigEdit> {
+        (self.editable() && on != self.minimize_to_tray)
+            .then_some(ConfigEdit::SetMinimizeToTray(on))
+    }
+
+    /// The "Mic to call" toggle; nothing if unchanged.
+    pub fn set_mic_enabled(&self, on: bool) -> Option<ConfigEdit> {
+        (self.editable() && on != self.mic_enabled).then_some(ConfigEdit::SetMicEnabled(on))
+    }
+
+    /// A one-line description of `problem`, naming the other owner of a
+    /// duplicate hotkey.
+    pub fn describe(&self, problem: &Problem) -> String {
+        match problem {
+            Problem::BlankName => "The name is empty.".to_owned(),
+            Problem::Hotkey(HotkeyProblem::Invalid(err)) => {
+                format!("The hotkey is not valid: {err}.")
+            }
+            Problem::Hotkey(HotkeyProblem::Duplicate(owner)) => {
+                format!("The hotkey is also used by {}.", self.owner_name(*owner))
+            }
+        }
+    }
+
+    fn owner_name(&self, owner: CaptureTarget) -> String {
+        match owner {
+            CaptureTarget::StopAll => "\"Stop all\"".to_owned(),
+            CaptureTarget::Sound(id) => match self.find(id) {
+                Some(row) => format!("{:?}", row.name),
+                None => "another sound".to_owned(),
+            },
+        }
+    }
+
+    fn find(&self, id: SoundId) -> Option<&Row> {
+        self.rows.iter().find(|row| row.id == id)
+    }
+
+    fn name_editable(&self, row: &Row) -> bool {
+        !row.canonical && row.target.is_some()
+    }
+
+    fn row_view(&self, row: &Row) -> RowView {
+        let name_draft = self.name_drafts.get(&row.id);
+        let hotkey_draft = self.hotkey_drafts.get(&CaptureTarget::Sound(row.id));
+        let mut problems = Vec::new();
+        if name_draft.is_some_and(|draft| draft.trim().is_empty()) {
+            problems.push(Problem::BlankName);
+        }
+        let hotkey_problem = match hotkey_draft {
+            Some(draft) => self.draft_problem(CaptureTarget::Sound(row.id), draft),
+            None => row.problem.clone(),
+        };
+        problems.extend(hotkey_problem.map(Problem::Hotkey));
+        RowView {
+            id: row.id,
+            name: name_draft.unwrap_or(&row.name).clone(),
+            name_editable: self.name_editable(row),
+            hotkey_label: match hotkey_draft {
+                Some(draft) => hotkey_label(draft, self.style),
+                None => row.label.clone(),
+            },
+            hotkey_draft: hotkey_draft.is_some(),
+            playable: match &row.unplayable {
+                Some(reason) => Err(reason.clone()),
+                None => Ok(()),
+            },
+            removable: !row.canonical && row.target.is_some(),
+            refused: row.refused && hotkey_draft.is_none(),
+            problems,
+        }
+    }
+
+    /// The problem of the hotkey draft `spec` for `target`, checked against
+    /// the committed Stop all and every committed row binding.
+    fn draft_problem(&self, target: CaptureTarget, spec: &str) -> Option<HotkeyProblem> {
+        let stop_all = self
+            .stop_all
+            .hotkey
+            .as_deref()
+            .map(|spec| (CaptureTarget::StopAll, spec));
+        let rows = self.rows.iter().filter_map(|row| {
+            row.hotkey
+                .as_deref()
+                .map(|spec| (CaptureTarget::Sound(row.id), spec))
+        });
+        draft_problem(target, spec, stop_all.into_iter().chain(rows))
+    }
+
+    /// Replaces the committed state with `snapshot`'s.
+    fn read(&mut self, snapshot: Snapshot<'_>) {
+        let raw = match snapshot.state {
+            ConfigState::Ok(revision) => {
+                self.broken = None;
+                Some(&revision.raw)
+            }
+            ConfigState::Broken { error, path } => {
+                self.broken = Some((error.clone(), path.clone()));
+                None
+            }
+        };
+        let map = snapshot.map;
+        let unplayable: HashMap<SoundId, Option<String>> = map
+            .sound_items()
+            .iter()
+            .map(|item| (item.id, item.unplayable.clone()))
+            .collect();
+        let by_entry: HashMap<usize, SoundId> = snapshot
+            .list
+            .rows()
+            .iter()
+            .filter_map(|row| Some((row.entry?, row.id)))
+            .collect();
+        self.rows = snapshot
+            .list
+            .rows()
+            .iter()
+            .map(|row| {
+                let entry = row
+                    .entry
+                    .and_then(|index| Some((index, raw?.sounds.get(index)?)));
+                let hotkey = entry
+                    .and_then(|(_, sound)| hotkey_spec(sound.hotkey.as_deref()))
+                    .map(str::to_owned);
+                let claimed = row.hotkey.claimed();
+                let label = match (&hotkey, claimed) {
+                    (Some(spec), _) => hotkey_label(spec, self.style),
+                    (None, Some(claimed)) => hotkey_label_of(claimed, self.style),
+                    (None, None) => String::new(),
+                };
+                let problem = match row.hotkey {
+                    HotkeyOutcome::Invalid => hotkey
+                        .as_deref()
+                        .and_then(|spec| parse_hotkey(spec).err())
+                        .map(HotkeyProblem::Invalid),
+                    HotkeyOutcome::Duplicate { owner } => match owner {
+                        HotkeyOwner::StopAll => Some(CaptureTarget::StopAll),
+                        HotkeyOwner::Sound(index) => {
+                            by_entry.get(&index).copied().map(CaptureTarget::Sound)
+                        }
+                    }
+                    .map(HotkeyProblem::Duplicate),
+                    HotkeyOutcome::None | HotkeyOutcome::Claimed(_) => None,
+                };
+                let target = raw.and_then(|_| match row.canonical {
+                    Some(builtin) => Some(EntryTarget::Canonical {
+                        builtin,
+                        expected: entry.map(|(index, sound)| (index, sound.clone())),
+                    }),
+                    None => entry.map(|(index, sound)| EntryTarget::Entry {
+                        index,
+                        expected: sound.clone(),
+                    }),
+                });
+                Row {
+                    id: row.id,
+                    name: row.name.clone(),
+                    canonical: row.canonical.is_some(),
+                    source: row.source.clone(),
+                    hotkey,
+                    label,
+                    unplayable: unplayable.get(&row.id).cloned().flatten(),
+                    refused: claimed.is_some_and(|hotkey| snapshot.refused.contains(&hotkey.id())),
+                    problem,
+                    target,
+                }
+            })
+            .collect();
+        self.stop_all = stop_all_of(raw, map, snapshot.refused, self.style);
+        self.master_gain = map.master_gain();
+        self.minimize_to_tray = map.minimize_to_tray();
+        self.mic_enabled = map.mic().enabled;
+    }
+}
+
+/// The committed Stop all binding: from the file's text when it loaded,
+/// otherwise from the board's registered hotkeys (label only).
+fn stop_all_of(
+    raw: Option<&RawConfig>,
+    map: &ActionMap,
+    refused: &HashSet<u32>,
+    style: HotkeyStyle,
+) -> StopAll {
+    let registered: Option<HotKey> = map
+        .hotkeys()
+        .iter()
+        .copied()
+        .find(|hotkey| map.for_hotkey(hotkey.id()) == Some(Action::StopAll));
+    let refused = registered.is_some_and(|hotkey| refused.contains(&hotkey.id()));
+    match raw {
+        Some(raw) => {
+            let hotkey = hotkey_spec(raw.stop_all_hotkey.as_deref()).map(str::to_owned);
+            StopAll {
+                label: hotkey
+                    .as_deref()
+                    .map(|spec| hotkey_label(spec, style))
+                    .unwrap_or_default(),
+                problem: stop_all_problem(hotkey.as_deref()),
+                hotkey,
+                refused,
+            }
+        }
+        None => StopAll {
+            hotkey: None,
+            label: registered
+                .map(|hotkey| hotkey_label_of(hotkey, style))
+                .unwrap_or_default(),
+            refused,
+            problem: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use anyhow::Result;
+    use babound_engine::{MicSettings, Sound};
+
+    use super::*;
+    use crate::actions::{self, Soundboard};
+    use crate::config::{self, RawSound};
+    use crate::controller::Revision;
+    use crate::hotkey_capture::{CaptureEffect, CaptureEnd, HotkeyCapture};
+    use crate::platform::MicrophoneAccess;
+    use crate::test_support::TempDir;
+    use crate::window::audition::{AuditionSpawner, Auditions, RunningAudition};
+    use crate::window::keys::{KeyCapture, Mods, hotkey_text};
+    use std::ffi::OsStr;
+
+    const TEXT: HotkeyStyle = HotkeyStyle::Text { meta: "Super" };
+
+    const TWO_SOUNDS: &str = r#"
+stop_all_hotkey = "CmdOrCtrl+Shift+0"
+
+[[sound]]
+name = "Chime"
+path = "builtin:demo"
+hotkey = "CmdOrCtrl+Shift+1"
+gain = 0.5
+
+[[sound]]
+name = "Airhorn"
+path = "builtin:airhorn"
+
+[[sound]]
+name = "Mine"
+path = "sounds/mine.wav"
+"#;
+
+    /// The committed state of a config text, as the controller holds it.
+    struct State {
+        state: ConfigState,
+        board: Soundboard,
+        refused: HashSet<u32>,
+    }
+
+    impl State {
+        fn of(text: &str) -> State {
+            let raw = config::parse(text).unwrap();
+            State::with_raw(raw)
+        }
+
+        fn with_raw(raw: RawConfig) -> State {
+            let board = Soundboard::load(&raw, Path::new("/cfg"));
+            State {
+                state: ConfigState::Ok(Revision { number: 1, raw }),
+                board,
+                refused: HashSet::new(),
+            }
+        }
+
+        /// The state after an edit that changed the entries by `change`.
+        fn edited(&mut self, text: &str, change: crate::sound_list::ListChange) {
+            let raw = config::parse(text).unwrap();
+            self.board.rebuild(&raw, Path::new("/cfg"), change);
+            self.state = ConfigState::Ok(Revision { number: 2, raw });
+        }
+
+        fn snapshot(&self) -> Snapshot<'_> {
+            Snapshot {
+                state: &self.state,
+                list: self.board.list(),
+                map: self.board.map(),
+                refused: &self.refused,
+            }
+        }
+
+        fn model(&self) -> WindowModel {
+            WindowModel::new(self.snapshot(), TEXT)
+        }
+    }
+
+    fn id_of(model: &WindowModel, name: &str) -> SoundId {
+        model
+            .rows()
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap_or_else(|| panic!("no row {name:?}"))
+            .id
+    }
+
+    fn raw_sound(name: &str, path: &str, hotkey: Option<&str>, gain: f32) -> RawSound {
+        RawSound {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            hotkey: hotkey.map(str::to_owned),
+            gain,
+        }
+    }
+
+    fn duplicate(target: CaptureTarget) -> Problem {
+        Problem::Hotkey(HotkeyProblem::Duplicate(target))
+    }
+
+    #[test]
+    fn rows_follow_the_sound_list_with_labels_and_flags() {
+        let state = State::of(TWO_SOUNDS);
+        let model = state.model();
+        let rows = model.rows();
+        let listed = config::listed_builtins();
+        // The canonical rows, then the demo entry and the user file.
+        assert_eq!(rows.len(), listed.len() + 2);
+        assert_eq!(rows[0].name, "Rimshot");
+        assert!(!rows[0].removable && !rows[0].name_editable);
+        assert_eq!(rows[0].hotkey_label, "");
+
+        let airhorn = model.row(id_of(&model, "Air horn")).unwrap();
+        assert!(!airhorn.removable && !airhorn.name_editable);
+        assert_eq!(airhorn.playable, Ok(()));
+
+        let chime = model.row(id_of(&model, "Chime")).unwrap();
+        assert!(chime.removable && chime.name_editable);
+        // CmdOrCtrl is Cmd (the meta key) on macOS and Ctrl elsewhere.
+        let expected = if cfg!(target_os = "macos") {
+            "Shift+Super+1"
+        } else {
+            "Ctrl+Shift+1"
+        };
+        assert_eq!(chime.hotkey_label, expected);
+        assert!(chime.problems.is_empty() && !chime.refused && !chime.hotkey_draft);
+
+        let mine = model.row(id_of(&model, "Mine")).unwrap();
+        assert!(mine.removable);
+        assert!(mine.playable.is_err(), "a missing file cannot play");
+
+        assert_eq!(model.stop_all().problem, None);
+        assert!(!model.stop_all().hotkey_label.is_empty());
+        assert!(model.editable());
+        assert_eq!(model.banner(), None);
+        assert!(model.minimize_to_tray());
+        assert!(!model.mic_enabled());
+        assert_eq!(model.master_gain(), 1.0);
+    }
+
+    #[test]
+    fn edits_name_their_entry_targets() {
+        let state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let airhorn = id_of(&model, "Air horn");
+        let rimshot = id_of(&model, "Rimshot");
+        let mine = id_of(&model, "Mine");
+
+        let edit = model.captured(CaptureTarget::Sound(airhorn), Some("F5".to_owned()));
+        assert_eq!(
+            edit,
+            Some(ConfigEdit::SetHotkey {
+                target: EntryTarget::Canonical {
+                    builtin: config::builtin("airhorn").unwrap(),
+                    expected: Some((1, raw_sound("Airhorn", "builtin:airhorn", None, 1.0))),
+                },
+                hotkey: Some("F5".to_owned()),
+            })
+        );
+        // A built-in with no entry: the first edit appends one.
+        let edit = model.captured(CaptureTarget::Sound(rimshot), Some("F6".to_owned()));
+        assert_eq!(
+            edit,
+            Some(ConfigEdit::SetHotkey {
+                target: EntryTarget::Canonical {
+                    builtin: config::builtin("rimshot").unwrap(),
+                    expected: None,
+                },
+                hotkey: Some("F6".to_owned()),
+            })
+        );
+        let mine_target = EntryTarget::Entry {
+            index: 2,
+            expected: raw_sound("Mine", "sounds/mine.wav", None, 1.0),
+        };
+        assert_eq!(
+            model.remove(mine),
+            Some(ConfigEdit::RemoveSound {
+                target: mine_target.clone()
+            })
+        );
+        // Canonical rows are never removed.
+        assert_eq!(model.remove(airhorn), None);
+        model.set_name(mine, "  Yours ");
+        assert_eq!(
+            model.commit_name(mine),
+            Some(ConfigEdit::SetName {
+                target: mine_target,
+                name: "Yours".to_owned()
+            })
+        );
+        assert_eq!(model.row(mine).unwrap().name, "Mine", "the draft is gone");
+        // Stop all, the gain, the close setting and the mic toggle.
+        assert_eq!(
+            model.captured(CaptureTarget::StopAll, None),
+            Some(ConfigEdit::SetStopAllHotkey(None))
+        );
+        assert_eq!(
+            model.set_master_gain(9.0),
+            Some(ConfigEdit::SetMasterGain(MAX_GAIN))
+        );
+        assert_eq!(model.set_master_gain(1.0), None);
+        assert_eq!(
+            model.set_minimize_to_tray(false),
+            Some(ConfigEdit::SetMinimizeToTray(false))
+        );
+        assert_eq!(model.set_minimize_to_tray(true), None);
+        assert_eq!(
+            model.set_mic_enabled(true),
+            Some(ConfigEdit::SetMicEnabled(true))
+        );
+        assert_eq!(model.set_mic_enabled(false), None);
+    }
+
+    #[test]
+    fn an_unchanged_binding_saves_nothing() {
+        let state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let chime = id_of(&model, "Chime");
+        let airhorn = id_of(&model, "Air horn");
+        assert_eq!(
+            model.captured(
+                CaptureTarget::Sound(chime),
+                Some("CmdOrCtrl+Shift+1".to_owned())
+            ),
+            None
+        );
+        // Clearing a row with no hotkey changes nothing either.
+        assert_eq!(model.captured(CaptureTarget::Sound(airhorn), None), None);
+    }
+
+    #[test]
+    fn a_name_draft_is_committed_only_when_valid_and_changed() {
+        let state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let mine = id_of(&model, "Mine");
+        // No draft: nothing to commit.
+        assert_eq!(model.commit_name(mine), None);
+        // A draft shows while typing.
+        model.set_name(mine, "");
+        assert_eq!(model.row(mine).unwrap().name, "");
+        assert_eq!(model.row(mine).unwrap().problems, [Problem::BlankName]);
+        // A blank draft stays local and marked.
+        assert_eq!(model.commit_name(mine), None);
+        assert_eq!(model.row(mine).unwrap().problems, [Problem::BlankName]);
+        // Typing the same name back: committed without an edit.
+        model.set_name(mine, "Mine ");
+        assert_eq!(model.commit_name(mine), None);
+        assert!(model.row(mine).unwrap().problems.is_empty());
+        assert_eq!(model.commit_name(mine), None);
+        // A canonical row has no name draft.
+        let airhorn = id_of(&model, "Air horn");
+        model.set_name(airhorn, "Horn");
+        assert_eq!(model.row(airhorn).unwrap().name, "Air horn");
+        assert_eq!(model.commit_name(airhorn), None);
+        assert_eq!(model.describe(&Problem::BlankName), "The name is empty.");
+    }
+
+    #[test]
+    fn a_duplicate_hotkey_draft_stays_local_and_marked() {
+        let state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let chime = id_of(&model, "Chime");
+        let mine = id_of(&model, "Mine");
+        let mods = Mods {
+            cmd_or_ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+        let KeyCapture::Set(spec) = hotkey_text(mods, "1") else {
+            panic!("CmdOrCtrl+Shift+1 is a hotkey");
+        };
+        assert_eq!(model.captured(CaptureTarget::Sound(mine), Some(spec)), None);
+        let row = model.row(mine).unwrap();
+        assert!(row.hotkey_draft);
+        assert_eq!(row.problems, [duplicate(CaptureTarget::Sound(chime))]);
+        assert_eq!(
+            model.describe(&row.problems[0]),
+            "The hotkey is also used by \"Chime\"."
+        );
+        // The committed row is untouched.
+        assert!(model.row(chime).unwrap().problems.is_empty());
+        // Clearing the draft's field saves nothing (it had no hotkey) and
+        // drops the draft.
+        assert_eq!(model.captured(CaptureTarget::Sound(mine), None), None);
+        assert!(!model.row(mine).unwrap().hotkey_draft);
+        assert!(model.row(mine).unwrap().problems.is_empty());
+    }
+
+    #[test]
+    fn two_spellings_of_one_combination_are_duplicates() {
+        let state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let mine = id_of(&model, "Mine");
+        let chime = id_of(&model, "Chime");
+        let edit = model.captured(
+            CaptureTarget::Sound(mine),
+            Some("cmdorctrl + shift + Digit1".to_owned()),
+        );
+        assert_eq!(edit, None);
+        assert_eq!(
+            model.row(mine).unwrap().problems,
+            [duplicate(CaptureTarget::Sound(chime))]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_of_stop_all_is_marked_and_named_first() {
+        let state = State::of(
+            "stop_all_hotkey = \"F5\"\n\
+             [[sound]]\nname = \"a\"\npath = \"a.wav\"\nhotkey = \"F6\"\n\
+             [[sound]]\nname = \"b\"\npath = \"b.wav\"\n",
+        );
+        let mut model = state.model();
+        let b = id_of(&model, "b");
+        assert_eq!(
+            model.captured(CaptureTarget::Sound(b), Some("F5".to_owned())),
+            None
+        );
+        let problems = model.row(b).unwrap().problems;
+        assert_eq!(problems, [duplicate(CaptureTarget::StopAll)]);
+        assert_eq!(
+            model.describe(&problems[0]),
+            "The hotkey is also used by \"Stop all\"."
+        );
+        // Stop all's own draft against a row.
+        let a = id_of(&model, "a");
+        assert_eq!(
+            model.captured(CaptureTarget::StopAll, Some("F6".to_owned())),
+            None
+        );
+        let stop_all = model.stop_all();
+        assert!(stop_all.hotkey_draft);
+        assert_eq!(
+            stop_all.problem,
+            Some(HotkeyProblem::Duplicate(CaptureTarget::Sound(a)))
+        );
+        assert_eq!(stop_all.hotkey_label, "F6");
+    }
+
+    #[test]
+    fn a_draft_whose_clash_went_away_is_dropped_on_refresh() {
+        let text = "[[sound]]\nname = \"a\"\npath = \"a.wav\"\nhotkey = \"F5\"\n\
+                    [[sound]]\nname = \"b\"\npath = \"b.wav\"\n";
+        let mut state = State::of(text);
+        let mut model = state.model();
+        let a = id_of(&model, "a");
+        let b = id_of(&model, "b");
+        assert_eq!(
+            model.captured(CaptureTarget::Sound(b), Some("F5".to_owned())),
+            None
+        );
+        // A refresh while the clash stands keeps the draft.
+        assert_eq!(model.refresh(state.snapshot()), []);
+        assert!(model.row(b).unwrap().hotkey_draft);
+        // Clearing the other row's hotkey resolves it: the draft is dropped,
+        // and the field shows the committed binding again.
+        let edit = model.captured(CaptureTarget::Sound(a), None).unwrap();
+        assert!(matches!(edit, ConfigEdit::SetHotkey { hotkey: None, .. }));
+        state.edited(
+            "[[sound]]\nname = \"a\"\npath = \"a.wav\"\n\
+             [[sound]]\nname = \"b\"\npath = \"b.wav\"\n",
+            crate::sound_list::ListChange::Metadata,
+        );
+        assert_eq!(model.refresh(state.snapshot()), []);
+        let row = model.row(b).unwrap();
+        assert!(!row.hotkey_draft && row.problems.is_empty());
+        assert_eq!(row.hotkey_label, "");
+        // Now the capture saves.
+        assert!(
+            model
+                .captured(CaptureTarget::Sound(b), Some("F5".to_owned()))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_hotkey_from_the_file_that_does_not_parse_is_marked() {
+        let state = State::of(
+            "stop_all_hotkey = \"Nope+Q\"\n\
+             [[sound]]\nname = \"Chime\"\npath = \"builtin:demo\"\nhotkey = \"Ctrl+Bogus\"\n",
+        );
+        let model = state.model();
+        let row = model.row(id_of(&model, "Chime")).unwrap();
+        assert!(
+            matches!(&row.problems[..], [Problem::Hotkey(HotkeyProblem::Invalid(err))] if err.contains("Ctrl+Bogus")),
+            "{:?}",
+            row.problems
+        );
+        assert_eq!(row.hotkey_label, "Ctrl+Bogus", "shown as written");
+        assert!(
+            model
+                .describe(&row.problems[0])
+                .starts_with("The hotkey is not valid: ")
+        );
+        // An invalid Stop all is a problem on its own field only.
+        assert!(matches!(
+            model.stop_all().problem,
+            Some(HotkeyProblem::Invalid(_))
+        ));
+        assert!(
+            model
+                .rows()
+                .iter()
+                .filter(|r| r.id != row.id)
+                .all(|r| r.problems.is_empty())
+        );
+    }
+
+    #[test]
+    fn an_invalid_captured_hotkey_stays_as_a_marked_draft() {
+        let state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let mine = id_of(&model, "Mine");
+        assert_eq!(
+            model.captured(CaptureTarget::Sound(mine), Some("Ctrl+Bogus".to_owned())),
+            None
+        );
+        assert!(matches!(
+            &model.row(mine).unwrap().problems[..],
+            [Problem::Hotkey(HotkeyProblem::Invalid(_))]
+        ));
+    }
+
+    #[test]
+    fn a_committed_duplicate_names_its_owner() {
+        let state = State::of(
+            "stop_all_hotkey = \"F5\"\n\
+             [[sound]]\nname = \"a\"\npath = \"a.wav\"\nhotkey = \"F6\"\n\
+             [[sound]]\nname = \"b\"\npath = \"b.wav\"\nhotkey = \"f6\"\n\
+             [[sound]]\nname = \"c\"\npath = \"c.wav\"\nhotkey = \"F5\"\n",
+        );
+        let model = state.model();
+        let a = id_of(&model, "a");
+        assert!(model.row(a).unwrap().problems.is_empty());
+        let b = model.row(id_of(&model, "b")).unwrap();
+        assert_eq!(b.problems, [duplicate(CaptureTarget::Sound(a))]);
+        assert_eq!(
+            model.describe(&b.problems[0]),
+            "The hotkey is also used by \"a\"."
+        );
+        let c = model.row(id_of(&model, "c")).unwrap();
+        assert_eq!(c.problems, [duplicate(CaptureTarget::StopAll)]);
+    }
+
+    #[test]
+    fn a_blank_hotkey_from_the_file_means_none() {
+        let state = State::of(
+            "stop_all_hotkey = \"\"\n\
+             [[sound]]\nname = \"a\"\npath = \"a.wav\"\nhotkey = \"\"\n\
+             [[sound]]\nname = \"b\"\npath = \"b.wav\"\nhotkey = \"  \"\n\
+             [[sound]]\nname = \"c\"\npath = \"c.wav\"\nhotkey = \" F5 \"\n",
+        );
+        let mut model = state.model();
+        assert!(model.rows().iter().all(|row| row.problems.is_empty()));
+        assert_eq!(model.stop_all().hotkey_label, "");
+        assert_eq!(model.row(id_of(&model, "c")).unwrap().hotkey_label, "F5");
+        // A blank capture of a blank hotkey changes nothing.
+        let a = id_of(&model, "a");
+        assert_eq!(model.captured(CaptureTarget::Sound(a), None), None);
+        assert_eq!(model.captured(CaptureTarget::StopAll, None), None);
+    }
+
+    #[test]
+    fn a_refused_hotkey_is_saved_but_marked_unavailable() {
+        let mut state = State::of(TWO_SOUNDS);
+        let chime_hotkey = parse_hotkey("CmdOrCtrl+Shift+1").unwrap();
+        let stop_all = parse_hotkey("CmdOrCtrl+Shift+0").unwrap();
+        state.refused = [chime_hotkey.id(), stop_all.id()].into();
+        let mut model = state.model();
+        let chime = id_of(&model, "Chime");
+        assert!(model.row(chime).unwrap().refused);
+        assert!(model.stop_all().refused);
+        assert!(!model.row(id_of(&model, "Mine")).unwrap().refused);
+        // A draft on the field hides the refusal of the committed binding.
+        model.captured(
+            CaptureTarget::Sound(chime),
+            Some("CmdOrCtrl+Shift+0".to_owned()),
+        );
+        assert!(!model.row(chime).unwrap().refused);
+    }
+
+    #[test]
+    fn adding_a_file_prefills_its_stem() {
+        let state = State::of(TWO_SOUNDS);
+        let model = state.model();
+        let path = PathBuf::from("/home/me/sounds/rim shot.final.ogg");
+        assert_eq!(
+            model.add_file(&path),
+            Ok(Some(ConfigEdit::AddSound {
+                name: "rim shot.final".to_owned(),
+                path: "/home/me/sounds/rim shot.final.ogg".to_owned(),
+            }))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_refused() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let state = State::of(TWO_SOUNDS);
+        let model = state.model();
+        let path = Path::new(OsStr::from_bytes(b"/tmp/\xff.wav"));
+        assert!(model.add_file(path).unwrap_err().contains("UTF-8"));
+    }
+
+    #[test]
+    fn the_default_template_has_no_problems() {
+        let state = State::of(config::DEFAULT_CONFIG);
+        let model = state.model();
+        let rows = model.rows();
+        assert_eq!(rows.len(), config::listed_builtins().len());
+        assert!(rows.iter().all(|row| row.problems.is_empty()));
+        assert!(
+            rows.iter()
+                .all(|row| !row.removable && row.playable.is_ok())
+        );
+        assert!(!rows[0].hotkey_label.is_empty());
+        assert!(rows[1..].iter().all(|row| row.hotkey_label.is_empty()));
+        assert_eq!(model.stop_all().problem, None);
+    }
+
+    #[test]
+    fn a_broken_config_shows_the_banner_and_edits_nothing() {
+        let mut state = State::with_raw(actions::fallback_config().unwrap());
+        let path = PathBuf::from("/cfg/config.toml");
+        state.state = ConfigState::Broken {
+            error: "invalid config: line 2".to_owned(),
+            path: path.clone(),
+        };
+        let mut model = state.model();
+        assert!(!model.editable());
+        assert_eq!(
+            model.banner(),
+            Some(Banner {
+                error: "invalid config: line 2",
+                path: &path
+            })
+        );
+        // The board in use is still listed, with its labels.
+        let rows = model.rows();
+        assert_eq!(rows.len(), config::listed_builtins().len());
+        assert!(!rows[0].hotkey_label.is_empty());
+        assert!(!model.stop_all().hotkey_label.is_empty());
+        assert!(rows.iter().all(|row| !row.removable && !row.name_editable));
+        // No edit comes out.
+        let first = rows[0].id;
+        model.set_name(first, "x");
+        assert_eq!(model.commit_name(first), None);
+        assert_eq!(
+            model.captured(CaptureTarget::Sound(first), Some("F5".to_owned())),
+            None
+        );
+        assert_eq!(model.captured(CaptureTarget::StopAll, None), None);
+        assert_eq!(model.remove(first), None);
+        assert_eq!(model.add_file(Path::new("/s/a.wav")), Ok(None));
+        assert_eq!(model.set_master_gain(2.0), None);
+        assert_eq!(model.set_minimize_to_tray(false), None);
+        assert_eq!(model.set_mic_enabled(true), None);
+    }
+
+    #[test]
+    fn drafts_are_dropped_on_hide_and_on_reload() {
+        let state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let mine = id_of(&model, "Mine");
+        let fill = |model: &mut WindowModel| {
+            model.set_name(mine, "");
+            model.captured(
+                CaptureTarget::Sound(mine),
+                Some("CmdOrCtrl+Shift+0".to_owned()),
+            );
+            model.captured(CaptureTarget::StopAll, Some("CmdOrCtrl+Shift+1".to_owned()));
+            assert!(model.row(mine).unwrap().hotkey_draft);
+            assert!(model.stop_all().hotkey_draft);
+        };
+        fill(&mut model);
+        model.drop_drafts();
+        let row = model.row(mine).unwrap();
+        assert_eq!(row.name, "Mine");
+        assert!(!row.hotkey_draft && row.problems.is_empty());
+        assert!(!model.stop_all().hotkey_draft);
+
+        fill(&mut model);
+        let reloaded = State::of(TWO_SOUNDS);
+        model.reload(reloaded.snapshot());
+        assert!(
+            model
+                .rows()
+                .iter()
+                .all(|row| !row.hotkey_draft && row.problems.is_empty())
+        );
+        assert!(!model.stop_all().hotkey_draft);
+    }
+
+    #[test]
+    fn a_refresh_reports_removed_rows_and_drops_their_drafts() {
+        let mut state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let chime = id_of(&model, "Chime");
+        let mine = id_of(&model, "Mine");
+        model.set_name(mine, "Draft");
+        model.set_name(chime, "Kept");
+        let edit = model.remove(mine).unwrap();
+        assert!(matches!(edit, ConfigEdit::RemoveSound { .. }));
+        let text = TWO_SOUNDS.replace(
+            "[[sound]]\nname = \"Mine\"\npath = \"sounds/mine.wav\"\n",
+            "",
+        );
+        state.edited(&text, crate::sound_list::ListChange::Removed(2));
+        assert_eq!(model.refresh(state.snapshot()), [mine]);
+        assert_eq!(model.row(mine), None);
+        assert_eq!(model.row(chime).unwrap().name, "Kept");
+    }
+
+    /// A spawner whose children only count their kills.
+    #[derive(Default, Clone)]
+    struct CountingSpawner {
+        kills: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    struct CountingChild(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl RunningAudition for CountingChild {
+        fn kill(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    impl AuditionSpawner for CountingSpawner {
+        fn spawn(&mut self, _id: u64, _target: &OsStr) -> Result<Box<dyn RunningAudition>> {
+            Ok(Box::new(CountingChild(std::rc::Rc::clone(&self.kills))))
+        }
+    }
+
+    /// Requests a capture of `target` and acks it.
+    fn armed(capture: &mut HotkeyCapture, target: CaptureTarget) {
+        let effects = capture.request(target);
+        let [CaptureEffect::Suspend(id)] = effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert!(capture.ack(id));
+    }
+
+    #[test]
+    fn audition_and_capture_targets_go_stale_on_a_removal_and_a_reload() {
+        let mut state = State::of(TWO_SOUNDS);
+        let mut model = state.model();
+        let spawner = CountingSpawner::default();
+        let mut auditions = Auditions::new(spawner.clone());
+        let mut capture = HotkeyCapture::new();
+        let chime = id_of(&model, "Chime");
+        let mine = id_of(&model, "Mine");
+
+        // The removed row's audition stops and its capture ends (once).
+        let source = model.source(mine).unwrap().clone();
+        let source = source.or_else(|_| SoundSource::resolve("builtin:ding", Path::new("/")));
+        auditions.toggle(mine, "Mine", &source).unwrap();
+        armed(&mut capture, CaptureTarget::Sound(mine));
+        let text = TWO_SOUNDS.replace(
+            "[[sound]]\nname = \"Mine\"\npath = \"sounds/mine.wav\"\n",
+            "",
+        );
+        state.edited(&text, crate::sound_list::ListChange::Removed(2));
+        let removed = model.refresh(state.snapshot());
+        assert_eq!(removed, [mine]);
+        let mut resumes = 0;
+        for id in removed {
+            auditions.sound_removed(id);
+            resumes += usize::from(capture.target_removed(CaptureTarget::Sound(id)).is_some());
+        }
+        assert_eq!(resumes, 1);
+        assert_eq!(auditions.playing(), None);
+        assert_eq!(spawner.kills.get(), 1);
+        assert_eq!(capture.target(), None);
+        // A later edit of a row that stays leaves another audition alone.
+        let chime_source = model.source(chime).unwrap().clone();
+        auditions.toggle(chime, "Chime", &chime_source).unwrap();
+        armed(&mut capture, CaptureTarget::Sound(chime));
+        assert_eq!(model.refresh(state.snapshot()), []);
+        assert_eq!(auditions.playing(), Some(chime));
+        assert_eq!(capture.target(), Some(CaptureTarget::Sound(chime)));
+
+        // A reload gives fresh ids: the audition and the capture are stale.
+        let reloaded = State::of(&text);
+        model.reload(reloaded.snapshot());
+        auditions.invalidate();
+        assert!(capture.end(CaptureEnd::Reload).is_some());
+        assert_eq!(auditions.playing(), None);
+        assert_eq!(spawner.kills.get(), 2);
+        assert_eq!(capture.target(), None);
+    }
+
+    /// Records nothing and accepts everything.
+    struct NullAudio;
+
+    impl AudioControl for NullAudio {
+        fn play(&self, _sound: &Sound, _gain: f32) -> bool {
+            true
+        }
+
+        fn set_master_gain(&self, _gain: f32) -> bool {
+            true
+        }
+
+        fn set_mic(&mut self, _settings: Option<MicSettings>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn granted() -> MicrophoneAccess {
+        MicrophoneAccess::Granted
+    }
+
+    #[test]
+    fn opening_the_window_leaves_the_file_unchanged() {
+        let dir = TempDir::new("window-model");
+        let path = dir.path().join("config.toml");
+        let text = format!("# my comment\n{TWO_SOUNDS}\n[mic]\nenabled = false\nweird = 1\n");
+        fs::write(&path, &text).unwrap();
+        let controller: Controller<NullAudio> =
+            Controller::start(Some(path.clone()), NullAudio, granted).unwrap();
+        let mut model = WindowModel::new(Snapshot::of(&controller), TEXT);
+        assert!(model.editable());
+        assert!(model.rows().len() > 3);
+        model.refresh(Snapshot::of(&controller));
+        model.drop_drafts();
+        model.reload(Snapshot::of(&controller));
+        assert_eq!(fs::read(&path).unwrap(), text.as_bytes());
+    }
+
+    #[test]
+    fn every_offered_extension_decodes() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let testdata = manifest.join("../engine/testdata");
+        let fixtures = [
+            manifest.join("assets/demo.wav"),
+            testdata.join("tone-22050-mono.flac"),
+            testdata.join("tone-22050-stereo.ogg"),
+            testdata.join("tone-22050-mono.mp3"),
+        ];
+        for extension in AUDIO_EXTENSIONS {
+            let fixture = fixtures
+                .iter()
+                .find(|path| path.extension().is_some_and(|e| e == *extension))
+                .unwrap_or_else(|| panic!("no fixture for {extension}"));
+            Sound::load_file(fixture)
+                .unwrap_or_else(|err| panic!("{extension} does not decode: {err}"));
+        }
+    }
+}
