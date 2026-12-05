@@ -320,12 +320,12 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 **Files:**
 - Modify: `crates/app/src/app.rs`
 
-- [ ] Extract the pure step `schedule_background(tracker: &mut PresenceTracker, mic: Option<Instant>, install: Option<Instant>, now) -> (Option<PresenceRequest>, Option<Instant>)`.
+- [x] Extract the pure step `schedule_background(tracker: &mut PresenceTracker, mic: Option<Instant>, install: Option<Instant>, now) -> (Option<PresenceRequest>, Option<Instant>)`.
   - It polls the tracker, obtains its deadline and selects the next wake.
   - `Shell::poll_presence` and `about_to_wait` use it as the only path to the background wake.
-- [ ] `run_loop` in the five-second test calls `schedule_background` instead of passing `tracker.next_due` to `background_deadline` itself. Dropping the presence input inside the production step now fails the test.
-- [ ] Keep the cases with a responding fake worker: the device appearing and disappearing are noticed within 5 s for mic on and off and window shown and hidden. The test stays headless.
-- [ ] Run `cargo test -p sound-babound`. It must pass before Task 10.
+- [x] `run_loop` in the five-second test calls `schedule_background` instead of passing `tracker.next_due` to `background_deadline` itself. Dropping the presence input inside the production step now fails the test.
+- [x] Keep the cases with a responding fake worker: the device appearing and disappearing are noticed within 5 s for mic on and off and window shown and hidden. The test stays headless.
+- [x] Run `cargo test -p sound-babound`. It must pass before Task 10.
 
 ### Task 10: Verify acceptance criteria
 
