@@ -52,7 +52,7 @@ use objc2_core_audio_types::{
 
 use crate::Status;
 use crate::clock::{HostClock, PeriodRatio, TimelineCell};
-use crate::ids::{DEVICE_OBJECT_ID, INPUT_STREAM_OBJECT_ID, OUTPUT_STREAM_OBJECT_ID, RING_FRAMES};
+use crate::ids::{DEVICE_OBJECT_ID, RING_FRAMES};
 use crate::properties::Snapshot;
 use crate::ring::Ring;
 
@@ -261,6 +261,7 @@ impl DeviceCore {
     }
 
     /// Whether any client has IO running.
+    #[cfg(test)]
     pub fn is_running(&self) -> bool {
         self.lock().start_count > 0
     }
@@ -272,14 +273,6 @@ impl DeviceCore {
         Snapshot {
             rate: state.rate,
             running: state.start_count > 0,
-        }
-    }
-
-    /// The current format of stream `stream`, `None` for any other object.
-    pub fn stream_format(&self, stream: AudioObjectID) -> Option<AudioStreamBasicDescription> {
-        match stream {
-            INPUT_STREAM_OBJECT_ID | OUTPUT_STREAM_OBJECT_ID => Some(stream_format(self.rate())),
-            _ => None,
         }
     }
 
@@ -431,13 +424,21 @@ impl DeviceCore {
         kAudioHardwareNoError
     }
 
-    /// Waits until the worker has run every call queued so far.
+    /// Waits until the worker has run every call queued so far. Panics if
+    /// the worker is gone or does not answer within 10 s, so a test that
+    /// checks the calls made never passes on a dead worker.
     #[cfg(test)]
     pub(crate) fn flush(&self) {
         let (done, wait) = mpsc::channel();
-        if self.queue(HostCall::Flush(done)).is_ok() {
-            let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
-        }
+        assert!(
+            self.queue(HostCall::Flush(done)).is_ok(),
+            "the worker's queue is closed"
+        );
+        assert!(
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok(),
+            "the worker did not run the queued calls"
+        );
     }
 
     /// Closes the worker's queue and joins it.
@@ -453,6 +454,7 @@ impl DeviceCore {
 mod tests {
     use super::*;
     use crate::clock::Timeline;
+    use crate::ids::{INPUT_STREAM_OBJECT_ID, OUTPUT_STREAM_OBJECT_ID};
     use objc2_core_audio::kAudioHardwareBadDeviceError;
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
     use std::sync::{Arc, Weak};
@@ -762,12 +764,29 @@ mod tests {
         assert_eq!(f.core.rate(), 48_000.0);
         assert_eq!(timeline(&f.core), before);
         assert_eq!(
-            f.core
-                .stream_format(INPUT_STREAM_OBJECT_ID)
-                .unwrap()
-                .mSampleRate,
+            reported_format(&f.core, INPUT_STREAM_OBJECT_ID).mSampleRate,
             48_000.0
         );
+    }
+
+    /// The virtual format of `stream`, as the property table reports it from
+    /// the core's snapshot.
+    fn reported_format(core: &DeviceCore, stream: AudioObjectID) -> AudioStreamBasicDescription {
+        let address = AudioObjectPropertyAddress {
+            mSelector: objc2_core_audio::kAudioStreamPropertyVirtualFormat,
+            mScope: objc2_core_audio::kAudioObjectPropertyScopeGlobal,
+            mElement: objc2_core_audio::kAudioObjectPropertyElementMain,
+        };
+        let (bytes, _) = crate::properties::get(
+            stream,
+            &address,
+            &crate::properties::Qualifier::none(),
+            40,
+            core.snapshot(),
+            &|_| std::ptr::null(),
+        )
+        .unwrap();
+        crate::properties::decode_asbd(&bytes).unwrap()
     }
 
     fn assert_agrees(core: &DeviceCore, timebase: (u32, u32), rate: f64, seed: u64) {
@@ -776,7 +795,7 @@ mod tests {
         assert_eq!(now.ratio, PeriodRatio::new(timebase, rate).unwrap());
         assert_eq!(now.seed, seed);
         for stream in [INPUT_STREAM_OBJECT_ID, OUTPUT_STREAM_OBJECT_ID] {
-            assert_eq!(core.stream_format(stream), Some(stream_format(rate)));
+            assert_eq!(reported_format(core, stream), stream_format(rate));
         }
     }
 
@@ -820,9 +839,6 @@ mod tests {
         assert_eq!(format.mChannelsPerFrame, 2);
         assert_eq!(format.mBitsPerChannel, 32);
         assert_eq!(format.mReserved, 0);
-        let f = fixture();
-        assert_eq!(f.core.stream_format(DEVICE_OBJECT_ID), None);
-        assert_eq!(f.core.stream_format(1), None);
     }
 
     #[test]

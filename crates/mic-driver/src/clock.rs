@@ -140,11 +140,13 @@ impl PeriodRatio {
     }
 
     /// The numerator: host ticks per `den` periods.
+    #[cfg(test)]
     pub fn num(&self) -> NonZeroU64 {
         self.num
     }
 
     /// The denominator.
+    #[cfg(test)]
     pub fn den(&self) -> NonZeroU64 {
         self.den
     }
@@ -219,12 +221,6 @@ pub struct TimelineCell {
     current: AtomicU64,
 }
 
-impl Default for TimelineCell {
-    fn default() -> Self {
-        TimelineCell::new()
-    }
-}
-
 impl TimelineCell {
     /// A cell with no timeline: every timestamp read fails until the first
     /// [`TimelineCell::publish`].
@@ -276,6 +272,7 @@ impl TimelineCell {
 
     /// The current timeline, read like a timestamp; `None` if none is
     /// published (or the reads kept failing).
+    #[cfg(test)]
     pub fn timeline(&self) -> Option<Timeline> {
         self.load(|| {})
     }
@@ -710,7 +707,10 @@ mod tests {
     #[test]
     fn concurrent_publishers_and_readers_only_see_published_timelines() {
         use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        /// Reads each reader makes while the publisher runs, at least.
+        const MIN_READS: u64 = 10_000;
 
         // Each publication's anchor encodes its ratio, so a torn read shows.
         let ratios: Vec<PeriodRatio> = (1..=8)
@@ -719,34 +719,47 @@ mod tests {
         let cell = Arc::new(TimelineCell::new());
         cell.publish(1, ratios[0]);
         let done = Arc::new(AtomicBool::new(false));
+        let reads: Arc<[AtomicU64; 2]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let readers: Vec<_> = (0..2)
-            .map(|_| {
+            .map(|index| {
                 let cell = Arc::clone(&cell);
                 let done = Arc::clone(&done);
+                let reads = Arc::clone(&reads);
                 let ratios = ratios.clone();
                 std::thread::spawn(move || {
                     let mut last_seed = 0;
-                    let mut reads = 0u64;
                     while !done.load(Ordering::Relaxed) {
                         if let Some(t) = cell.timeline() {
                             let k = t.anchor as usize;
                             assert_eq!(t.ratio, ratios[k - 1]);
                             assert!(t.seed >= last_seed);
                             last_seed = t.seed;
-                            reads += 1;
+                            reads[index].fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    reads
                 })
             })
             .collect();
-        for i in 0..200_000usize {
+        // Publish at least 200 000 times, and until every reader has read
+        // often enough meanwhile (however the threads were scheduled).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut i = 0usize;
+        while i < 200_000
+            || reads
+                .iter()
+                .any(|count| count.load(Ordering::Relaxed) < MIN_READS)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the readers did not get {MIN_READS} reads in"
+            );
             let k = i % ratios.len();
             cell.publish(k as u64 + 1, ratios[k]);
+            i += 1;
         }
         done.store(true, Ordering::Relaxed);
         for reader in readers {
-            assert!(reader.join().unwrap() > 0);
+            reader.join().unwrap();
         }
     }
 }

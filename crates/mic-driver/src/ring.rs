@@ -119,6 +119,7 @@ impl Ring {
     }
 
     /// The capacity in stereo frames.
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -939,5 +940,68 @@ mod loom_tests {
             expected.extend(frames(2, 3));
             assert_eq!(out.to_vec(), expected);
         });
+    }
+
+    /// The other data written over the same sample times by a restart.
+    fn other_frame(t: i64) -> [f32; 2] {
+        [100.0 + t as f32, -100.0 - t as f32]
+    }
+
+    /// With frames 1 to 3 written, the writer restarts over the same slots
+    /// with other data (by `invalidate` then a write, or by a write that
+    /// jumps back) while a reader reads frames 1 and 2: every read is the old frames,
+    /// the new ones or silence, never a mix of the two generations.
+    fn restart_while_reading(invalidate: bool) {
+        bounded_model(move || {
+            let ring = Arc::new(Ring::new(4).unwrap());
+            // The range is [1, 4), so a write at 1 jumps back and restarts.
+            ring.write(1.0, &frames(1, 3));
+            let writer = {
+                let ring = ring.clone();
+                thread::spawn(move || {
+                    if invalidate {
+                        ring.invalidate();
+                    }
+                    let other: Vec<f32> = (1..=2).flat_map(other_frame).collect();
+                    ring.write(1.0, &other);
+                })
+            };
+            let reader = {
+                let ring = ring.clone();
+                thread::spawn(move || {
+                    let mut out = [f32::NAN; 4];
+                    ring.read(1.0, &mut out);
+                    out
+                })
+            };
+            let out = reader.join().unwrap();
+            let (mut old, mut new) = (false, false);
+            for (i, f) in out.as_chunks::<2>().0.iter().enumerate() {
+                let time = 1 + i as i64;
+                if *f == frame(time) {
+                    old = true;
+                } else if *f == other_frame(time) {
+                    new = true;
+                } else {
+                    assert_eq!(*f, [0.0, 0.0], "frame {time} read as {f:?}");
+                }
+            }
+            assert!(!(old && new), "a mix of two generations: {out:?}");
+            writer.join().unwrap();
+            let mut out = [f32::NAN; 4];
+            ring.read(1.0, &mut out);
+            let expected: Vec<f32> = (1..=2).flat_map(other_frame).collect();
+            assert_eq!(out.to_vec(), expected);
+        });
+    }
+
+    #[test]
+    fn loom_an_invalidate_while_reading_never_mixes_generations() {
+        restart_while_reading(true);
+    }
+
+    #[test]
+    fn loom_a_restart_while_reading_never_mixes_generations() {
+        restart_while_reading(false);
     }
 }

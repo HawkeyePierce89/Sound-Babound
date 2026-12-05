@@ -31,13 +31,13 @@
 //! unloads the plug-in, and no unload path exists that could outlive the
 //! host worker thread ([`device::Worker`]).
 
-pub mod abi;
-pub mod clock;
-pub mod device;
-pub mod driver;
-pub mod ids;
-pub mod properties;
-pub mod ring;
+mod abi;
+mod clock;
+mod device;
+mod driver;
+mod ids;
+mod properties;
+mod ring;
 mod sync;
 
 /// A CoreAudio `OSStatus`: 0 for success, else a four-char error code.

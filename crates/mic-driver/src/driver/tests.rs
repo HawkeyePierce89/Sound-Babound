@@ -11,12 +11,12 @@ use objc2_core_audio::{
     kAudioDevicePropertyDeviceIsRunning, kAudioDevicePropertyNominalSampleRate,
     kAudioDevicePropertyStreams, kAudioDevicePropertyZeroTimeStampPeriod,
     kAudioHardwareBadPropertySizeError, kAudioHardwareUnknownPropertyError,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
-    kAudioPlugInPropertyTranslateUIDToDevice,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyOwnedObjects,
+    kAudioObjectPropertyScopeGlobal, kAudioPlugInPropertyTranslateUIDToDevice,
 };
 
 use crate::abi::HostInterface;
-use crate::ids::{DEVICE_NAME, DEVICE_UID, PLUGIN_OBJECT_ID, ZERO_TIMESTAMP_PERIOD};
+use crate::ids::{DEVICE_NAME, DEVICE_UID, PLUGIN_OBJECT_ID, RING_FRAMES, ZERO_TIMESTAMP_PERIOD};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -191,7 +191,7 @@ impl Fixture {
         sample_time: f64,
         buffer: &mut [f32],
     ) -> Status {
-        let cycle = cycle_at(sample_time);
+        let cycle = cycle_for(operation, sample_time);
         unsafe {
             (self.table().DoIOOperation)(
                 self.r(),
@@ -216,11 +216,23 @@ fn global(selector: u32) -> AudioObjectPropertyAddress {
     }
 }
 
-fn cycle_at(sample_time: f64) -> IOCycleInfo {
+/// How far a cycle's output time runs ahead of its input time, in frames:
+/// more than a ring, so an IO that used the other time would miss entirely.
+const OUTPUT_AHEAD: f64 = 2.0 * RING_FRAMES as f64;
+
+/// A cycle whose time for `operation` is `sample_time` (the input time of a
+/// ReadInput, the output time of a WriteMix), with the output time
+/// `OUTPUT_AHEAD` frames after the input time, as in the HAL.
+fn cycle_for(operation: AudioServerPlugInIOOperation, sample_time: f64) -> IOCycleInfo {
     // SAFETY: an all-zero `AudioServerPlugInIOCycleInfo` is valid.
     let mut cycle: IOCycleInfo = unsafe { std::mem::zeroed() };
-    cycle.mInputTime.mSampleTime = sample_time;
-    cycle.mOutputTime.mSampleTime = sample_time;
+    let input = if operation == AudioServerPlugInIOOperation::WriteMix {
+        sample_time - OUTPUT_AHEAD
+    } else {
+        sample_time
+    };
+    cycle.mInputTime.mSampleTime = input;
+    cycle.mOutputTime.mSampleTime = input + OUTPUT_AHEAD;
     cycle
 }
 
@@ -595,6 +607,18 @@ fn the_uid_qualifier_is_borrowed_and_decoded() {
     assert_eq!(lookup_uid(DEVICE_UID), Ok(DEVICE_OBJECT_ID));
     assert_eq!(lookup_uid("SomeOtherDevice_UID"), Ok(0));
 
+    // A null reference, and a CF object that is not a string, name no device.
+    let lookup_reference = |reference: usize| -> Result<u32, Status> {
+        let bytes = f.get_bytes(PLUGIN_OBJECT_ID, &translate, &reference.to_ne_bytes(), 4)?;
+        Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
+    };
+    assert_eq!(lookup_reference(0), Ok(0));
+    let uuid = cf_uuid(FACTORY_UUID_BYTES);
+    assert_eq!(
+        lookup_reference(CFRetained::as_ptr(&uuid).as_ptr() as usize),
+        Ok(0)
+    );
+
     // A badly sized qualifier.
     assert_eq!(
         f.get_bytes(PLUGIN_OBJECT_ID, &translate, &[0u8; 4], 4),
@@ -616,6 +640,62 @@ fn the_uid_qualifier_is_borrowed_and_decoded() {
         },
         kAudioHardwareBadPropertySizeError
     );
+}
+
+#[test]
+fn a_list_read_with_no_room_and_no_buffer_is_empty() {
+    let f = Fixture::new();
+    let mut out_size = 99u32;
+    let status = unsafe {
+        (f.table().GetPropertyData)(
+            f.r(),
+            PLUGIN_OBJECT_ID,
+            0,
+            &global(kAudioObjectPropertyOwnedObjects),
+            0,
+            ptr::null(),
+            0,
+            &mut out_size,
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(out_size, 0);
+}
+
+#[test]
+fn a_host_without_its_routines_is_never_called() {
+    let f = Fixture::new();
+    let host: &'static HostInterface = Box::leak(Box::new(HostInterface {
+        PropertiesChanged: None,
+        CopyFromStorage: None,
+        WriteToStorage: None,
+        DeleteFromStorage: None,
+        RequestDeviceConfigurationChange: None,
+    }));
+    let t = f.table();
+    let rate = 44_100.0f64.to_ne_bytes();
+    unsafe {
+        assert_eq!((t.Initialize)(f.r(), ptr::from_ref(host).cast()), 0);
+        assert_eq!((t.StartIO)(f.r(), DEVICE_OBJECT_ID, 1), 0);
+        // The request is queued; the worker finds no routine to call.
+        assert_eq!(
+            (t.SetPropertyData)(
+                f.r(),
+                DEVICE_OBJECT_ID,
+                0,
+                &global(kAudioDevicePropertyNominalSampleRate),
+                0,
+                ptr::null(),
+                8,
+                rate.as_ptr().cast(),
+            ),
+            0
+        );
+        assert_eq!((t.StopIO)(f.r(), DEVICE_OBJECT_ID, 1), 0);
+    }
+    f.driver.core().flush();
+    assert_eq!(f.rate(), 48_000.0);
 }
 
 #[test]
@@ -835,9 +915,57 @@ fn write_mix_and_read_input_round_trip_through_do_io() {
     assert_eq!(later[..512], written[512..]);
     assert!(later[512..].iter().all(|&s| s == 0.0));
 
+    // A cycle longer than the ring is clamped to it, on both sides.
+    let max = MAX_IO_FRAMES;
+    let mut long_mix: Vec<f32> = (0..2 * (max + 16)).map(|i| i as f32).collect();
+    let long_written = long_mix.clone();
+    assert_eq!(
+        f.do_io(
+            OUTPUT_STREAM_OBJECT_ID,
+            AudioServerPlugInIOOperation::WriteMix,
+            1_000_000.0,
+            &mut long_mix
+        ),
+        0
+    );
+    let mut long_input = vec![7.0f32; 2 * (max + 16)];
+    assert_eq!(
+        f.do_io(
+            INPUT_STREAM_OBJECT_ID,
+            AudioServerPlugInIOOperation::ReadInput,
+            1_000_000.0,
+            &mut long_input
+        ),
+        0
+    );
+    assert_eq!(long_input[..2 * max], long_written[..2 * max]);
+    assert!(long_input[2 * max..].iter().all(|&s| s == 7.0));
+
+    // An unaligned buffer is refused.
+    let mut floats = [0.0f32; 9];
+    let unaligned = unsafe { floats.as_mut_ptr().cast::<u8>().add(1) };
+    let read_cycle = cycle_for(AudioServerPlugInIOOperation::ReadInput, 0.0);
+    assert_eq!(
+        unsafe {
+            (f.table().DoIOOperation)(
+                f.r(),
+                DEVICE_OBJECT_ID,
+                INPUT_STREAM_OBJECT_ID,
+                0,
+                AudioServerPlugInIOOperation::ReadInput.0,
+                2,
+                &read_cycle,
+                unaligned.cast(),
+                ptr::null_mut(),
+            )
+        },
+        kAudioHardwareIllegalOperationError
+    );
+    assert!(floats.iter().all(|&s| s == 0.0));
+
     // Errors: a wrong device, a wrong stream, a null buffer or cycle.
     let t = f.table();
-    let cycle = cycle_at(0.0);
+    let cycle = cycle_for(AudioServerPlugInIOOperation::ReadInput, 0.0);
     let mut buffer = [0.0f32; 8];
     unsafe {
         let call = |device, stream, op: AudioServerPlugInIOOperation, cycle, buffer| {

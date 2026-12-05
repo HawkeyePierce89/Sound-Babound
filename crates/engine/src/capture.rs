@@ -567,6 +567,23 @@ mod tests {
     }
 
     #[test]
+    fn the_factory_refuses_the_configured_and_the_builtin_inputs() {
+        let factory = CpalCaptureFactory::new(vec!["BlackHole".into()]);
+        assert!(factory.selector.needs_list(Some(&input("BlackHole 2ch"))));
+        for pattern in platform::BUILTIN_VIRTUAL_INPUTS {
+            assert!(
+                factory.selector.needs_list(Some(&input(pattern))),
+                "{pattern}"
+            );
+        }
+        assert!(
+            !factory
+                .selector
+                .needs_list(Some(&input("MacBook Pro Microphone")))
+        );
+    }
+
+    #[test]
     fn an_input_known_only_by_the_driver_uid_is_excluded() {
         let id = "coreaudio:SoundBaboundMic_Device_UID";
         let driver = InputCandidate {

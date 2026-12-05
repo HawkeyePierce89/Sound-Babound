@@ -94,6 +94,10 @@ find_artifact_dir() {
     local name="$1" given="$2" dir
     shift 2
     if [[ -n "$given" ]]; then
+        # A completed directory name ends in "/".
+        while [[ "$given" == */ && "$given" != / ]]; do
+            given="${given%/}"
+        done
         if [[ "$given" == *".driver" || -f "$given" ]]; then
             given="$(dirname "$given")"
         fi

@@ -18,7 +18,7 @@ Features:
 - an optional virtual microphone ("Mic to call"): the sounds, mixed with your real microphone, go into a voice or video call through a virtual audio device: on macOS the app's own "Sound-Babound Mic" driver, on Windows VB-CABLE, on Linux devices the app creates itself (see [Virtual microphone](#virtual-microphone))
 - a `mic-check` command that reports whether the virtual microphone can work
 
-Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). So far only macOS has been run on real hardware. Windows x64 and Linux x64 are compile-checked; Windows arm64 and Linux aarch64 builds have not been tried yet.
+Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). So far only macOS has been run on real hardware, and the macOS virtual microphone driver ("Sound-Babound Mic") not yet. Windows x64 and Linux x64 are compile-checked; Windows arm64 and Linux aarch64 builds have not been tried yet.
 
 ## Building
 
@@ -209,7 +209,7 @@ All sounds are decoded into memory when the config is loaded. A file that is mis
 
 ## Virtual microphone
 
-With "Mic to call" on, the app writes a second mix into a virtual audio cable: the sounds you play plus your real microphone. In the call app (Zoom, Teams, Discord, Google Meet and so on) you choose the cable as your microphone, so the other participants hear both your voice and the sounds. You keep hearing the sounds on your default output as before, but not your own voice.
+With "Mic to call" on, the app writes a second mix into a virtual audio device: the sounds you play plus your real microphone. In the call app (Zoom, Teams, Discord, Google Meet and so on) you choose that device as your microphone, so the other participants hear both your voice and the sounds. You keep hearing the sounds on your default output as before, but not your own voice.
 
 The app follows your system default input as the microphone and keeps up with it when it changes, just like the default output. If the default input is the virtual device itself, the app refuses to capture it, since that would feed the call mix back into itself. On macOS it always refuses "Sound-Babound Mic", even when `virtual_device` names another cable. It falls back to the last real microphone that was the default input while it ran, if that is still connected, and logs a warning. Otherwise the call hears the sounds only until you choose a real microphone as the default input. On Linux the app checks the default input and the list of inputs once a second, so a switch can take up to about a second to be picked up, and the fallback microphone being unplugged is noticed within about a second too.
 
@@ -219,13 +219,15 @@ The virtual microphone is off by default, and while it is off the app opens no e
 
 On macOS the virtual microphone is "Sound-Babound Mic", a CoreAudio driver that is part of this project (`crates/mic-driver`). The app plays the call mix into the device, and the call app picks the same device as its microphone. It needs macOS 11 or later, on Apple Silicon or Intel. The app does not install the driver itself; you install it once with a script.
 
-1. Get the driver. Either download the notarized `SoundBaboundMic-<version>.dmg` from a release and open it (it holds the driver, the install and uninstall scripts and a small listing tool), or build it from the source:
+Upgrading from a version that used BlackHole: the macOS default for `virtual_device` is now "Sound-Babound Mic". A `config.toml` written by an older version has `# virtual_device = "BlackHole"` commented out (and a comment above it that still names BlackHole as the default), so it now uses the new default and the tray says the device is not found until the driver is installed. To keep using BlackHole instead, uncomment that line (see the BlackHole paragraph below).
+
+1. Get the driver. Either download the notarized `SoundBaboundMic-<version>.dmg` from a release and open it (it holds the driver, the install and uninstall scripts and a small listing tool; no release has published one yet), or build it from the source:
 
    ```sh
    scripts/build-driver-macos.sh
    ```
 
-   This builds `target/release/SoundBaboundMic.driver` and `target/release/sound-babound-mic-list`, a tool the scripts use to see whether the device is there. Without a signing identity both are signed ad hoc, which is only meant for testing on the machine that built them; macOS may refuse to load an ad hoc signed driver, in which case use the notarized DMG. When both Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin` are installed (`rustup target add x86_64-apple-darwin`), the build is universal; otherwise it is for this Mac's architecture only, with a note.
+   This builds `target/release/SoundBaboundMic.driver` and `target/release/sound-babound-mic-list`, a tool the scripts use to see whether the device is there. Without a signing identity both are signed ad hoc, which is only meant for testing on the machine that built them; macOS may refuse to load an ad hoc signed driver, in which case use the notarized DMG. When both Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin` are installed (`rustup target add` the missing one; the script's note names it), the build is universal; otherwise it is for this Mac's architecture only, with a note.
 2. Install it:
 
    ```sh
@@ -256,7 +258,7 @@ To remove the driver:
 sudo scripts/uninstall-driver-macos.sh            # or the copy on the DMG
 ```
 
-It deletes the driver, restarts the audio server (audio stops for a moment again) and waits up to 30 seconds to confirm that the device is gone.
+It deletes the driver, restarts the audio server (audio stops for a moment again) and waits up to 30 seconds to confirm that the device is gone. It confirms that with `sound-babound-mic-list`, which it takes from the folder given as an argument, else from next to the script (the DMG), else from `target/release`. Without the tool the driver is still removed, but the script cannot confirm it and exits with an error.
 
 BlackHole, or another virtual cable such as Loopback, still works instead of the driver: install it, set `virtual_device` to the name of its output device (for example `virtual_device = "BlackHole"`, which takes the first BlackHole device; write `"BlackHole 2ch"` to pick that one when several are installed), and choose its input as the microphone in the call app. BlackHole is a separate project under the GPL-3.0 licence; Sound-Babound does not bundle it.
 

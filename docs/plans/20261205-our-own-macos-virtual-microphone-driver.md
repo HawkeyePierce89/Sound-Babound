@@ -216,8 +216,8 @@ Notation:
 ## Context
 
 - Files involved:
-  - New: `crates/mic-driver/{Cargo.toml, Info.plist}`, `crates/mic-driver/src/{lib,ids,sync,ring,clock,device,properties,abi,driver}.rs`, `crates/mic-driver/src/bin/sound-babound-mic-list.rs`, `crates/mic-driver/tests/{bundle.rs, load_bundle.c}`, `scripts/{build-driver-macos,install-driver-macos,uninstall-driver-macos,notarize-driver-macos,driver-common}.sh`.
-  - Modified: `Cargo.toml` (member, workspace deps), `crates/engine/src/{capture.rs, cpal_sink.rs}`, `crates/engine/src/platform/{mod,macos,linux,windows}.rs`, `crates/app/src/platform/{macos.rs, mod.rs}`, `crates/app/src/config.rs`, `README.md`, `CLAUDE.md`.
+  - New: `crates/mic-driver/{Cargo.toml, Info.plist}`, `crates/mic-driver/src/{lib,ids,sync,ring,clock,device,properties,abi,driver}.rs`, `crates/mic-driver/src/bin/sound-babound-mic-list.rs`, `crates/mic-driver/tests/{bundle.rs, load_bundle.c, scripts.rs}` (`scripts.rs` added in review), `scripts/{build-driver-macos,install-driver-macos,uninstall-driver-macos,notarize-driver-macos,driver-common}.sh`.
+  - Modified: `Cargo.toml` (member, workspace deps), `crates/engine/src/capture.rs`, `crates/engine/src/platform/{mod,macos,linux,windows}.rs`, `crates/app/src/platform/macos.rs`, `crates/app/src/config.rs`, `README.md`, `CLAUDE.md`. (`crates/engine/src/cpal_sink.rs` and `crates/app/src/platform/mod.rs` needed no change: the smoke test takes the built-in exclusions through `CpalCaptureFactory::new`.)
 - Related patterns:
   - pure cores with injected traits and fakes (`SupervisorCore`, `DeviceHost`, `InputSelector`);
   - the app's plist key test (`plist_value` in `crates/app/src/platform/mod.rs`);
@@ -565,7 +565,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
 **Files:**
 
-- Modify: `crates/engine/src/platform/{mod,macos,linux,windows}.rs`, `crates/engine/src/capture.rs`, `crates/engine/src/cpal_sink.rs`, `crates/app/src/platform/{macos.rs, mod.rs}`, `crates/app/src/config.rs`
+- Modify: `crates/engine/src/platform/{mod,macos,linux,windows}.rs`, `crates/engine/src/capture.rs`, `crates/app/src/platform/macos.rs`, `crates/app/src/config.rs` (`cpal_sink.rs` and the app's `platform/mod.rs` needed no change)
 - [x] Engine:
   - `platform::BUILTIN_VIRTUAL_INPUTS: &[&str]`: on macOS `["Sound-Babound Mic", "SoundBaboundMic_Device_UID"]` (the display name, and the UID that appears in cpal's `coreaudio:<UID>` id and in a name that fell back to the id); `&[]` on Linux, Windows and the fallback in `mod.rs`.
   - `SMOKE_MIC_PATTERN` on macOS becomes "Sound-Babound Mic", and the `mic_host` doc no longer names BlackHole.

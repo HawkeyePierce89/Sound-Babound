@@ -619,12 +619,25 @@ mod tests {
         ]
     }
 
-    /// The C file of the SDK check: for each struct its size, and for each
-    /// field its offset, its size and its type, each a `_Static_assert`
-    /// against the SDK header's declaration.
-    fn c_source(structs: &[Checked]) -> String {
+    /// The COM status codes the driver returns, by their SDK names.
+    const STATUSES: [(&str, HResult); 3] = [
+        ("S_OK", S_OK),
+        ("E_NOINTERFACE", E_NOINTERFACE),
+        ("E_POINTER", E_POINTER),
+    ];
+
+    /// The C file of the SDK check: each status code's value, and for each
+    /// struct its size, and for each field its offset, its size and its
+    /// type, each a `_Static_assert` against the SDK header's declaration.
+    fn c_source(structs: &[Checked], statuses: &[(&str, HResult)]) -> String {
         let mut source =
             String::from("#include <stddef.h>\n#include <CoreAudio/AudioServerPlugIn.h>\n\n");
+        for (name, value) in statuses {
+            source.push_str(&format!(
+                "_Static_assert({name} == (HRESULT)({value}), \"value {name}\");\n"
+            ));
+        }
+        source.push('\n');
         for s in structs {
             let t = s.c_name;
             source.push_str(&format!(
@@ -691,7 +704,7 @@ mod tests {
 
     #[test]
     fn declarations_match_the_sdk() {
-        let source = c_source(&all_structs());
+        let source = c_source(&all_structs(), &STATUSES);
         if let Err(clang) = compile(&source) {
             panic!(
                 "the declarations differ from the SDK header:\n{clang}\n--- source ---\n{source}"
@@ -705,7 +718,7 @@ mod tests {
         let mut structs = all_structs();
         let s = structs.iter_mut().find(|s| s.c_name == c_name).unwrap();
         change(s.fields.iter_mut().find(|f| f.name == field).unwrap());
-        let source = c_source(&structs);
+        let source = c_source(&structs, &STATUSES);
         let clang = compile(&source).expect_err("a wrong declaration must not compile");
         assert!(clang.contains(message), "expected {message:?} in:\n{clang}");
     }
@@ -778,9 +791,12 @@ mod tests {
     }
 
     #[test]
-    fn com_status_values() {
-        assert_eq!(E_NOINTERFACE as u32, 0x8000_0004);
-        assert_eq!(E_POINTER as u32, 0x8000_0005);
-        assert_eq!(S_OK, 0);
+    fn the_sdk_check_catches_a_wrong_status_value() {
+        let source = c_source(
+            &all_structs(),
+            &[("S_OK", S_OK), ("E_POINTER", E_NOINTERFACE)],
+        );
+        let clang = compile(&source).expect_err("a wrong status must not compile");
+        assert!(clang.contains("value E_POINTER"), "{clang}");
     }
 }

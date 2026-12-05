@@ -1,7 +1,11 @@
 //! The driver's fixed identifiers. They never change between versions: the
-//! HAL, call apps and the app's device matching remember them.
+//! HAL, call apps and the app's device matching remember them. The ones the
+//! driver's code never reads (the factory UUID string and symbol, the bundle
+//! id and the executable) are here for the tests, which check them against
+//! `Info.plist`, the scripts and the built bundle.
 
 /// The CFPlugIn factory UUID, as named in `Info.plist`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const FACTORY_UUID: &str = "BA6F5269-9AB2-4E56-8777-483C04525CE3";
 
 /// [`FACTORY_UUID`] as bytes, in string order.
@@ -10,12 +14,15 @@ pub const FACTORY_UUID_BYTES: [u8; 16] = [
 ];
 
 /// The exported factory function's symbol.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const FACTORY_SYMBOL: &str = "SoundBaboundMicFactory";
 
 /// The bundle identifier of `SoundBaboundMic.driver`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const BUNDLE_ID: &str = "io.github.hawkeyepierce89.sound-babound.mic-driver";
 
 /// The bundle's executable name.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const EXECUTABLE: &str = "SoundBaboundMic";
 
 /// The device's persistent UID.

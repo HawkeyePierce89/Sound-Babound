@@ -136,6 +136,7 @@ impl Driver {
     }
 
     /// The device.
+    #[cfg(test)]
     pub fn core(&self) -> &DeviceCore {
         &self.core
     }

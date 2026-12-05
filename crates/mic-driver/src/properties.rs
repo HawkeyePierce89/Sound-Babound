@@ -124,6 +124,7 @@ pub struct Qualifier<'a> {
 
 impl<'a> Qualifier<'a> {
     /// No qualifier.
+    #[cfg(test)]
     pub fn none() -> Qualifier<'static> {
         Qualifier {
             bytes: &[],
@@ -132,6 +133,7 @@ impl<'a> Qualifier<'a> {
     }
 
     /// A raw qualifier, such as the `ownd` class list.
+    #[cfg(test)]
     pub fn raw(bytes: &'a [u8]) -> Qualifier<'a> {
         Qualifier { bytes, uid: None }
     }
