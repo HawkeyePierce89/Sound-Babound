@@ -149,6 +149,10 @@ enum Intent {
     Edit(ConfigEdit),
     SetName(SoundId, String),
     CommitName(SoundId),
+    /// The row's remove button. The edit is made when the intent is
+    /// carried out, after the earlier intents of the frame (a name the
+    /// click committed), so it targets the entry as they left it.
+    Remove(SoundId),
     Capture(CaptureTarget),
     Audition(SoundId),
     AddSound,
@@ -372,6 +376,11 @@ impl<S: AuditionSpawner> WindowView<S> {
             Intent::SetName(id, text) => self.model.set_name(id, &text),
             Intent::CommitName(id) => {
                 if let Some(edit) = self.model.commit_name(id) {
+                    self.apply(edit, host);
+                }
+            }
+            Intent::Remove(id) => {
+                if let Some(edit) = self.model.remove(id) {
                     self.apply(edit, host);
                 }
             }
@@ -702,9 +711,8 @@ impl<S: AuditionSpawner> WindowView<S> {
                         .add(Button::new("🗙").min_size(Vec2::new(columns.remove, 0.0)))
                         .on_hover_text("Removes this sound from the list")
                         .clicked()
-                    && let Some(edit) = self.model.remove(row.id)
                 {
-                    intents.push(Intent::Edit(edit));
+                    intents.push(Intent::Remove(row.id));
                 }
             });
         });
@@ -936,6 +944,7 @@ mod tests {
     use super::*;
     use crate::actions::Soundboard;
     use crate::config::{self, BUILTIN_SOUNDS};
+    use crate::config_edit::EntryTarget;
     use crate::controller::{ConfigState, Revision};
     use crate::hotkeys;
     use crate::sound_list::ListChange;
@@ -1316,6 +1325,34 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_row_whose_rename_the_click_committed_targets_the_renamed_entry() {
+        let mut host = FakeHost::of(WITH_MINE);
+        let mut view = view(&host);
+        let mine = view.model.rows().last().unwrap().id;
+
+        // The click on remove takes the focus from the edited name, so the
+        // frame commits the rename first, then removes.
+        view.carry_out(Intent::SetName(mine, "Yours".to_owned()), &mut host);
+        let renamed = WITH_MINE.replace("Mine", "Yours");
+        host.next_edit = Some(Ok((renamed.clone(), ListChange::Metadata)));
+        view.carry_out(Intent::CommitName(mine), &mut host);
+        view.carry_out(Intent::Remove(mine), &mut host);
+
+        let raw = config::parse(&renamed).unwrap();
+        assert_eq!(host.edits.len(), 2);
+        assert_eq!(
+            host.edits[1],
+            ConfigEdit::RemoveSound {
+                target: EntryTarget::Entry {
+                    index: 0,
+                    expected: raw.sounds[0].clone(),
+                },
+            }
+        );
+        assert_eq!(view.message, None);
+    }
+
+    #[test]
     fn removing_a_row_stops_only_its_audition_and_ends_its_capture() {
         let mut host = FakeHost::of(WITH_MINE);
         let mut view = view(&host);
@@ -1326,9 +1363,8 @@ mod tests {
         // A capture aimed at the removed row ends with one resume.
         view.carry_out(Intent::Audition(mine), &mut host);
         view.carry_out(Intent::Capture(CaptureTarget::Sound(mine)), &mut host);
-        let remove = view.model.remove(mine).unwrap();
         host.next_edit = Some(Ok((String::new(), ListChange::Removed(0))));
-        view.carry_out(Intent::Edit(remove), &mut host);
+        view.carry_out(Intent::Remove(mine), &mut host);
         assert_eq!(view.auditions.playing(), None);
         assert_eq!(view.capture.target(), None);
         assert_eq!(host.resumes, 1);
@@ -1341,9 +1377,8 @@ mod tests {
         let mine = other.model.rows().last().unwrap().id;
         other.carry_out(Intent::Audition(rimshot), &mut host);
         other.carry_out(Intent::Capture(CaptureTarget::Sound(rimshot)), &mut host);
-        let remove = other.model.remove(mine).unwrap();
         host.next_edit = Some(Ok((String::new(), ListChange::Removed(0))));
-        other.carry_out(Intent::Edit(remove), &mut host);
+        other.carry_out(Intent::Remove(mine), &mut host);
         assert_eq!(other.auditions.playing(), Some(rimshot));
         assert_eq!(other.capture.target(), Some(CaptureTarget::Sound(rimshot)));
         assert_eq!(host.resumes, 0);

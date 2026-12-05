@@ -116,8 +116,10 @@ pub fn virtual_device_missing_hint() -> &'static str {
 /// The single-instance endpoint: a named pipe.
 pub type InstanceTransport = PipeTransport;
 
-/// The single-instance lock file (`instance.lock` in `sound-babound` in the
-/// local app data directory) and the pipe of this user and session.
+/// The single-instance lock file (`instance-<session id>.lock` in
+/// `sound-babound` in the local app data directory) and the pipe of this
+/// user and session. Both are per session, so the same user's instances in
+/// two sessions (local and Remote Desktop) never contend.
 pub fn instance_endpoint() -> anyhow::Result<(PathBuf, InstanceTransport)> {
     let dir = dirs::data_local_dir()
         .context("found no local app data directory for the instance lock")?
@@ -126,12 +128,18 @@ pub fn instance_endpoint() -> anyhow::Result<(PathBuf, InstanceTransport)> {
     let session = current_session().context("could not read this process's session id")?;
     let user = std::env::var("USERNAME").unwrap_or_default();
     Ok((
-        dir.join("instance.lock"),
+        dir.join(lock_name(session)),
         PipeTransport {
             name: wide(&pipe_name(&user, session)),
             session,
         },
     ))
+}
+
+/// The lock file's name: per desktop session (the directory is per user).
+/// Pure.
+fn lock_name(session: u32) -> String {
+    format!("instance-{session}.lock")
 }
 
 /// The pipe's name: per user and per desktop session. Pure.
@@ -423,6 +431,12 @@ mod tests {
         );
         assert_eq!(pipe_name("", 0), r"\\.\pipe\sound-babound-user-0");
         assert_eq!(wide("ab"), [97, 98, 0]);
+    }
+
+    #[test]
+    fn the_lock_is_per_session() {
+        assert_eq!(lock_name(2), "instance-2.lock");
+        assert_ne!(lock_name(1), lock_name(2));
     }
 
     #[test]
