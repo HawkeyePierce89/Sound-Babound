@@ -54,6 +54,8 @@ opener = "0.9"
 # App: the main window's file picker (the xdg portal on Linux, so no gtk and
 # no pkg-config)
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+# App: the main window's view (eframe 0.37's egui features, plus the default fonts)
+egui = { version = "0.37", default-features = false, features = ["bytemuck", "default_fonts"] }
 
 # App, macOS
 objc2 = "0.6"

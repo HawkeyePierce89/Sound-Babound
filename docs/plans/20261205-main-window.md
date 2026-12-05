@@ -357,27 +357,27 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Modify: `crates/app/src/window/mod.rs`, `crates/app/Cargo.toml`, `Cargo.toml` (add `egui`)
 - Adapt (old tray): none. The view lives under the `mod window;` allow from task 4 until task 12.
 
-- [ ] Header:
+- [x] Header:
   - the title;
   - the "Mic to call" toggle, driven by the committed `[mic] enabled`;
   - the indicator chip, which opens the full report in a collapsible panel through `ReportRefresher`;
   - a gear button for the settings view.
   - A Wayland notice when `!global_hotkeys_supported()`.
-- [ ] Main list: rows with the name (editable for non-canonical rows), Play/Stop (disabled with the reason as a tooltip for unplayable rows), the hotkey field and remove (non-canonical rows only), with problems inline in the row. Below the list, "Add sound…" opens `rfd::AsyncFileDialog`:
+- [x] Main list: rows with the name (editable for non-canonical rows), Play/Stop (disabled with the reason as a tooltip for unplayable rows), the hotkey field and remove (non-canonical rows only), with problems inline in the row. Below the list, "Add sound…" opens `rfd::AsyncFileDialog`:
   - the future is created on the loop thread with the window as parent and blocked on by a helper thread (a small std `Wake` block_on, no new dependency);
   - the result is sent through the proxy, tagged with the window generation, and dropped when stale.
-- [ ] Settings view: the "Minimize to tray" checkbox; the Stop all hotkey field (same capture rules); the master volume slider over `MIN_GAIN..=MAX_GAIN`, committed on release, with a tooltip saying that auditions play at 1.0.
-- [ ] Hotkey field:
+- [x] Settings view: the "Minimize to tray" checkbox; the Stop all hotkey field (same capture rules); the master volume slider over `MIN_GAIN..=MAX_GAIN`, committed on release, with a tooltip saying that auditions play at 1.0.
+- [x] Hotkey field:
   - a click requests capture and the field shows "Waiting…" until the ack, then "Press a key…";
   - keys go through `keys::capture_text` per `platform::hotkey_keys()`;
   - Escape clears; clicking the field again or elsewhere cancels;
   - focus loss and switching view end the capture.
-- [ ] Look: `ThemePreference::System`, consistent spacing and type sizes, and a vertical-only `ScrollArea`.
-- [ ] **Not yet wired**: covered by the `mod window;` allow from task 4; no new allow.
-- [ ] Tests:
+- [x] Look: `ThemePreference::System`, consistent spacing and type sizes, and a vertical-only `ScrollArea`.
+- [x] **Not yet wired**: covered by the `mod window;` allow from task 4; no new allow. (As implemented: the view talks to the shell through a `WindowHost` trait, which task 12's shell implements over the controller, the loop proxy, the probe worker and the picker.)
+- [x] Tests:
   - restore the `egui::Key::ALL` coverage test against `UNSUPPORTED_UI_KEYS` (deleted with `settings/view.rs` in task 4);
   - a headless `egui::Context` test that, at `DEFAULT_SIZE` with the default fonts, all twelve built-in labels fit their column without elision.
-- [ ] Run the project test suite. It must pass before task 12.
+- [x] Run the project test suite. It must pass before task 12.
 
 ### Task 12: The winit shell, tray hosts and platform glue
 
