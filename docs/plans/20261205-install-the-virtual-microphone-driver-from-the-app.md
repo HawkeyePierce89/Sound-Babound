@@ -222,7 +222,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 - Create: `crates/app/src/install/archive.rs`
 - Modify: `crates/app/src/install/mod.rs`
 
-- [ ] `install/mod.rs` defines the one small OS interface, `InstallerOs: Send`:
+- [x] `install/mod.rs` defines the one small OS interface, `InstallerOs: Send`:
   - `lock_machine() -> Result<Option<Box<dyn Send>>>`: `None` when another install holds the lock.
   - `work_root() -> Result<PathBuf>`.
   - `create_private_dir(path)`: fails if the directory exists.
@@ -234,27 +234,28 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
   - `LockedFile: Read + Seek + Send`.
   - `RunningInstaller::wait(self) -> Result<u32>`.
   - Tests get a fake backed by a `TempDir`. It has an injectable launch outcome, exit code and in-use directories, plus a hook that changes a file between extraction and locking.
-- [ ] The module docs of `install/mod.rs` explain why there is no Authenticode check: the pack is embedded at build time and pinned by exact length and SHA-256, and at install time every extracted file is compared byte for byte with the embedded pack through the locked handles, so what runs elevated is exactly the pinned vendor file and a signer check would add nothing.
-- [ ] The module docs of `install/mod.rs` state two known limits of the locking:
+- [x] The module docs of `install/mod.rs` explain why there is no Authenticode check: the pack is embedded at build time and pinned by exact length and SHA-256, and at install time every extracted file is compared byte for byte with the embedded pack through the locked handles, so what runs elevated is exactly the pinned vendor file and a signer check would add nothing.
+- [x] The module docs of `install/mod.rs` state two known limits of the locking:
   - Nobody has verified that the vendor's setup can open its companion files while we hold them. Our handles share read only, so a file the setup opens without `FILE_SHARE_READ`, or with write access, fails with a sharing violation. The Windows manual checklist confirms this on the real pack.
   - When the user quits the app during `Installing`, our handles close with the process while the elevated setup may still read those files. For the rest of that install the files are no longer protected against a swap.
   - The locking itself is not weakened for either limit.
-- [ ] `archive.rs`, extraction: `extract(os, pack, dir, limits) -> Result<Vec<Entry>>` extracts the whole pack.
+- [x] `archive.rs`, extraction: `extract(os, pack, dir, limits) -> Result<Vec<Entry>>` extracts the whole pack.
   - Limits: at most `MAX_ENTRIES` = 128 entries (pack 46 has 31 files), and at most `MAX_EXPANDED` = 16 MiB (16 777 216 bytes) expanded in total (pack 46 expands to 3 475 230 bytes, so about 4.8× headroom). The size limit counts the bytes actually read, through a bounded reader, not the declared sizes.
   - It rejects: absolute names, drive or UNC prefixes, `..` components, `:` (alternate data streams), trailing dots or spaces, non-UTF-8 names, link entries (a symlink mode in the external attributes), and names that collide case-insensitively after the separators are normalized.
   - Directory entries are created inside `dir`.
-- [ ] `archive.rs`, verification: `lock_and_verify(os, pack, dir, entries, setup_name)`.
+  - Done as: it also rejects `.` and empty components, characters Windows forbids (`<>"|?*` and control characters), DOS device names (`CON`, `NUL`, `COM1`…) and the DOS reparse-point attribute; implied parent directories are created and listed too. `zip` uses `deflate-flate2`, and a direct `flate2` dependency with `rust_backend` picks the pure-Rust backend (flate2 and miniz_oxide were already in the tree through tray-icon).
+- [x] `archive.rs`, verification: `lock_and_verify(os, pack, dir, entries, setup_name)`.
   - It locks the directory and opens every extracted file with `open_locked`, keeping all the handles in the returned `Verified` value.
   - Through those same handles it checks that:
     - each file is byte-identical to its pack entry (seek to 0, compare in full);
     - the setup program `setup_x64` exists.
   - So a swapped file is either refused here or cannot be changed afterwards.
-- [ ] Tests with small fixture zips built in the test with the `zip` crate:
+- [x] Tests with small fixture zips built in the test with the `zip` crate:
   - A path escaping the directory, an absolute path, a link entry, colliding names (`a.inf` / `A.INF`), an over-size entry and an archive with too many entries are each rejected.
   - A companion file changed between extraction and locking is detected.
   - A missing setup program is refused.
   - A clean pack extracts and verifies.
-- [ ] Run the project test suite; it must pass before Task 7.
+- [x] Run the project test suite; it must pass before Task 7.
 
 ### Task 7: The pure install flow and its runner
 

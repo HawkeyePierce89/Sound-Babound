@@ -30,6 +30,9 @@ egui.workspace = true
 winit.workspace = true
 egui-winit.workspace = true
 egui_glow.workspace = true
+# The VB-CABLE driver pack's extraction (flate2 only picks zip's Deflate backend)
+zip.workspace = true
+flate2.workspace = true
 glutin.workspace = true
 glutin-winit.workspace = true
 glow.workspace = true
