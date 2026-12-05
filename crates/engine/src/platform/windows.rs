@@ -17,6 +17,9 @@ pub fn mic_host() -> Option<Arc<cpal::Host>> {
 /// (10 ms) suits the passthrough.
 pub const MIC_PERIOD_MS: Option<u32> = None;
 
+/// No built-in virtual input: the capture refuses only what the config names.
+pub const BUILTIN_VIRTUAL_INPUTS: &[&str] = &[];
+
 /// The virtual device the real-device smoke test looks for.
 #[cfg(test)]
 pub const SMOKE_MIC_PATTERN: &str = "CABLE Input";

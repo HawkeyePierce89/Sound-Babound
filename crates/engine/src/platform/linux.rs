@@ -290,6 +290,10 @@ fn server_answers(path: &Path, cookie: Vec<u8>, timeout: Duration) -> bool {
 /// time (an underrun every block).
 pub const MIC_PERIOD_MS: Option<u32> = Some(10);
 
+/// No built-in virtual input: the app names the device it creates (and its
+/// monitor) in the config's exclusions.
+pub const BUILTIN_VIRTUAL_INPUTS: &[&str] = &[];
+
 /// The virtual device the real-device smoke test looks for: the null sink
 /// the app creates.
 #[cfg(test)]

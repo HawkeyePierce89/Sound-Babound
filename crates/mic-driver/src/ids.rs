@@ -153,6 +153,28 @@ mod tests {
         );
     }
 
+    /// The string literals of the engine's `BUILTIN_VIRTUAL_INPUTS` on macOS.
+    fn engine_builtin_inputs() -> Vec<&'static str> {
+        const ENGINE: &str = include_str!("../../engine/src/platform/macos.rs");
+        let prefix = "pub const BUILTIN_VIRTUAL_INPUTS: &[&str] = &[";
+        let start = ENGINE
+            .find(prefix)
+            .expect("no BUILTIN_VIRTUAL_INPUTS in the engine's platform/macos.rs")
+            + prefix.len();
+        let len = ENGINE[start..].find(']').unwrap();
+        ENGINE[start..start + len]
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| item.trim_matches('"'))
+            .collect()
+    }
+
+    #[test]
+    fn the_engine_excludes_this_device_from_the_capture() {
+        assert_eq!(engine_builtin_inputs(), [DEVICE_NAME, DEVICE_UID]);
+    }
+
     #[test]
     fn the_info_plist_lints() {
         let output = std::process::Command::new("/usr/bin/plutil")

@@ -151,17 +151,18 @@ stop_all_hotkey = "CmdOrCtrl+Shift+0"
 #   enabled        - true or false (default false)
 #   virtual_device - the cable's playback device: the first output whose
 #                    name or id contains this text, ignoring case. The default is
-#                    "BlackHole" on macOS (preferring "BlackHole 2ch" when
-#                    several BlackHole devices are installed), "CABLE Input"
-#                    (VB-CABLE) on Windows and "sound_babound_sink" on Linux,
-#                    where the app creates the device itself. A pattern set
-#                    here has no preference: the first matching output is used.
+#                    "Sound-Babound Mic" on macOS (the app's own driver),
+#                    "CABLE Input" (VB-CABLE) on Windows and "sound_babound_sink"
+#                    on Linux, where the app creates the device itself. Another
+#                    cable works too, for example "BlackHole" on macOS. A
+#                    pattern set here has no preference: the first matching
+#                    output is used.
 #   sound_gain     - volume of the sounds in the call, 0.0 to 4.0 (default 1.0)
 #   mic_gain       - volume of your microphone in the call, 0.0 to 4.0
 #                    (default 1.0)
 [mic]
 enabled = false
-# virtual_device = "BlackHole"
+# virtual_device = "BlackHole"   # another cable instead of the default
 sound_gain = 1.0
 mic_gain = 1.0
 

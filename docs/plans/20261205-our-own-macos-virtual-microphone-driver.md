@@ -566,19 +566,19 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 **Files:**
 
 - Modify: `crates/engine/src/platform/{mod,macos,linux,windows}.rs`, `crates/engine/src/capture.rs`, `crates/engine/src/cpal_sink.rs`, `crates/app/src/platform/{macos.rs, mod.rs}`, `crates/app/src/config.rs`
-- [ ] Engine:
+- [x] Engine:
   - `platform::BUILTIN_VIRTUAL_INPUTS: &[&str]`: on macOS `["Sound-Babound Mic", "SoundBaboundMic_Device_UID"]` (the display name, and the UID that appears in cpal's `coreaudio:<UID>` id and in a name that fell back to the id); `&[]` on Linux, Windows and the fallback in `mod.rs`.
   - `SMOKE_MIC_PATTERN` on macOS becomes "Sound-Babound Mic", and the `mic_host` doc no longer names BlackHole.
-- [ ] `capture.rs`:
+- [x] `capture.rs`:
   - a pure `capture_exclusions(configured: Vec<String>, builtin: &[&str]) -> Vec<String>`;
   - `CpalCaptureFactory::new` applies it with `platform::BUILTIN_VIRTUAL_INPUTS`, so builds, probes (`probe_mic`) and the ignored smoke test all exclude the built-in device;
   - a driver-crate test reads the engine's `platform/macos.rs` with `include_str!` and checks that both literals match `ids.rs`.
-- [ ] Engine tests, on every OS, with a fake built-in list:
+- [x] Engine tests, on every OS, with a fake built-in list:
   - an input known only by the UID (name = id = `coreaudio:SoundBaboundMic_Device_UID`) is excluded;
   - `virtual_device = "BlackHole"` with Sound-Babound Mic as the default input and a remembered physical input falls back to that input;
   - the same with no remembered physical input is `Excluded`;
   - an ordinary input stays the default.
-- [ ] App `platform/macos.rs`:
+- [x] App `platform/macos.rs`:
   - `default_virtual_device()` becomes "Sound-Babound Mic";
   - `default_virtual_device_preference()` becomes `None`;
   - `virtual_input_exclusions` keeps the pattern;
@@ -588,8 +588,8 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
   Update `mic_defaults_target_blackhole` accordingly (renamed).
 
-- [ ] `config.rs`: the template's `[mic]` comments name "Sound-Babound Mic" as the macOS default (no "2ch" preference) and show BlackHole as an alternative pattern. Template tests still resolve without warnings.
-- [ ] Run the project test suite and the driver checks; they must pass before task 9.
+- [x] `config.rs`: the template's `[mic]` comments name "Sound-Babound Mic" as the macOS default (no "2ch" preference) and show BlackHole as an alternative pattern. Template tests still resolve without warnings.
+- [x] Run the project test suite and the driver checks; they must pass before task 9.
 
 ### Task 9: Documentation
 
