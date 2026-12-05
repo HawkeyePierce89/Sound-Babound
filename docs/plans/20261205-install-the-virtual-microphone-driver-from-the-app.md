@@ -138,11 +138,12 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 - Create: `crates/app/src/window/device_block.rs`
 - Modify: `crates/app/src/window/view.rs`, `crates/app/src/window/mod.rs`, `crates/app/src/platform/mod.rs`, `crates/app/src/platform/windows.rs`
 
-- [ ] Platform: add `platform::virtual_device_setup() -> DeviceSetup`.
+- [x] Platform: add `platform::virtual_device_setup() -> DeviceSetup`.
   - `DeviceSetup` is `Hint(&'static str)` or `VbCable`.
   - Windows returns `VbCable`. The non-Windows fallback in `platform/mod.rs` returns `Hint(virtual_mic_hint())`, so macOS shows whatever its hint says at merge time.
   - Add `platform::one_click_install_supported() -> bool`. On Windows it is true when the native machine is x64 (through `IsWow64Process2`); elsewhere it is false.
-- [ ] `device_block.rs`, the pure block model:
+  - Done here already: the `IsWow64Process2` call and the `Win32_System_SystemInformation` feature it needs.
+- [x] `device_block.rs`, the pure block model:
   - `block(target, presence, setup, offer, install) -> Option<BlockView>`.
   - The block is shown while `Absent`, or while an install from Task 7 is in progress or needs a restart. It is never shown while `Unknown` unless an install is running.
   - An explicit target gives the custom block: it names the pattern, says that no output device with that name was found, and has no button.
@@ -150,21 +151,21 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
   - The Windows variant:
     - names VB-CABLE by VB-Audio, says it is donationware and links to `www.vb-cable.com`;
     - says that Windows will ask for administrator approval and that a restart of Windows may be needed;
-    - says that installing turns "Mic to call" on when it is done.
+    - says that installing turns "Mic to call" on when it is done (with the button; with the link it says "Mic to call" can be turned on once VB-CABLE is installed, since a manual install enables nothing).
   - The offer is `Offer::Button` ("Install VB-CABLE") when a pack is embedded and `one_click_install_supported()` is true, otherwise `Offer::Link` to the vendor page. The pack check comes from Task 5; until then it reads "none".
-- [ ] View:
+- [x] View:
   - Draw the block in the central panel, above both the list and the settings page (not in the report panel), in a visible frame with the warning color.
   - The link opens through `opener`. `WindowHost` gains `open_url`.
-- [ ] Windows texts (requirement 19), in `platform/windows.rs` only:
+- [x] Windows texts (requirement 19), in `platform/windows.rs` only:
   - `virtual_mic_hint`, `virtual_mic_not_found` and `virtual_device_missing_hint` now say that VB-CABLE can be installed from the Sound-Babound window (or from www.vb-cable.com).
   - `mic-check` stays a pure report and never installs.
   - The macOS and Linux texts do not change.
-- [ ] Tests:
+- [x] Tests:
   - `block` for each variant: hidden while present, hidden while unknown, the custom block for an explicit pattern equal to the default, the macOS-style hint, Windows with the button, and Windows with the link (no pack, or not x64).
   - Headless view tests: each variant is drawn, and the link button calls `open_url`.
   - The block texts join the coverage table.
   - The Windows text tests in `platform/windows.rs` are updated. They run only on Windows and are only type-checked here.
-- [ ] Run the project test suite; it must pass before Task 5.
+- [x] Run the project test suite; it must pass before Task 5.
 
 ### Task 5: The pinned VB-CABLE release, the build-time embed, and the scripts
 

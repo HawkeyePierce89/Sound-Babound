@@ -23,15 +23,19 @@ use windows::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::SystemInformation::{
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_UNKNOWN,
+};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, INFINITE, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, INFINITE, IsWow64Process2,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::PCWSTR;
 
 use winit::event_loop::ActiveEventLoop;
 
-use super::{HotkeyKeys, HotkeyStyle};
+use super::{DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::instance::{IO_TIMEOUT, Listener, Transport};
 use crate::lifecycle::OpenPlatform;
 use crate::tray::{TrayHost, TrayModel};
@@ -99,18 +103,42 @@ fn recording_side(pattern: &str) -> Option<String> {
 
 /// What the user does to get the virtual microphone.
 pub fn virtual_mic_hint() -> &'static str {
-    "install VB-CABLE, then choose \"CABLE Output\" as the microphone in the call app"
+    "install VB-CABLE from the Sound-Babound window (or from www.vb-cable.com), then choose \
+     \"CABLE Output\" as the microphone in the call app"
 }
 
 /// The tray status when no output matches the virtual device pattern.
 pub fn virtual_mic_not_found() -> &'static str {
-    "not found, install VB-CABLE"
+    "not found, install VB-CABLE from the Sound-Babound window"
 }
 
 /// What `mic-check` suggests when no output matches the virtual device
-/// pattern.
+/// pattern. `mic-check` only reports: it never installs.
 pub fn virtual_device_missing_hint() -> &'static str {
-    "install VB-CABLE (or set [mic] virtual_device to the output of the virtual cable you use)"
+    "install VB-CABLE from the Sound-Babound window (or from www.vb-cable.com), or set [mic] \
+     virtual_device to the output of the virtual cable you use"
+}
+
+/// Windows gets VB-CABLE, which the window can install.
+pub fn virtual_device_setup() -> DeviceSetup {
+    DeviceSetup::VbCable
+}
+
+/// Whether the one-click install can run here: the pinned pack's setup is
+/// the x64 one, so the machine itself (not just this process) must be x64.
+pub fn one_click_install_supported() -> bool {
+    let mut process = IMAGE_FILE_MACHINE_UNKNOWN;
+    let mut native = IMAGE_FILE_MACHINE_UNKNOWN;
+    // SAFETY: the pseudo handle of this process needs no closing, and both
+    // pointers are to live locals.
+    let result = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native)) };
+    match result {
+        Ok(()) => native == IMAGE_FILE_MACHINE_AMD64,
+        Err(err) => {
+            tracing::debug!("cannot read the machine type: {err}");
+            false
+        }
+    }
 }
 
 /// The single-instance endpoint: a named pipe.
@@ -449,6 +477,16 @@ mod tests {
         );
         assert!(virtual_mic_hint().contains("CABLE Output"));
         assert!(virtual_mic_not_found().contains("install VB-CABLE"));
+        assert_eq!(virtual_device_setup(), DeviceSetup::VbCable);
+    }
+
+    #[test]
+    fn the_texts_point_to_the_window_and_the_vendor() {
+        for text in [virtual_mic_hint(), virtual_device_missing_hint()] {
+            assert!(text.contains("from the Sound-Babound window"), "{text}");
+            assert!(text.contains("www.vb-cable.com"), "{text}");
+        }
+        assert!(virtual_mic_not_found().contains("from the Sound-Babound window"));
     }
 
     #[test]

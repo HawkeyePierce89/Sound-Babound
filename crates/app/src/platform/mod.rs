@@ -41,12 +41,39 @@ pub use windows::{
     hotkey_style, open_platform, start_tray, virtual_device_missing_hint, virtual_input_exclusions,
     virtual_mic_hint, virtual_mic_not_found,
 };
+#[cfg(target_os = "windows")]
+pub use windows::{one_click_install_supported, virtual_device_setup};
 
 /// Whether the app looks up the virtual device the user installs: everywhere
 /// but Linux, where the app creates its own.
 #[cfg(not(target_os = "linux"))]
 pub fn detects_virtual_device() -> bool {
     true
+}
+
+/// How the user gets the virtual device the app plays into, for the main
+/// window's missing-device block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSetup {
+    /// Only advice: the platform's [`virtual_mic_hint`].
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    Hint(&'static str),
+    /// VB-CABLE, which the app can install (Windows).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    VbCable,
+}
+
+/// Everywhere but Windows the block shows the platform's hint, so macOS
+/// shows whatever its hint says.
+#[cfg(not(target_os = "windows"))]
+pub fn virtual_device_setup() -> DeviceSetup {
+    DeviceSetup::Hint(virtual_mic_hint())
+}
+
+/// Only Windows x64 installs the virtual device with one click.
+#[cfg(not(target_os = "windows"))]
+pub fn one_click_install_supported() -> bool {
+    false
 }
 
 /// The activation token a launch forwards to the running instance: only

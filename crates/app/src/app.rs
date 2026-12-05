@@ -664,6 +664,12 @@ impl WindowHost for Host<'_> {
             tracing::warn!("the mic report thread is gone; the report is not refreshed");
         }
     }
+
+    fn open_url(&mut self, url: &str) {
+        if let Err(err) = opener::open_browser(url) {
+            tracing::warn!("cannot open {url}: {err}");
+        }
+    }
 }
 
 /// Everything the event loop owns.

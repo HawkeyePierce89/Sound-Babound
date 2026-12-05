@@ -39,11 +39,14 @@ use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
 use crate::mic_report::ProbeResult;
-use crate::platform::{self, HotkeyKeys, HotkeyStyle};
+use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
 use crate::tray::{Indicator, IndicatorState, mic_indicator};
 use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
+use crate::window::device_block::{
+    self, BlockView, DOWNLOAD_LINK_TEXT, INSTALL_BUTTON, InstallActivity, Line, Offer, VB_CABLE_URL,
+};
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
     COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, columns, elide_end, elide_middle,
@@ -173,6 +176,8 @@ pub trait WindowHost {
     /// Queues the report probe `id` on the probe worker; its result comes
     /// back as [`WindowView::probe_finished`].
     fn request_probe(&mut self, id: u64);
+    /// Opens `url` in the browser (the missing-device block's links).
+    fn open_url(&mut self, url: &str);
 }
 
 /// What the view takes from the platform.
@@ -186,6 +191,10 @@ pub struct ViewPlatform {
     pub hotkeys_supported: bool,
     /// The report's advice for a virtual device that is not found.
     pub missing_hint: &'static str,
+    /// How the user gets the virtual device (the missing-device block).
+    pub setup: DeviceSetup,
+    /// What the missing-device block offers on the VB-CABLE platform.
+    pub offer: Offer,
 }
 
 impl ViewPlatform {
@@ -196,6 +205,9 @@ impl ViewPlatform {
             keys: platform::hotkey_keys(),
             hotkeys_supported: platform::global_hotkeys_supported(),
             missing_hint: platform::virtual_device_missing_hint(),
+            setup: platform::virtual_device_setup(),
+            // No pack is embedded yet, so the block links to the vendor.
+            offer: device_block::offer(false, platform::one_click_install_supported()),
         }
     }
 }
@@ -237,6 +249,11 @@ enum Intent {
     GainDraft(f32),
     GainCommit(f32),
     DismissMessage,
+    /// A link of the missing-device block.
+    OpenUrl(&'static str),
+    /// The missing-device block's install button. The install flow is not
+    /// wired into the window yet, so it does nothing.
+    StartInstall,
 }
 
 /// The main window's view state; see the module docs.
@@ -266,6 +283,15 @@ pub struct WindowView<S> {
     /// Where the last frame drew the indicator chip.
     #[cfg(test)]
     last_chip: Option<egui::Rect>,
+    /// The missing-device block the last frame drew.
+    #[cfg(test)]
+    last_block: Option<BlockView>,
+    /// Where the last frame drew the block's links, with their urls, and
+    /// its install button.
+    #[cfg(test)]
+    last_block_links: Vec<(&'static str, egui::Rect)>,
+    #[cfg(test)]
+    last_install_button: Option<egui::Rect>,
 }
 
 impl<S: AuditionSpawner> WindowView<S> {
@@ -287,6 +313,12 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_mic_box: None,
             #[cfg(test)]
             last_chip: None,
+            #[cfg(test)]
+            last_block: None,
+            #[cfg(test)]
+            last_block_links: Vec::new(),
+            #[cfg(test)]
+            last_install_button: None,
         }
     }
 
@@ -425,7 +457,15 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         let mut intents = Vec::new();
         let status = host.mic_status();
-        let toggle = self.model.mic_toggle(host.presence());
+        let presence = host.presence();
+        let toggle = self.model.mic_toggle(presence);
+        let block = device_block::block(
+            &host.snapshot().map.mic().target(),
+            presence,
+            self.platform.setup,
+            self.platform.offer,
+            InstallActivity::Idle,
+        );
         Panel::top("header")
             .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| self.header(ui, &status, toggle, &mut intents));
@@ -438,6 +478,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| {
                 self.banner(ui, &mut intents);
+                self.device_block(ui, block, &mut intents);
                 match self.page {
                     Page::List => self.list(ui, &mut intents),
                     Page::Settings => self.settings(ui, &mut intents),
@@ -526,6 +567,8 @@ impl<S: AuditionSpawner> WindowView<S> {
                 }
             }
             Intent::DismissMessage => self.message = None,
+            Intent::OpenUrl(url) => host.open_url(url),
+            Intent::StartInstall => {}
         }
     }
 
@@ -728,6 +771,71 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 });
             });
+        ui.add_space(COLUMN_GAP);
+    }
+
+    /// The missing-device block, above the list and the settings page: what
+    /// is missing and why, and the platform's way to get it.
+    fn device_block(&mut self, ui: &mut Ui, block: Option<BlockView>, intents: &mut Vec<Intent>) {
+        #[cfg(test)]
+        {
+            self.last_block = None;
+            self.last_block_links.clear();
+            self.last_install_button = None;
+        }
+        let Some(block) = block else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.last_block = Some(block.clone());
+        }
+        let warn = ui.visuals().warn_fg_color;
+        Frame::group(ui.style()).stroke((1.0, warn)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (index, line) in block.lines().iter().enumerate() {
+                match line {
+                    // The first line says what is missing.
+                    Line::Text(text) if index == 0 => {
+                        ui.colored_label(warn, text);
+                    }
+                    Line::Text(text) => {
+                        ui.label(text);
+                    }
+                    // The link on its own line, so it never wraps.
+                    Line::TextWithLink { text, link, url } => {
+                        ui.label(*text);
+                        let response = ui.link(*link).on_hover_text(*url);
+                        #[cfg(test)]
+                        self.last_block_links.push((*url, response.rect));
+                        if response.clicked() {
+                            intents.push(Intent::OpenUrl(url));
+                        }
+                    }
+                }
+            }
+            match block.offer() {
+                Some(Offer::Button) => {
+                    let response = ui.button(INSTALL_BUTTON);
+                    #[cfg(test)]
+                    {
+                        self.last_install_button = Some(response.rect);
+                    }
+                    if response.clicked() {
+                        intents.push(Intent::StartInstall);
+                    }
+                }
+                Some(Offer::Link) => {
+                    let response = ui.link(DOWNLOAD_LINK_TEXT).on_hover_text(VB_CABLE_URL);
+                    #[cfg(test)]
+                    self.last_block_links.push((VB_CABLE_URL, response.rect));
+                    if response.clicked() {
+                        intents.push(Intent::OpenUrl(VB_CABLE_URL));
+                    }
+                }
+                None => {}
+            }
+        });
         ui.add_space(COLUMN_GAP);
     }
 
@@ -1143,6 +1251,8 @@ mod tests {
         resumes: usize,
         pickers: Vec<u64>,
         probes: Vec<u64>,
+        /// The urls the view opened.
+        urls: Vec<String>,
         /// The virtual device's presence the view reads.
         presence: Presence,
         /// The mic status the view reads.
@@ -1168,6 +1278,7 @@ mod tests {
                 resumes: 0,
                 pickers: Vec::new(),
                 probes: Vec::new(),
+                urls: Vec::new(),
                 presence: Presence::Present,
                 status: MicStatus::Off,
                 next_edit: None,
@@ -1242,6 +1353,10 @@ mod tests {
         fn request_probe(&mut self, id: u64) {
             self.probes.push(id);
         }
+
+        fn open_url(&mut self, url: &str) {
+            self.urls.push(url.to_string());
+        }
     }
 
     const PLATFORM: ViewPlatform = ViewPlatform {
@@ -1249,10 +1364,16 @@ mod tests {
         keys: HotkeyKeys::Layout,
         hotkeys_supported: true,
         missing_hint: "install the cable",
+        setup: DeviceSetup::VbCable,
+        offer: Offer::Button,
     };
 
     fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
-        WindowView::new(host, Auditions::new(FakeSpawner::default()), PLATFORM)
+        view_on(host, PLATFORM)
+    }
+
+    fn view_on(host: &FakeHost, platform: ViewPlatform) -> WindowView<FakeSpawner> {
+        WindowView::new(host, Auditions::new(FakeSpawner::default()), platform)
     }
 
     fn input(events: Vec<Event>) -> egui::RawInput {
@@ -1868,6 +1989,8 @@ mod tests {
             WAITING,
             PRESS_A_KEY,
             NO_HOTKEY,
+            INSTALL_BUTTON,
+            DOWNLOAD_LINK_TEXT,
         ];
         let mut strings: Vec<(String, FontFamily)> = proportional
             .iter()
@@ -1879,7 +2002,171 @@ mod tests {
         for label in every_hotkey_label() {
             strings.push((label, FontFamily::Proportional));
         }
+        for block in every_block() {
+            for line in block.lines() {
+                match line {
+                    Line::Text(text) => strings.push((text.clone(), FontFamily::Proportional)),
+                    Line::TextWithLink { text, link, url } => {
+                        for text in [text, link, url] {
+                            strings.push((text.to_string(), FontFamily::Proportional));
+                        }
+                    }
+                }
+            }
+        }
         strings
+    }
+
+    /// Every variant of the missing-device block, with this platform's hint.
+    fn every_block() -> Vec<BlockView> {
+        let default = config::MicConfig::default().target();
+        let explicit = crate::config::DeviceTarget {
+            explicit: true,
+            ..default.clone()
+        };
+        let mut blocks = Vec::new();
+        for (target, setup, offer) in [
+            (&explicit, DeviceSetup::VbCable, Offer::Button),
+            (&default, platform::virtual_device_setup(), Offer::Link),
+            (&default, DeviceSetup::VbCable, Offer::Button),
+            (&default, DeviceSetup::VbCable, Offer::Link),
+        ] {
+            blocks.extend(device_block::block(
+                target,
+                Presence::Absent,
+                setup,
+                offer,
+                InstallActivity::Idle,
+            ));
+        }
+        assert_eq!(blocks.len(), 4);
+        blocks
+    }
+
+    /// The default config with the device `presence`, on `platform`, two
+    /// frames drawn (the first one lays the panels out).
+    fn block_view(
+        text: &str,
+        presence: Presence,
+        platform: ViewPlatform,
+    ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(text);
+        host.presence = presence;
+        let mut view = view_on(&host, platform);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        (ctx, view, host)
+    }
+
+    /// Clicks at `pos` in two frames (press, then release).
+    fn click_at(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+        pos: egui::Pos2,
+    ) {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            ctx,
+            view,
+            host,
+            vec![Event::PointerMoved(pos), button(true)],
+        );
+        frame(ctx, view, host, vec![button(false)]);
+    }
+
+    #[test]
+    fn no_block_while_the_device_is_present_or_unknown() {
+        for presence in [Presence::Present, Presence::Unknown] {
+            let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, presence, PLATFORM);
+            assert_eq!(view.last_block, None, "{presence:?}");
+            assert!(view.last_block_links.is_empty());
+            assert_eq!(view.last_install_button, None);
+        }
+    }
+
+    #[test]
+    fn the_windows_block_with_the_button_is_drawn() {
+        let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, PLATFORM);
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert_eq!(block.offer(), Some(Offer::Button));
+        assert!(view.last_install_button.is_some());
+        // The vendor link in the text.
+        assert_eq!(view.last_block_links.len(), 1);
+        assert_eq!(view.last_block_links[0].0, VB_CABLE_URL);
+    }
+
+    #[test]
+    fn the_windows_block_with_the_link_opens_the_vendor_page() {
+        let platform = ViewPlatform {
+            offer: Offer::Link,
+            ..PLATFORM
+        };
+        let (ctx, mut view, mut host) =
+            block_view(config::DEFAULT_CONFIG, Presence::Absent, platform);
+        assert_eq!(
+            view.last_block.as_ref().and_then(BlockView::offer),
+            Some(Offer::Link)
+        );
+        assert_eq!(view.last_install_button, None);
+        // The vendor link in the text, then the download link.
+        assert_eq!(view.last_block_links.len(), 2);
+        for index in 0..2 {
+            let (url, rect) = view.last_block_links[index];
+            click_at(&ctx, &mut view, &mut host, rect.center());
+            assert_eq!(host.urls.last().map(String::as_str), Some(url));
+        }
+        assert_eq!(host.urls, [VB_CABLE_URL, VB_CABLE_URL]);
+        assert!(host.edits.is_empty());
+    }
+
+    #[test]
+    fn the_hint_block_is_drawn_without_an_offer() {
+        let platform = ViewPlatform {
+            setup: DeviceSetup::Hint("install the cable"),
+            offer: Offer::Link,
+            ..PLATFORM
+        };
+        let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, platform);
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert_eq!(block.offer(), None);
+        assert_eq!(
+            block.lines().last(),
+            Some(&Line::Text("Install the cable.".to_string()))
+        );
+        assert!(view.last_block_links.is_empty());
+        assert_eq!(view.last_install_button, None);
+    }
+
+    #[test]
+    fn an_explicit_pattern_draws_the_custom_block() {
+        let text = format!(
+            "{}\n[mic]\nvirtual_device = \"{}\"\n",
+            WITH_MINE,
+            config::MicConfig::default().virtual_device
+        );
+        let (_ctx, view, _host) = block_view(&text, Presence::Absent, PLATFORM);
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert!(matches!(block, BlockView::Custom { .. }));
+        assert!(view.last_block_links.is_empty());
+        assert_eq!(view.last_install_button, None);
+    }
+
+    #[test]
+    fn the_block_shows_above_the_settings_page_too() {
+        let (ctx, mut view, mut host) =
+            block_view(config::DEFAULT_CONFIG, Presence::Absent, PLATFORM);
+        view.carry_out(Intent::SwitchPage, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.page, Page::Settings);
+        assert!(view.last_block.is_some());
     }
 
     /// The fonts `setup_context` leaves installed (the ones the app ships,

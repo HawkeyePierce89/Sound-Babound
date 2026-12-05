@@ -3,6 +3,7 @@
 //! are plain Rust.
 
 pub mod audition;
+pub mod device_block;
 pub mod keys;
 pub mod layout;
 pub mod model;
