@@ -596,20 +596,20 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 **Files:**
 
 - Modify: `CLAUDE.md`, `README.md`
-- [ ] `CLAUDE.md`:
+- [x] `CLAUDE.md`:
   - a `crates/mic-driver` section (modules, ids, the loopback protocol, `sync.rs` and which loom case holds, the timeline cell, the no-panic rules, the worker, the property table rules, the ABI check, the bundle test and how it finds the library, the listing tool);
   - the scripts;
   - the platform-code list (the whole crate) and the cfg gates that keep it empty elsewhere (`lib.rs`, `tests/bundle.rs`, the listing binary's stub);
   - the new defaults (`default_virtual_device`, no preference, `BUILTIN_VIRTUAL_INPUTS`, `capture_exclusions`, `SMOKE_MIC_PATTERN`);
   - the agent rules (no install or uninstall, no audio-server restart, no install, uninstall or notarize script, no listing tool; the build script is fine);
   - the verification section: the two driver checks and the need for `xcrun clang`.
-- [ ] `README.md`:
+- [x] `README.md`:
   - the macOS setup: build with `scripts/build-driver-macos.sh` or use the notarized DMG; install with `sudo scripts/install-driver-macos.sh` (audio stops for a moment, running apps may need a restart); choose "Sound-Babound Mic" as the call app's microphone; uninstall;
   - the `virtual_device` row: "Sound-Babound Mic" on macOS, with no preference;
   - BlackHole as an optional alternative;
   - the tray status texts;
   - the notarization steps for maintainers.
-- [ ] Run the project test suite; it must pass before task 10.
+- [x] Run the project test suite; it must pass before task 10. (All pass, with fmt, clippy, the Windows check, the Linux stub cross-check and both driver checks.)
 
 ### Task 10: Verify acceptance criteria
 
