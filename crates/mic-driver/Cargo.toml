@@ -9,7 +9,11 @@ publish = false
 
 [lib]
 name = "sound_babound_mic"
-crate-type = ["cdylib"]
+# The cdylib is the driver the bundle holds. The rlib is never shipped: with a
+# library crate type the integration tests (`tests/bundle.rs` loads the
+# cdylib) make Cargo build the cdylib too, so `cargo test --workspace` passes
+# from an empty target directory. The bundle still contains only the cdylib.
+crate-type = ["cdylib", "rlib"]
 
 # The whole crate is macOS platform code; other targets build an empty library.
 [target.'cfg(target_os = "macos")'.dependencies]

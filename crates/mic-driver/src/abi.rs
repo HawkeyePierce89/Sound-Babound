@@ -47,6 +47,9 @@ pub const E_NOINTERFACE: HResult = 0x8000_0004_u32 as i32;
 /// `E_POINTER` as CFPlugInCOM defines it on macOS (`0x80000005`).
 pub const E_POINTER: HResult = 0x8000_0005_u32 as i32;
 
+/// `E_UNEXPECTED` as CFPlugInCOM defines it on macOS (`0x8000FFFF`).
+pub const E_UNEXPECTED: HResult = 0x8000_FFFF_u32 as i32;
+
 /// `IUnknownUUID`: 00000000-0000-0000-C000-000000000046.
 pub const IUNKNOWN_UUID: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
@@ -620,10 +623,11 @@ mod tests {
     }
 
     /// The COM status codes the driver returns, by their SDK names.
-    const STATUSES: [(&str, HResult); 3] = [
+    const STATUSES: [(&str, HResult); 4] = [
         ("S_OK", S_OK),
         ("E_NOINTERFACE", E_NOINTERFACE),
         ("E_POINTER", E_POINTER),
+        ("E_UNEXPECTED", E_UNEXPECTED),
     ];
 
     /// The C file of the SDK check: each status code's value, and for each

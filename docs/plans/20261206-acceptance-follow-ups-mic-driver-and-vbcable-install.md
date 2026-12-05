@@ -74,25 +74,25 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 - Modify: `crates/mic-driver/src/driver.rs`
 - Modify: `crates/mic-driver/src/driver/tests.rs`
 
-- [ ] `abi.rs`: add `E_UNEXPECTED` (`0x8000FFFF`) next to `E_POINTER` and `E_NOINTERFACE`, and add it to the `_Static_assert` comparison against the SDK headers.
-- [ ] `driver.rs` `query_interface`: stop using the `status` helper. `status` keeps returning `OSStatus` for every HAL callback.
+- [x] `abi.rs`: add `E_UNEXPECTED` (`0x8000FFFF`) next to `E_POINTER` and `E_NOINTERFACE`, and add it to the `_Static_assert` comparison against the SDK headers.
+- [x] `driver.rs` `query_interface`: stop using the `status` helper. `status` keeps returning `OSStatus` for every HAL callback.
   - Run the body in `guarded(E_UNEXPECTED, …)`.
   - Return `E_POINTER` for a null or rejected driver reference and for a null output pointer.
   - Keep `E_NOINTERFACE` for an unsupported UUID.
   - Clear a supplied output pointer on every failure: once on entry and again after any result other than `S_OK`.
-- [ ] `do_io_inner`: before building the slice, reject a `ReadInput` on the input stream whose `frames` is above `MAX_IO_FRAMES` with `kAudioHardwareIllegalOperationError`.
+- [x] `do_io_inner`: before building the slice, reject a `ReadInput` on the input stream whose `frames` is above `MAX_IO_FRAMES` with `kAudioHardwareIllegalOperationError`.
   - Exactly `MAX_IO_FRAMES` is accepted.
   - `WriteMix` keeps its clamping.
   - Unsupported operations stay a successful no-op.
   - The no-panic rules still hold: no indexing and no panic paths.
-- [ ] `Cargo.toml`: `crate-type = ["cdylib", "rlib"]`, with a comment explaining why. The integration tests then get the cdylib built, and the bundle still contains only the cdylib.
-- [ ] Tests:
+- [x] `Cargo.toml`: `crate-type = ["cdylib", "rlib"]`, with a comment explaining why. The integration tests then get the cdylib built, and the bundle still contains only the cdylib.
+- [x] Tests:
   - Update `null_and_foreign_driver_pointers_are_bad_objects`. A null or readable foreign object gives `E_POINTER` from `QueryInterface`, and `out` is cleared.
   - Add a case: a null `out` gives `E_POINTER`.
   - Update the forced-panic test: `QueryInterface` gives `E_UNEXPECTED`, a pre-filled `out` is cleared, and every other entry point keeps its failure value.
   - Replace the oversized-read assertion. `MAX_IO_FRAMES + 1` frames give `kAudioHardwareIllegalOperationError`, and the sentinel-filled buffer is untouched. Exactly `MAX_IO_FRAMES` succeeds and reads the written frames.
   - Keep the coverage of the oversized write.
-- [ ] Run `cargo test -p sound-babound-mic`, then both driver gates:
+- [x] Run `cargo test -p sound-babound-mic`, then both driver gates:
   - the loom gate (`RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom`);
   - the no-panic gate (`RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic`).
 
