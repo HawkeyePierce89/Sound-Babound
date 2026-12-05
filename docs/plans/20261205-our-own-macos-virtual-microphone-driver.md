@@ -378,11 +378,11 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 **Files:**
 
 - Create: `crates/mic-driver/src/properties.rs`
-- [ ] A pure table keyed by (object, selector), with each row's legal scopes, settable flag, type and value builder. Values come from a snapshot `{ rate, running }`.
-- [ ] `has`, `is_settable`, `data_size(qualifier)`, `get(qualifier, in_size) -> Result<(Value bytes, out_size), Status>` and `set(data) -> Result<SetEffect, Status>`, where `SetEffect` is `None` or `RequestRate(f64)`. All five obey the rules under "Property table".
-- [ ] Encoding: little helpers write whole scalars, truncated lists and the 52-byte channel layout into a byte buffer. Strings are produced through an injected `make_string(&str) -> *const c_void`, so tests use a fake. The `uidd` qualifier arrives already decoded as `Option<String>` from the boundary.
-- [ ] Format validation compares every ASBD field except `mReserved` with the available ones.
-- [ ] Tests:
+- [x] A pure table keyed by (object, selector), with each row's legal scopes, settable flag, type and value builder. Values come from a snapshot `{ rate, running }`.
+- [x] `has`, `is_settable`, `data_size(qualifier)`, `get(qualifier, in_size) -> Result<(Value bytes, out_size), Status>` and `set(data) -> Result<SetEffect, Status>`, where `SetEffect` is `None` or `RequestRate(f64)`. All five obey the rules under "Property table".
+- [x] Encoding: little helpers write whole scalars, truncated lists and the 52-byte channel layout into a byte buffer. Strings are produced through an injected `make_string(&str) -> *const c_void`, so tests use a fake. The `uidd` qualifier arrives already decoded as `Option<String>` from the boundary.
+- [x] Format validation compares every ASBD field except `mReserved` with the available ones.
+- [x] Tests:
   - every row: has, settable, exact size, value and the short-buffer result (truncation for lists, `BadPropertySize` for whole values, related-devices with 0 bytes when one id does not fit);
   - an unknown property, an unknown object, a wrong scope and a non-main element;
   - the device list only on G and main;
@@ -393,7 +393,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
   - the `uidd` known, unknown and badly sized qualifier;
   - a setter of the wrong size, an unsupported rate, an unsupported format and the current rate;
   - an agreement sweep over all objects × all selectors in the table × scopes G/I/O/play-through × elements main and 1: `has` ⇔ `size` ok ⇔ `get` with the full size ok, and `settable` ⇔ `set` is not `UnsupportedOperation`; the sweep's expected scope set per row comes from the table above, so `dch2` and `srnd` are expected on I and O only.
-- [ ] Run the project test suite and the driver checks; they must pass before task 5.
+- [x] Run the project test suite and the driver checks; they must pass before task 5. (All pass, with the Windows check and the Linux stub cross-check. The property calls are not realtime, so the no-panic check covers nothing new here.)
 
 ### Task 5: The C boundary
 

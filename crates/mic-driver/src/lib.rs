@@ -26,6 +26,7 @@
 pub mod clock;
 pub mod device;
 pub mod ids;
+pub mod properties;
 pub mod ring;
 mod sync;
 
