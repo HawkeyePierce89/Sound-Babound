@@ -594,6 +594,189 @@ mod tests {
         assert_eq!(uuid_bytes(&uuid_from_bytes(IUNKNOWN_UUID)), IUNKNOWN_UUID);
     }
 
+    /// One struct's data for the SDK check.
+    struct Checked {
+        c_name: &'static str,
+        size: usize,
+        fields: Vec<CField>,
+    }
+
+    fn checked<T: CStruct>() -> Checked {
+        Checked {
+            c_name: T::C_NAME,
+            size: T::c_size(),
+            fields: T::c_fields(),
+        }
+    }
+
+    /// Every struct declared in this module.
+    fn all_structs() -> Vec<Checked> {
+        vec![
+            checked::<ClientInfo>(),
+            checked::<IOCycleInfo>(),
+            checked::<HostInterface>(),
+            checked::<DriverInterface>(),
+        ]
+    }
+
+    /// The C file of the SDK check: for each struct its size, and for each
+    /// field its offset, its size and its type, each a `_Static_assert`
+    /// against the SDK header's declaration.
+    fn c_source(structs: &[Checked]) -> String {
+        let mut source =
+            String::from("#include <stddef.h>\n#include <CoreAudio/AudioServerPlugIn.h>\n\n");
+        for s in structs {
+            let t = s.c_name;
+            source.push_str(&format!(
+                "_Static_assert(sizeof({t}) == {}, \"sizeof {t}\");\n",
+                s.size
+            ));
+            for f in &s.fields {
+                let name = f.name;
+                source.push_str(&format!(
+                    "_Static_assert(offsetof({t}, {name}) == {}, \"offsetof {t}.{name}\");\n",
+                    f.offset
+                ));
+                source.push_str(&format!(
+                    "_Static_assert(sizeof((({t} *)0)->{name}) == {}, \"sizeof {t}.{name}\");\n",
+                    f.size
+                ));
+                source.push_str(&format!(
+                    "_Static_assert(__builtin_types_compatible_p(__typeof__((({t} *)0)->{name}), \
+                     {}), \"type {t}.{name}\");\n",
+                    f.c_type
+                ));
+            }
+            source.push('\n');
+        }
+        source
+    }
+
+    /// Compiles `source` against the macOS SDK with
+    /// `xcrun --sdk macosx clang -fsyntax-only -x c`; an error carries
+    /// clang's output.
+    fn compile(source: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("xcrun")
+            .args(["--sdk", "macosx", "clang", "-fsyntax-only", "-x", "c", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "cannot run xcrun ({e}): the ABI check needs Xcode or the \
+                     Command Line Tools (xcrun clang with the macOS SDK)"
+                )
+            });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        }
+    }
+
+    #[test]
+    fn declarations_match_the_sdk() {
+        let source = c_source(&all_structs());
+        if let Err(clang) = compile(&source) {
+            panic!(
+                "the declarations differ from the SDK header:\n{clang}\n--- source ---\n{source}"
+            );
+        }
+    }
+
+    /// Compiles the check with one field of one struct changed by `change`
+    /// and returns clang's output, which must name `message`.
+    fn wrong(c_name: &str, field: &str, change: impl FnOnce(&mut CField), message: &str) {
+        let mut structs = all_structs();
+        let s = structs.iter_mut().find(|s| s.c_name == c_name).unwrap();
+        change(s.fields.iter_mut().find(|f| f.name == field).unwrap());
+        let source = c_source(&structs);
+        let clang = compile(&source).expect_err("a wrong declaration must not compile");
+        assert!(clang.contains(message), "expected {message:?} in:\n{clang}");
+    }
+
+    const DRIVER: &str = "AudioServerPlugInDriverInterface";
+
+    #[test]
+    fn the_sdk_check_catches_a_uuid_by_pointer() {
+        wrong(
+            DRIVER,
+            "QueryInterface",
+            |f| f.c_type = "SInt32 (*)(void *, REFIID *, void * *)".to_string(),
+            "type AudioServerPlugInDriverInterface.QueryInterface",
+        );
+    }
+
+    #[test]
+    fn the_sdk_check_catches_a_boolean_as_uint32() {
+        wrong(
+            DRIVER,
+            "HasProperty",
+            |f| f.c_type = f.c_type.replacen("UInt8", "UInt32", 1),
+            "type AudioServerPlugInDriverInterface.HasProperty",
+        );
+    }
+
+    #[test]
+    fn the_sdk_check_catches_a_missing_const() {
+        wrong(
+            DRIVER,
+            "HasProperty",
+            |f| {
+                f.c_type = f.c_type.replace(
+                    "AudioObjectPropertyAddress const *",
+                    "AudioObjectPropertyAddress *",
+                )
+            },
+            "type AudioServerPlugInDriverInterface.HasProperty",
+        );
+    }
+
+    #[test]
+    fn the_sdk_check_catches_swapped_arguments() {
+        wrong(
+            DRIVER,
+            "GetZeroTimeStamp",
+            |f| {
+                f.c_type = f
+                    .c_type
+                    .replace("Float64 *, UInt64 *", "UInt64 *, Float64 *")
+            },
+            "type AudioServerPlugInDriverInterface.GetZeroTimeStamp",
+        );
+    }
+
+    #[test]
+    fn the_sdk_check_catches_a_wrong_offset_and_size() {
+        wrong(
+            "AudioServerPlugInIOCycleInfo",
+            "mInputTime",
+            |f| f.offset += 8,
+            "offsetof AudioServerPlugInIOCycleInfo.mInputTime",
+        );
+        wrong(
+            "AudioServerPlugInClientInfo",
+            "mIsNativeEndian",
+            |f| f.size = 4,
+            "sizeof AudioServerPlugInClientInfo.mIsNativeEndian",
+        );
+    }
+
     #[test]
     fn com_status_values() {
         assert_eq!(E_NOINTERFACE as u32, 0x8000_0004);

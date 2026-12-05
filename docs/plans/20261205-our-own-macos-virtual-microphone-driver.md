@@ -471,7 +471,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
 - Create: `crates/mic-driver/Info.plist`, `crates/mic-driver/tests/{bundle.rs, load_bundle.c}`
 - Modify: `crates/mic-driver/src/abi.rs`
-- [ ] `abi::tests::declarations_match_the_sdk`: generate a C file from the macro data and compile it with `xcrun --sdk macosx clang -fsyntax-only -x c`, including `<CoreAudio/AudioServerPlugIn.h>`. It lives in `abi.rs`, inside the crate-wide `#![cfg(target_os = "macos")]`, so it compiles to nothing on Windows and Linux. The file holds:
+- [x] `abi::tests::declarations_match_the_sdk`: generate a C file from the macro data and compile it with `xcrun --sdk macosx clang -fsyntax-only -x c`, including `<CoreAudio/AudioServerPlugIn.h>`. It lives in `abi.rs`, inside the crate-wide `#![cfg(target_os = "macos")]`, so it compiles to nothing on Windows and Linux. The file holds:
   - `_Static_assert(sizeof(T) == N)` for each struct, and `offsetof(T, field) == N` for each field, with N from Rust's `size_of`/`offset_of!`;
   - for every slot of both interfaces, `_Static_assert(__builtin_types_compatible_p(__typeof__(((T*)0)->Field), <Rust signature rendered in C>), "Field")`.
 
@@ -479,7 +479,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
   Also test the checker itself: one deliberately wrong rendering (QueryInterface with `REFIID *`) must fail.
 
-- [ ] `Info.plist` (template) holds:
+- [x] `Info.plist` (template) holds:
   - `CFBundleDevelopmentRegion`, `CFBundleExecutable` `SoundBaboundMic`, `CFBundleIdentifier`, `CFBundleInfoDictionaryVersion` 6.0, `CFBundleName`;
   - `CFBundlePackageType` `BNDL`;
   - `CFBundleShortVersionString` and `CFBundleVersion` `@VERSION@`;
@@ -490,7 +490,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
   A unit test checks these keys through `/usr/bin/plutil -extract <keypath> raw|json` and `plutil -lint`, and checks that the constants in `ids.rs` match.
 
-- [ ] `tests/bundle.rs`, whose first line is `#![cfg(target_os = "macos")]`, so it compiles to an empty test crate on Windows and Linux:
+- [x] `tests/bundle.rs`, whose first line is `#![cfg(target_os = "macos")]`, so it compiles to an empty test crate on Windows and Linux:
   1. Locate the library deterministically. Cargo builds the package's lib target (the cdylib) before it runs the package's integration tests, into the same `<target-dir>/[<triple>/]<profile>/` as the test binary, which itself lives in that directory's `deps/`. The test takes `std::env::current_exe()`, its parent `deps/`, and looks for exactly `deps/libsound_babound_mic.dylib`, then the uplifted `<profile>/libsound_babound_mic.dylib`, in that order. If neither exists, the test fails (never skips) with a message naming both paths and saying to run it through `cargo test -p sound-babound-mic`.
   2. Assemble `SoundBaboundMic.driver/Contents/{Info.plist (version substituted), MacOS/SoundBaboundMic}` in a temp dir.
   3. Check with `nm -gU` that the only exported symbol is `_SoundBaboundMicFactory`.
@@ -509,8 +509,8 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
   It calls no `Initialize` and no IO, and loads no audio server.
 
-- [ ] Run the Windows check (`cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` as well as the gate's plain form) and the Linux stub cross-check (`--all-targets`), confirming `tests/bundle.rs` and the ABI check compile to nothing there.
-- [ ] Run the project test suite and the driver checks; they must pass before task 7.
+- [x] Run the Windows check (`cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` as well as the gate's plain form) and the Linux stub cross-check (`--all-targets`), confirming `tests/bundle.rs` and the ABI check compile to nothing there.
+- [x] Run the project test suite and the driver checks; they must pass before task 7. (All pass. Besides the QueryInterface-by-pointer case, the checker is also shown to catch a Boolean as UInt32, a missing const, swapped arguments, a wrong offset and a wrong field size.)
 
 ### Task 7: Build, listing tool and the install, uninstall and notarization scripts
 

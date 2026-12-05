@@ -81,4 +81,93 @@ mod tests {
         // One zero-timestamp period fits the ring several times over.
         assert!(RING_FRAMES >= 4 * ZERO_TIMESTAMP_PERIOD as usize);
     }
+
+    /// The bundle's `Info.plist` template.
+    fn info_plist() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Info.plist")
+    }
+
+    /// `plutil -extract <keypath> <format> -o - Info.plist`.
+    fn plist(keypath: &str, format: &str) -> String {
+        let output = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", keypath, format, "-o", "-"])
+            .arg(info_plist())
+            .output()
+            .expect("run /usr/bin/plutil");
+        assert!(
+            output.status.success(),
+            "plutil -extract {keypath} {format}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_string()
+    }
+
+    /// A UUID's bytes as the uppercase string a plist key holds.
+    fn uuid_string(bytes: [u8; 16]) -> String {
+        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
+        [
+            &hex[0..4],
+            &hex[4..6],
+            &hex[6..8],
+            &hex[8..10],
+            &hex[10..16],
+        ]
+        .map(|group| group.concat())
+        .join("-")
+    }
+
+    #[test]
+    fn the_info_plist_lints() {
+        let output = std::process::Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg(info_plist())
+            .output()
+            .expect("run /usr/bin/plutil");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn the_info_plist_holds_the_bundle_keys() {
+        assert_eq!(plist("CFBundleDevelopmentRegion", "raw"), "en");
+        assert_eq!(plist("CFBundleExecutable", "raw"), EXECUTABLE);
+        assert_eq!(plist("CFBundleIdentifier", "raw"), BUNDLE_ID);
+        assert_eq!(plist("CFBundleInfoDictionaryVersion", "raw"), "6.0");
+        assert_eq!(plist("CFBundleName", "raw"), EXECUTABLE);
+        assert_eq!(plist("CFBundlePackageType", "raw"), "BNDL");
+        // The build script and the bundle test substitute the version.
+        assert_eq!(plist("CFBundleShortVersionString", "raw"), "@VERSION@");
+        assert_eq!(plist("CFBundleVersion", "raw"), "@VERSION@");
+        assert_eq!(plist("LSMinimumSystemVersion", "raw"), "11.0");
+        assert_eq!(plist("AudioServerPlugIn_MachServices", "json"), "[]");
+    }
+
+    #[test]
+    fn the_info_plist_names_the_factory_for_the_plug_in_type() {
+        let type_uuid = uuid_string(crate::abi::PLUGIN_TYPE_UUID);
+        assert_eq!(type_uuid, "443ABAB8-E7B3-491A-B985-BEB9187030DB");
+        assert_eq!(uuid_string(FACTORY_UUID_BYTES), FACTORY_UUID);
+        assert_eq!(
+            plist("CFPlugInFactories", "json"),
+            format!("{{\"{FACTORY_UUID}\":\"{FACTORY_SYMBOL}\"}}")
+        );
+        assert_eq!(
+            plist("CFPlugInTypes", "json"),
+            format!("{{\"{type_uuid}\":[\"{FACTORY_UUID}\"]}}")
+        );
+        assert_eq!(
+            plist(&format!("CFPlugInFactories.{FACTORY_UUID}"), "raw"),
+            FACTORY_SYMBOL
+        );
+        assert_eq!(
+            plist(&format!("CFPlugInTypes.{type_uuid}.0"), "raw"),
+            FACTORY_UUID
+        );
+    }
 }
