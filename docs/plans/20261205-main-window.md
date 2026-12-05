@@ -326,7 +326,7 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Delete: `crates/app/src/window/form.rs` (moved there in task 4; its validation moves into `window/model.rs`)
 - Adapt (old tray): none. Everything here lives under the `window` module, which stays under the task 4 allow until task 12.
 
-- [ ] Pure `WindowModel` built from the controller's revision:
+- [x] Pure `WindowModel` built from the controller's revision:
   - row view models: name, a label for its hotkey via `hotkey_label`, playability and reason, removable, refused, problem;
   - name drafts, committed on Enter or focus loss;
   - an invalid draft (blank name, duplicate hotkey) stays local to its row and is marked;
@@ -334,21 +334,21 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
   - edits are produced as `ConfigEdit` with their `EntryTarget`;
   - the error banner for a broken config (error, path, Reload).
   - Opening the window only reads, so a test asserts the file bytes are unchanged.
-- [ ] Auditions keyed by `SoundId`: `toggle(id, …)`, `sound_removed(id)`, and invalidation on reload. Stop all (tray or hotkey) also stops the audition, and the row returns to Play.
-- [ ] Pure layout in points:
+- [x] Auditions keyed by `SoundId`: `toggle(id, …)`, `sound_removed(id)`, and invalidation on reload. Stop all (tray or hotkey) also stops the audition, and the row returns to Play.
+- [x] Pure layout in points:
   - `DEFAULT_SIZE` 600×620 and `MIN_SIZE` 460×380;
   - fixed column widths for play, hotkey and remove, and a flexible name column; one row height;
   - `elide_end` for names and `elide_middle` for paths through an injected `measure` closure, with the full text as a tooltip;
   - no horizontal scrolling.
-- [ ] **Not yet wired**: covered by the `mod window;` allow from task 4; no new allow.
-- [ ] Tests:
+- [x] **Not yet wired**: covered by the `mod window;` allow from task 4; no new allow. (As implemented: the new `Soundboard::list`, `Controller::sound_list` and `hotkey_capture::hotkey_label_of` need none either, since only `window/model.rs`, under that allow, calls them.)
+- [x] Tests:
   - draft validity and commit moments;
   - stale audition and capture targets after a removal and a reload;
   - Stop all stopping an audition;
   - elision with a 60-character name and a long path (fixed-width fake measure);
   - opening a model leaves the file's bytes unchanged;
   - the former `form.rs` validation cases, ported to the model.
-- [ ] Run the project test suite. It must pass before task 11.
+- [x] Run the project test suite. It must pass before task 11.
 
 ### Task 11: The egui view
 

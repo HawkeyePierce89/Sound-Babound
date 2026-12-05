@@ -447,6 +447,11 @@ impl Soundboard {
         &self.map
     }
 
+    /// The sound list in display order.
+    pub fn list(&self) -> &SoundList {
+        &self.list
+    }
+
     /// How many decodes the board's cache ran.
     #[cfg(test)]
     pub fn decodes(&self) -> usize {

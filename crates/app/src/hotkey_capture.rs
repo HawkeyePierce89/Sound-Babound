@@ -255,13 +255,13 @@ pub fn hotkey_label(spec: &str, style: HotkeyStyle) -> String {
         return String::new();
     };
     match parse_hotkey(spec) {
-        Ok(hotkey) => label_of(hotkey, style),
+        Ok(hotkey) => hotkey_label_of(hotkey, style),
         Err(_) => spec.to_owned(),
     }
 }
 
-/// The label of a parsed hotkey; see [`hotkey_label`].
-fn label_of(hotkey: HotKey, style: HotkeyStyle) -> String {
+/// The label of a parsed hotkey; see [`hotkey_label`]. Pure.
+pub fn hotkey_label_of(hotkey: HotKey, style: HotkeyStyle) -> String {
     let mods = hotkey.mods;
     let meta = mods.contains(Modifiers::META);
     let held = [

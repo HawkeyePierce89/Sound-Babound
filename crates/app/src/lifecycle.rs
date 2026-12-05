@@ -273,6 +273,7 @@ mod tests {
 
     use super::*;
     use crate::hotkey_capture::{CaptureEnd, CaptureTarget, HotkeyCapture};
+    use crate::sound_list::SoundId;
     use crate::window::audition::{AuditionSpawner, Auditions, RunningAudition};
 
     #[test]
@@ -492,7 +493,7 @@ mod tests {
         let mut window = FakeWindow::new(&killed);
         window
             .auditions
-            .play(3, OsStr::new("builtin:rimshot"))
+            .play(SoundId(3), OsStr::new("builtin:rimshot"))
             .unwrap();
         let _ = window.capture.request(CaptureTarget::StopAll);
         let ops = HideOps::new(OpenPlatform::MacOs);

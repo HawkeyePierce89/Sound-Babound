@@ -29,7 +29,7 @@ use crate::actions::{self, ActionMap, AudioControl, CaptureGate, Soundboard};
 use crate::config::{self, RawConfig};
 use crate::config_edit::{ConfigEdit, EntryTarget, edit_config};
 use crate::platform::{self, MicrophoneAccess};
-use crate::sound_list::{ListChange, SoundId};
+use crate::sound_list::{ListChange, SoundId, SoundList};
 
 /// One committed version of the config file.
 #[derive(Debug, Clone, PartialEq)]
@@ -427,6 +427,11 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     /// The board of the committed config.
     pub fn map(&self) -> &ActionMap {
         self.board.map()
+    }
+
+    /// The sound list of the committed config, in display order.
+    pub fn sound_list(&self) -> &SoundList {
+        self.board.list()
     }
 
     #[cfg(test)]
