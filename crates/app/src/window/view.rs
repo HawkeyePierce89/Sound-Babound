@@ -29,8 +29,8 @@ use std::time::Instant;
 use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
-    Align, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel, RichText,
-    ScrollArea, Slider, TextEdit, TextStyle, ThemePreference, Ui, Vec2,
+    Align, Atom, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel,
+    RichText, ScrollArea, Slider, TextEdit, TextStyle, ThemePreference, Ui, Vec2, Visuals,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -42,7 +42,7 @@ use crate::mic_report::ProbeResult;
 use crate::platform::{self, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
-use crate::tray::{IndicatorState, mic_indicator};
+use crate::tray::{Indicator, IndicatorState, mic_indicator};
 use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
@@ -74,6 +74,77 @@ const RELOAD_WIDTH: f32 = 72.0;
 /// The Play button's tooltip.
 const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
      never into the call.";
+
+/// The "Mic to call" box.
+const MIC_BOX_LABEL: &str = "Mic to call";
+
+/// The "Mic to call" box's tooltip.
+const MIC_BOX_TOOLTIP: &str = "Sends the sounds, and your microphone, into the call";
+
+/// The indicator chip's tooltip.
+const CHIP_TOOLTIP: &str = "Shows the full virtual mic report";
+
+/// The settings view's heading, also the header's switch to it.
+const SETTINGS: &str = "Settings";
+
+/// The settings switch's tooltip.
+const SETTINGS_TOOLTIP: &str = "Shows the settings; click again for the sound list";
+
+/// The report panel before its first result.
+const CHECKING: &str = "Checking…";
+
+/// The broken-config banner's text.
+const BROKEN_TEXT: &str =
+    "The config file could not be loaded. Nothing can be changed until it loads.";
+
+/// The banner's Reload button.
+const RELOAD: &str = "Reload";
+
+/// The message line's dismiss button.
+const DISMISS_MARK: &str = "×";
+
+/// The dismiss button's tooltip.
+const DISMISS: &str = "Dismiss";
+
+/// The "Add sound…" button.
+const ADD_SOUND: &str = "Add sound…";
+
+/// The "Add sound…" button's tooltip.
+const ADD_SOUND_TOOLTIP: &str = "Adds an audio file (WAV, FLAC, OGG or MP3) as a new sound";
+
+/// A row's Play button.
+const PLAY: &str = "Play";
+
+/// A row's Play button while it plays.
+const STOP: &str = "Stop";
+
+/// A row's remove button.
+const REMOVE_MARK: &str = "×";
+
+/// The remove button's tooltip.
+const REMOVE_TOOLTIP: &str = "Removes this sound from the list";
+
+/// The settings view's "Minimize to tray" box.
+const MINIMIZE_LABEL: &str = "Minimize to tray";
+
+/// The "Minimize to tray" box's tooltip.
+const MINIMIZE_TOOLTIP: &str =
+    "On: closing the window keeps the app running in the tray. Off: closing the window quits.";
+
+/// The label of the Stop all hotkey field.
+const STOP_ALL_LABEL: &str = "Stop all hotkey";
+
+/// The label of the master volume slider.
+const MASTER_VOLUME_LABEL: &str = "Master volume";
+
+/// A hotkey field until its capture is armed.
+const WAITING: &str = "Waiting…";
+
+/// A hotkey field while its capture is armed.
+const PRESS_A_KEY: &str = "Press a key…";
+
+/// A hotkey field without a binding.
+const NO_HOTKEY: &str = "None";
 
 /// What the view needs from the shell: the committed state and the calls
 /// that change it.
@@ -192,6 +263,9 @@ pub struct WindowView<S> {
     /// was enabled, so tests can click it.
     #[cfg(test)]
     last_mic_box: Option<(egui::Rect, bool)>,
+    /// Where the last frame drew the indicator chip.
+    #[cfg(test)]
+    last_chip: Option<egui::Rect>,
 }
 
 impl<S: AuditionSpawner> WindowView<S> {
@@ -211,6 +285,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_columns: None,
             #[cfg(test)]
             last_mic_box: None,
+            #[cfg(test)]
+            last_chip: None,
         }
     }
 
@@ -537,8 +613,11 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
     }
 
-    /// The title, the mic toggle, the indicator chip, the gear, the Wayland
-    /// notice and, when open, the full report.
+    /// The title, the mic toggle, the indicator chip, the settings switch,
+    /// the Wayland notice and, when open, the full report.
+    ///
+    /// The chip's status dot is painted as a circle, not drawn as a glyph:
+    /// the shipped fonts have no "●".
     ///
     /// The mic box is disabled while the config is broken, and while it is
     /// unticked and `toggle` refuses turning the mic on (the virtual device
@@ -559,8 +638,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             let mut on = enabled;
             let box_enabled = self.model.editable() && toggle.allowed;
             let mut mic_box = ui
-                .add_enabled(box_enabled, Checkbox::new(&mut on, "Mic to call"))
-                .on_hover_text("Sends the sounds, and your microphone, into the call");
+                .add_enabled(box_enabled, Checkbox::new(&mut on, MIC_BOX_LABEL))
+                .on_hover_text(MIC_BOX_TOOLTIP);
             if let Some(reason) = toggle.refusal {
                 mic_box = mic_box.on_disabled_hover_text(reason);
             }
@@ -573,19 +652,28 @@ impl<S: AuditionSpawner> WindowView<S> {
             {
                 intents.push(Intent::Edit(edit));
             }
-            let color = indicator_color(ui, indicator.state);
-            let chip = RichText::new(format!("● {}", indicator.text)).color(color);
-            if ui
-                .selectable_label(self.report.is_open(), chip)
-                .on_hover_text("Shows the full virtual mic report")
-                .clicked()
+            let color = indicator_color(ui.visuals(), indicator.state);
+            // The dot is a painted circle, not a glyph: no shipped font is
+            // needed for it.
+            let dot = Atom::paint(Vec2::splat(CHIP_DOT_SIZE), move |ui, args| {
+                ui.painter()
+                    .circle_filled(args.rect.center(), CHIP_DOT_SIZE / 2.0, color);
+            });
+            let text = RichText::new(chip_text(&indicator)).color(color);
+            let chip = ui
+                .add(Button::selectable(self.report.is_open(), (dot, text)))
+                .on_hover_text(CHIP_TOOLTIP);
+            #[cfg(test)]
             {
+                self.last_chip = Some(chip.rect);
+            }
+            if chip.clicked() {
                 intents.push(Intent::ToggleReport);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .selectable_label(self.page == Page::Settings, RichText::new("⚙").size(18.0))
-                    .on_hover_text("Settings")
+                    .selectable_label(self.page == Page::Settings, SETTINGS)
+                    .on_hover_text(SETTINGS_TOOLTIP)
                     .clicked()
                 {
                     intents.push(Intent::SwitchPage);
@@ -602,7 +690,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 ui.set_width(ui.available_width());
                 match self.report.text() {
                     ReportText::Checking => {
-                        ui.weak("Checking…");
+                        ui.weak(CHECKING);
                     }
                     ReportText::Report(report) => {
                         ui.monospace(report.text.trim_end());
@@ -622,10 +710,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             .stroke((1.0, error))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.colored_label(
-                    error,
-                    "The config file could not be loaded. Nothing can be changed until it loads.",
-                );
+                ui.colored_label(error, BROKEN_TEXT);
                 ui.label(banner.error);
                 ui.horizontal(|ui| {
                     // The path's start and its file name stay; the full
@@ -638,7 +723,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     if let Some(full) = elided.tooltip {
                         label.on_hover_text(full);
                     }
-                    if ui.button("Reload").clicked() {
+                    if ui.button(RELOAD).clicked() {
                         intents.push(Intent::Reload);
                     }
                 });
@@ -652,7 +737,11 @@ impl<S: AuditionSpawner> WindowView<S> {
             return;
         };
         ui.horizontal(|ui| {
-            if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+            if ui
+                .small_button(DISMISS_MARK)
+                .on_hover_text(DISMISS)
+                .clicked()
+            {
                 intents.push(Intent::DismissMessage);
             }
             ui.colored_label(ui.visuals().error_fg_color, message);
@@ -676,9 +765,9 @@ impl<S: AuditionSpawner> WindowView<S> {
                 if ui
                     .add_enabled(
                         self.model.editable() && !self.picker_open,
-                        Button::new("Add sound…"),
+                        Button::new(ADD_SOUND),
                     )
-                    .on_hover_text("Adds an audio file (WAV, FLAC, OGG or MP3) as a new sound")
+                    .on_hover_text(ADD_SOUND_TOOLTIP)
                     .clicked()
                 {
                     intents.push(Intent::AddSound);
@@ -712,7 +801,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             });
             cell(ui, columns.play, |ui| {
                 let playing = self.auditions.playing() == Some(row.id);
-                let button = Button::new(if playing { "Stop" } else { "Play" })
+                let button = Button::new(if playing { STOP } else { PLAY })
                     .min_size(Vec2::new(columns.play, 0.0));
                 let response = ui.add_enabled(row.playable.is_ok(), button);
                 let response = match &row.playable {
@@ -738,8 +827,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             cell(ui, columns.remove, |ui| {
                 if row.removable
                     && ui
-                        .add(Button::new("🗙").min_size(Vec2::new(columns.remove, 0.0)))
-                        .on_hover_text("Removes this sound from the list")
+                        .add(Button::new(REMOVE_MARK).min_size(Vec2::new(columns.remove, 0.0)))
+                        .on_hover_text(REMOVE_TOOLTIP)
                         .clicked()
                 {
                     intents.push(Intent::Remove(row.id));
@@ -758,14 +847,12 @@ impl<S: AuditionSpawner> WindowView<S> {
     fn settings(&self, ui: &mut Ui, intents: &mut Vec<Intent>) {
         let editable = self.model.editable();
         ui.spacing_mut().item_spacing.y = 10.0;
-        ui.heading("Settings");
+        ui.heading(SETTINGS);
 
         let mut minimize = self.model.minimize_to_tray();
         if ui
-            .add_enabled(editable, Checkbox::new(&mut minimize, "Minimize to tray"))
-            .on_hover_text(
-                "On: closing the window keeps the app running in the tray. Off: closing the window quits.",
-            )
+            .add_enabled(editable, Checkbox::new(&mut minimize, MINIMIZE_LABEL))
+            .on_hover_text(MINIMIZE_TOOLTIP)
             .changed()
             && let Some(edit) = self.model.set_minimize_to_tray(minimize)
         {
@@ -774,7 +861,7 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         let stop_all = self.model.stop_all();
         ui.horizontal(|ui| {
-            ui.label("Stop all hotkey");
+            ui.label(STOP_ALL_LABEL);
             if self.hotkey_field(
                 ui,
                 CaptureTarget::StopAll,
@@ -794,7 +881,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
 
         ui.horizontal(|ui| {
-            ui.label("Master volume");
+            ui.label(MASTER_VOLUME_LABEL);
             let mut gain = self.gain_draft.unwrap_or(self.model.master_gain());
             let response = ui
                 .add_enabled(
@@ -825,10 +912,10 @@ impl<S: AuditionSpawner> WindowView<S> {
         let state = self.capture.state();
         let text = match state {
             CaptureState::Requested { target: t, .. } if t == target => {
-                RichText::new("Waiting…").weak()
+                RichText::new(WAITING).weak()
             }
-            CaptureState::Armed { target: t } if t == target => RichText::new("Press a key…"),
-            _ if label.is_empty() => RichText::new("None").weak(),
+            CaptureState::Armed { target: t } if t == target => RichText::new(PRESS_A_KEY),
+            _ if label.is_empty() => RichText::new(NO_HOTKEY).weak(),
             _ => {
                 let font = TextStyle::Button.resolve(ui.style());
                 let inner = width - 2.0 * ui.spacing().button_padding.x;
@@ -876,9 +963,16 @@ pub fn setup_context(ctx: &egui::Context) {
     });
 }
 
-/// The indicator chip's color for `state`.
-fn indicator_color(ui: &Ui, state: IndicatorState) -> Color32 {
-    let visuals = ui.visuals();
+/// The diameter of the indicator chip's status dot, in points.
+const CHIP_DOT_SIZE: f32 = 9.0;
+
+/// The indicator chip's text, beside its painted dot. Pure.
+pub fn chip_text(indicator: &Indicator) -> &str {
+    &indicator.text
+}
+
+/// The indicator chip's color (its dot and its text) for `state`.
+fn indicator_color(visuals: &Visuals, state: IndicatorState) -> Color32 {
     match state {
         IndicatorState::Off => visuals.weak_text_color(),
         IndicatorState::Starting => visuals.warn_fg_color,
@@ -971,12 +1065,17 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use babound_engine::{BuildErrorKind, CaptureStatus};
+    use egui::FontFamily;
+
     use super::*;
     use crate::actions::Soundboard;
     use crate::config::{self, BUILTIN_SOUNDS};
     use crate::config_edit::EntryTarget;
     use crate::controller::{ConfigState, Revision};
+    use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
     use crate::hotkeys;
+    use crate::presence::MIC_ON_REFUSAL;
     use crate::sound_list::ListChange;
     use crate::window::audition::RunningAudition;
     use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
@@ -1046,6 +1145,8 @@ mod tests {
         probes: Vec<u64>,
         /// The virtual device's presence the view reads.
         presence: Presence,
+        /// The mic status the view reads.
+        status: MicStatus,
         /// What the next `edit` does: fail with this text, or commit this
         /// config text with this list change. `None`: commit nothing new.
         next_edit: Option<Result<(String, ListChange), String>>,
@@ -1068,6 +1169,7 @@ mod tests {
                 pickers: Vec::new(),
                 probes: Vec::new(),
                 presence: Presence::Present,
+                status: MicStatus::Off,
                 next_edit: None,
                 next_reload: None,
             }
@@ -1126,7 +1228,7 @@ mod tests {
         }
 
         fn mic_status(&self) -> MicStatus {
-            MicStatus::Off
+            self.status.clone()
         }
 
         fn presence(&self) -> Presence {
@@ -1619,5 +1721,287 @@ mod tests {
             "done"
         );
         assert_eq!(block_on(async { 7 }), 7);
+    }
+
+    /// Every indicator the chip can show: each live status with the mic on,
+    /// and the mic off.
+    fn every_indicator() -> Vec<Indicator> {
+        let active = |capture| MicStatus::Active {
+            device: "Cable".to_string(),
+            capture,
+        };
+        let mut statuses = vec![
+            MicStatus::Off,
+            MicStatus::Starting,
+            MicStatus::NotFound("Cable".to_string()),
+            MicStatus::Failed("boom".to_string()),
+            active(CaptureStatus::Running("Built-in".to_string())),
+            active(CaptureStatus::Starting),
+            active(CaptureStatus::Disabled),
+        ];
+        for kind in [
+            BuildErrorKind::NoDevice,
+            BuildErrorKind::DeviceNotFound,
+            BuildErrorKind::FeedbackExcluded,
+            BuildErrorKind::UnsupportedFormat,
+            BuildErrorKind::Backend,
+        ] {
+            statuses.push(active(CaptureStatus::Unavailable {
+                kind,
+                error: "boom".to_string(),
+            }));
+        }
+        let mut indicators: Vec<Indicator> = statuses
+            .iter()
+            .map(|status| mic_indicator(true, status))
+            .collect();
+        indicators.push(mic_indicator(false, &MicStatus::Off));
+        indicators
+    }
+
+    #[test]
+    fn every_indicator_state_has_a_chip_text_without_a_glyph_dot() {
+        let indicators = every_indicator();
+        for state in [
+            IndicatorState::Off,
+            IndicatorState::Starting,
+            IndicatorState::On,
+            IndicatorState::Problem,
+        ] {
+            assert!(
+                indicators.iter().any(|indicator| indicator.state == state),
+                "no indicator in {state:?}"
+            );
+        }
+        for indicator in &indicators {
+            let text = chip_text(indicator);
+            assert_eq!(text, indicator.text);
+            assert!(!text.contains('●'), "{text:?} draws the dot as a glyph");
+        }
+    }
+
+    /// Every hotkey label the window can show, in both styles: each key
+    /// `key_label` names specially (and a few plain ones) under every
+    /// modifier.
+    fn every_hotkey_label() -> Vec<String> {
+        use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+        let codes = [
+            Code::Digit1,
+            Code::KeyA,
+            Code::F1,
+            Code::F12,
+            Code::Numpad0,
+            Code::Insert,
+            Code::Minus,
+            Code::Equal,
+            Code::BracketLeft,
+            Code::BracketRight,
+            Code::Backslash,
+            Code::Semicolon,
+            Code::Quote,
+            Code::Backquote,
+            Code::Comma,
+            Code::Period,
+            Code::Slash,
+            Code::Space,
+            Code::ArrowUp,
+            Code::ArrowDown,
+            Code::ArrowLeft,
+            Code::ArrowRight,
+            Code::Enter,
+            Code::Tab,
+            Code::Backspace,
+            Code::Delete,
+            Code::Escape,
+            Code::Home,
+            Code::End,
+            Code::PageUp,
+            Code::PageDown,
+        ];
+        let mods = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT | Modifiers::META;
+        let styles = [
+            HotkeyStyle::Symbols,
+            HotkeyStyle::Text { meta: "Win" },
+            HotkeyStyle::Text { meta: "Super" },
+        ];
+        let mut labels = Vec::new();
+        for style in styles {
+            for code in codes {
+                labels.push(hotkey_label_of(HotKey::new(Some(mods), code), style));
+            }
+            labels.push(hotkey_label("CmdOrCtrl+Shift+1", style));
+        }
+        labels
+    }
+
+    /// Every fixed string the window renders, with the font family it is
+    /// rendered in. Add each new fixed text here.
+    fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
+        let proportional = [
+            TITLE,
+            MIC_BOX_LABEL,
+            MIC_BOX_TOOLTIP,
+            MIC_ON_REFUSAL,
+            CHIP_TOOLTIP,
+            SETTINGS_TOOLTIP,
+            SETTINGS,
+            CHECKING,
+            WAYLAND_NOTICE,
+            BROKEN_TEXT,
+            RELOAD,
+            DISMISS_MARK,
+            DISMISS,
+            ADD_SOUND,
+            ADD_SOUND_TOOLTIP,
+            PLAY,
+            STOP,
+            PLAY_TOOLTIP,
+            REMOVE_MARK,
+            REMOVE_TOOLTIP,
+            REFUSED_TEXT,
+            MINIMIZE_LABEL,
+            MINIMIZE_TOOLTIP,
+            STOP_ALL_LABEL,
+            MASTER_VOLUME_LABEL,
+            GAIN_TOOLTIP,
+            HOTKEY_TOOLTIP,
+            WAITING,
+            PRESS_A_KEY,
+            NO_HOTKEY,
+        ];
+        let mut strings: Vec<(String, FontFamily)> = proportional
+            .iter()
+            .map(|text| (text.to_string(), FontFamily::Proportional))
+            .collect();
+        for indicator in every_indicator() {
+            strings.push((chip_text(&indicator).to_owned(), FontFamily::Proportional));
+        }
+        for label in every_hotkey_label() {
+            strings.push((label, FontFamily::Proportional));
+        }
+        strings
+    }
+
+    /// The fonts `setup_context` leaves installed (the ones the app ships,
+    /// with no font provider, as the painter sets them) cover every
+    /// character of every fixed UI string in the family it is rendered in.
+    #[test]
+    fn the_shipped_fonts_cover_every_fixed_ui_string() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        ctx.set_font_providers(Vec::new());
+        // The fonts exist only after the first pass.
+        ctx.run_ui(input(Vec::new()), |_| {})
+            .drop_without_applying_deltas();
+        let mut missing = Vec::new();
+        for (text, family) in fixed_ui_strings() {
+            let font = FontId::new(14.0, family.clone());
+            let uncovered: String = ctx.fonts_mut(|fonts| {
+                text.chars()
+                    .filter(|c| !c.is_whitespace() && !fonts.has_glyph(&font, *c))
+                    .collect()
+            });
+            if !uncovered.is_empty() {
+                missing.push(format!("{text:?} ({family:?}) lacks {uncovered:?}"));
+            }
+        }
+        assert!(missing.is_empty(), "uncovered:\n{}", missing.join("\n"));
+        // The test really checks: the old glyph dot is not covered.
+        let font = FontId::proportional(14.0);
+        assert!(!ctx.fonts_mut(|fonts| fonts.has_glyph(&font, '●')));
+    }
+
+    /// Every circle in `shape`, flattened.
+    fn circles(shape: &egui::Shape, found: &mut Vec<egui::epaint::CircleShape>) {
+        match shape {
+            egui::Shape::Circle(circle) => found.push(*circle),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    circles(shape, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The chip paints its dot as a filled circle in the indicator's color,
+    /// at the chip's left, for every state.
+    #[test]
+    fn the_chip_paints_its_dot_as_a_circle_in_the_indicator_color() {
+        let cases = [
+            (false, MicStatus::Off, IndicatorState::Off),
+            (true, MicStatus::Starting, IndicatorState::Starting),
+            (
+                true,
+                MicStatus::Active {
+                    device: "Cable".to_string(),
+                    capture: CaptureStatus::Running("Built-in".to_string()),
+                },
+                IndicatorState::On,
+            ),
+            (
+                true,
+                MicStatus::NotFound("Cable".to_string()),
+                IndicatorState::Problem,
+            ),
+        ];
+        for (enabled, status, state) in cases {
+            let text = if enabled {
+                "[mic]\nenabled = true\n"
+            } else {
+                "[mic]\nenabled = false\n"
+            };
+            let ctx = egui::Context::default();
+            setup_context(&ctx);
+            let mut host = FakeHost::of(text);
+            host.status = status;
+            let mut view = view(&host);
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            let mut output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+
+            let chip = view.last_chip.expect("the chip was drawn");
+            let color = indicator_color(&ctx.global_style().visuals, state);
+            let mut found = Vec::new();
+            for clipped in &shapes {
+                circles(&clipped.shape, &mut found);
+            }
+            let dot = found
+                .iter()
+                .find(|circle| circle.fill == color && chip.contains(circle.center))
+                .unwrap_or_else(|| panic!("no {state:?} dot in the chip"));
+            assert!((dot.radius - CHIP_DOT_SIZE / 2.0).abs() < 0.01);
+            assert!(dot.center.x < chip.center().x, "the dot is at the left");
+        }
+    }
+
+    /// The chip is one clickable response that toggles the report panel,
+    /// shown selected while it is open.
+    #[test]
+    fn clicking_the_chip_toggles_the_report() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        for open in [true, false] {
+            let pos = view.last_chip.expect("the chip was drawn").center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(
+                &ctx,
+                &mut view,
+                &mut host,
+                vec![Event::PointerMoved(pos), button(true)],
+            );
+            frame(&ctx, &mut view, &mut host, vec![button(false)]);
+            assert_eq!(view.report.is_open(), open);
+        }
+        assert_eq!(host.probes.len(), 1, "opening asks for one probe");
     }
 }

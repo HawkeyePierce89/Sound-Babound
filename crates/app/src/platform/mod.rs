@@ -176,8 +176,9 @@ pub enum HotkeyKeys {
 /// How the window spells a hotkey (see `hotkey_capture::hotkey_label`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyStyle {
-    /// macOS: the modifier symbols in `⌃⌥⇧⌘` order, then the key, with no
-    /// separator (`⇧⌘1`).
+    /// macOS: the Mac modifier names in the menu order (`⌃⌥⇧⌘`), joined
+    /// by `+` (`Shift+Cmd+1`). Spelled out, since the window's fonts have no
+    /// modifier symbols.
     #[allow(dead_code)] // Only macOS returns it.
     Symbols,
     /// Elsewhere: names joined by `+` (`Ctrl+Shift+1`); `meta` is the

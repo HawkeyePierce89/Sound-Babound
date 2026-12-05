@@ -239,8 +239,13 @@ impl HotkeyCapture {
 
 /// Spells the config hotkey `spec` for the window. Pure.
 ///
-/// - [`HotkeyStyle::Symbols`]: the modifiers as `⌃⌥⇧⌘` (in that order, the
-///   macOS menu order), then the key, e.g. `⇧⌘1`;
+/// The modifiers come in the macOS menu order (Control, Option, Shift,
+/// Command), then the key, joined by `+`:
+///
+/// - [`HotkeyStyle::Symbols`]: the Mac names, e.g. `Shift+Cmd+1` or
+///   `Ctrl+Opt+Up`. They are spelled out, not drawn as `⌃⌥⇧⌘`, because no
+///   font the window ships has those symbols (nor the key symbols such as
+///   `↩`), and egui would draw them as boxes;
 /// - [`HotkeyStyle::Text`]: `Ctrl+Alt+Shift+<meta>+Key`, e.g.
 ///   `Ctrl+Shift+1`, with the Cmd/Super modifier under the platform's name.
 ///
@@ -259,41 +264,30 @@ pub fn hotkey_label(spec: &str, style: HotkeyStyle) -> String {
 
 /// The label of a parsed hotkey; see [`hotkey_label`]. Pure.
 pub fn hotkey_label_of(hotkey: HotKey, style: HotkeyStyle) -> String {
+    let (alt, meta) = match style {
+        HotkeyStyle::Symbols => ("Opt", "Cmd"),
+        HotkeyStyle::Text { meta } => ("Alt", meta),
+    };
     let mods = hotkey.mods;
-    let meta = mods.contains(Modifiers::META);
     let held = [
-        (mods.contains(Modifiers::CONTROL), "⌃", "Ctrl"),
-        (mods.contains(Modifiers::ALT), "⌥", "Alt"),
-        (mods.contains(Modifiers::SHIFT), "⇧", "Shift"),
-        (meta, "⌘", ""),
+        (Modifiers::CONTROL, "Ctrl"),
+        (Modifiers::ALT, alt),
+        (Modifiers::SHIFT, "Shift"),
+        (Modifiers::META, meta),
     ];
-    match style {
-        HotkeyStyle::Symbols => {
-            let mut label: String = held
-                .iter()
-                .filter(|(on, _, _)| *on)
-                .map(|(_, symbol, _)| *symbol)
-                .collect();
-            label.push_str(&key_label(hotkey.key, true));
-            label
-        }
-        HotkeyStyle::Text { meta: meta_name } => {
-            let mut parts: Vec<String> = held
-                .iter()
-                .filter(|(on, _, _)| *on)
-                .map(|(_, _, name)| if name.is_empty() { meta_name } else { name })
-                .map(str::to_owned)
-                .collect();
-            parts.push(key_label(hotkey.key, false));
-            parts.join("+")
-        }
-    }
+    let mut parts: Vec<String> = held
+        .iter()
+        .filter(|(modifier, _)| mods.contains(*modifier))
+        .map(|(_, name)| (*name).to_owned())
+        .collect();
+    parts.push(key_label(hotkey.key));
+    parts.join("+")
 }
 
-/// The key part of a label: letters and digits bare, punctuation as its
-/// character, a few keys as their macOS symbols in the symbol style, and
-/// every other key under its code name.
-fn key_label(key: Code, symbols: bool) -> String {
+/// A key's label: the digit or letter alone, punctuation as its character,
+/// `Num<d>` for a keypad digit, `Esc`, otherwise the key's name. Every
+/// character is one the window's shipped fonts have.
+fn key_label(key: Code) -> String {
     let fixed = match key {
         Code::Minus => "-",
         Code::Equal => "=",
@@ -307,23 +301,10 @@ fn key_label(key: Code, symbols: bool) -> String {
         Code::Period => ".",
         Code::Slash => "/",
         Code::Space => "Space",
-        Code::ArrowUp if symbols => "↑",
-        Code::ArrowDown if symbols => "↓",
-        Code::ArrowLeft if symbols => "←",
-        Code::ArrowRight if symbols => "→",
         Code::ArrowUp => "Up",
         Code::ArrowDown => "Down",
         Code::ArrowLeft => "Left",
         Code::ArrowRight => "Right",
-        Code::Enter if symbols => "↩",
-        Code::Tab if symbols => "⇥",
-        Code::Backspace if symbols => "⌫",
-        Code::Delete if symbols => "⌦",
-        Code::Escape if symbols => "⎋",
-        Code::Home if symbols => "↖",
-        Code::End if symbols => "↘",
-        Code::PageUp if symbols => "⇞",
-        Code::PageDown if symbols => "⇟",
         Code::Escape => "Esc",
         _ => "",
     };
@@ -571,13 +552,18 @@ mod tests {
     // --- Labels --------------------------------------------------------------
 
     #[test]
-    fn labels_in_the_symbol_style_follow_the_macos_order() {
-        assert_eq!(hotkey_label("Cmd+Shift+1", SYMBOLS), "⇧⌘1");
-        assert_eq!(hotkey_label("Shift+Cmd+Alt+Ctrl+A", SYMBOLS), "⌃⌥⇧⌘A");
-        assert_eq!(hotkey_label("Ctrl+Opt+Up", SYMBOLS), "⌃⌥↑");
-        assert_eq!(hotkey_label("Cmd+Enter", SYMBOLS), "⌘↩");
+    fn labels_in_the_symbol_style_spell_the_mac_names_in_the_menu_order() {
+        assert_eq!(hotkey_label("Cmd+Shift+1", SYMBOLS), "Shift+Cmd+1");
+        assert_eq!(
+            hotkey_label("Shift+Cmd+Alt+Ctrl+A", SYMBOLS),
+            "Ctrl+Opt+Shift+Cmd+A"
+        );
+        assert_eq!(hotkey_label("Ctrl+Opt+Up", SYMBOLS), "Ctrl+Opt+Up");
+        assert_eq!(hotkey_label("Cmd+Enter", SYMBOLS), "Cmd+Enter");
+        assert_eq!(hotkey_label("Cmd+Escape", SYMBOLS), "Cmd+Esc");
+        assert_eq!(hotkey_label("Cmd+Backspace", SYMBOLS), "Cmd+Backspace");
         assert_eq!(hotkey_label("F5", SYMBOLS), "F5");
-        assert_eq!(hotkey_label("Cmd+BracketLeft", SYMBOLS), "⌘[");
+        assert_eq!(hotkey_label("Cmd+BracketLeft", SYMBOLS), "Cmd+[");
     }
 
     #[test]
@@ -613,7 +599,7 @@ mod tests {
         }
         assert_eq!(
             hotkey_label_of(parse_hotkey("Ctrl+Alt+Shift+Super+F5").unwrap(), SYMBOLS),
-            "⌃⌥⇧⌘F5"
+            "Ctrl+Opt+Shift+Cmd+F5"
         );
     }
 
@@ -625,9 +611,9 @@ mod tests {
             .mods
             .contains(Modifiers::META);
         let expected = if as_cmd {
-            ("Shift+Win+1", "⇧⌘1")
+            ("Shift+Win+1", "Shift+Cmd+1")
         } else {
-            ("Ctrl+Shift+1", "⌃⇧1")
+            ("Ctrl+Shift+1", "Ctrl+Shift+1")
         };
         assert_eq!(hotkey_label("CmdOrCtrl+Shift+1", WINDOWS), expected.0);
         assert_eq!(hotkey_label("CmdOrCtrl+Shift+1", SYMBOLS), expected.1);

@@ -122,15 +122,15 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 **Files:**
 - Modify: `crates/app/src/window/view.rs`
 
-- [ ] Paint the chip's status dot as a filled circle in the indicator color, drawn through the painter in space reserved at the left of the chip.
+- [x] Paint the chip's status dot as a filled circle in the indicator color, drawn through the painter in space reserved at the left of the chip.
   - The chip keeps one clickable response that behaves like `selectable_label`: the same selected look, the same hover text, and `Intent::ToggleReport` on click.
   - The chip text comes from a pure `chip_text(&Indicator)` and contains no "●".
-- [ ] Add a headless test that checks glyph coverage with the fonts `setup_context` leaves installed (the fonts the app ships).
+- [x] Add a headless test that checks glyph coverage with the fonts `setup_context` leaves installed (the fonts the app ships).
   - It checks every fixed UI string against the font family it is rendered with: the title, "Mic to call", the gear, `WAYLAND_NOTICE`, `REFUSED_TEXT`, the settings labels, `chip_text` for every `IndicatorState`, the hotkey labels in both `HotkeyStyle`s (the symbols `⌃⌥⇧⌘` and the text style), and the new block and install texts added in Tasks 4 and 8.
   - The strings are listed in one test-only table of `(text, family)`.
   - This task fixes any string the test finds uncovered, by rendering it with a family that has the glyph or by a text fallback.
   - The test fails if "●" returns to the chip's text.
-- [ ] Run the project test suite; it must pass before Task 4.
+- [x] Run the project test suite; it must pass before Task 4.
 
 ### Task 4: The missing-device block (every OS) and the Windows texts
 
