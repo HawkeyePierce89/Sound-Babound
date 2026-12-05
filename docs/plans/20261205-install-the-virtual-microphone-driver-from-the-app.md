@@ -320,18 +320,20 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 - Create: `crates/app/src/install/note.rs`
 - Modify: `crates/app/src/app.rs`, `crates/app/src/paths.rs`, `crates/app/src/window/view.rs`, `crates/app/src/window/device_block.rs`, `crates/app/src/platform/mod.rs`
 
-- [ ] `note.rs`: the persisted note state `NoteState { None, Pending, Dismissed }`. It is kept in a small `ui-state` file next to the config (`paths::ui_state_file()`), read at start and written atomically (a temp file, then a rename).
+- [x] `note.rs`: the persisted note state `NoteState { None, Pending, Dismissed }`. It is kept in a small `ui-state` file next to the config (`paths::ui_state_file()`), read at start and written atomically (a temp file, then a rename).
   - `ArmNote` writes `Pending`; dismissal writes `Dismissed`.
   - The note shows while the state is `Pending` and the device is `Present`. A device that was already present at startup with no `Pending` state shows nothing.
-- [ ] Platform: `platform::installer_os() -> Option<Box<dyn InstallerOs>>`. Windows returns the Task 9 implementation (a stub until then); the non-Windows fallback in `mod.rs` returns `None`.
-- [ ] Shell:
+- [x] Platform: `platform::installer_os() -> Option<Box<dyn InstallerOs>>`. Windows returns the Task 9 implementation (a stub until then); the non-Windows fallback in `mod.rs` returns `None`.
+  - Done as: the Windows stub returns `None` until Task 9; an attempt then fails before extracting anything ("the one-click install is not available on this system").
+- [x] Shell:
   - Add `UserEvent::Install(InstallEvent)`.
   - The `Shell` owns the `InstallFlow`, so hiding the window cancels nothing and reopening it shows the install's state. It runs `cleanup_leftovers` at start and starts the runner on `start`.
   - It forwards presence changes and committed config changes (edits, tray toggles, reloads) to the flow.
   - It carries out `EnableMic` through `Controller::edit(SetMicEnabled(true))` and reports the result back with `enable_result`.
   - It sets the tracker's fast mode and adds the flow's deadline to `about_to_wait`.
   - The shutdown does not wait for the installer: the runner thread is detached.
-- [ ] View: `WindowHost` gains `install_state()`, `start_install()`, `note()` and `dismiss_note()`.
+  - Done as: `sync_presence_target` became `sync_committed_mic`, which also calls `InstallFlow::config_changed`. Presence changes reach the flow in `presence_changed`; `about_to_wait` runs `tick_install` and adds `next_due`. After `EnableMic` the shell marks the view stale and `App::sync_view` refreshes the model. The pure texts (`install_lines`, `activity`, `PostInstallNote`, `NOTE_TEXT`, `enable_failed_text`) live in `device_block.rs`; `InstallFlow::view()` gives the `InstallView` (state plus whether an attempt runs).
+- [x] View: `WindowHost` gains `install_state()`, `start_install()`, `note()` and `dismiss_note()`.
   - The block shows the install states:
     - preparing;
     - "waiting for Windows approval", with a note that Windows may also ask whether to install the device software;
@@ -342,7 +344,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
     - "an installation is already running".
   - The button is disabled while an attempt runs.
   - Once the device is present, the note says "VB-CABLE is installed. In your call app, choose \"CABLE Output\" as the microphone." and has a Dismiss button. A failed auto-enable shows as its own line under it.
-- [ ] Tests:
+- [x] Tests:
   - `note.rs`: the state persists across a reload, dismissal is remembered, and no note shows without `Pending`.
   - Headless view tests with the fake host:
     - every install state is drawn;
@@ -350,7 +352,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
     - Dismiss calls `dismiss_note`, and the note is gone in the next frame;
     - a failed enable is shown separately.
   - The new texts join the coverage table.
-- [ ] Run the project test suite; it must pass before Task 9.
+- [x] Run the project test suite; it must pass before Task 9.
 
 ### Task 9: The Windows OS calls (type-checked only)
 

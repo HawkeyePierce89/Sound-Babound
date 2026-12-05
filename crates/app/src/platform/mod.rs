@@ -42,7 +42,7 @@ pub use windows::{
     virtual_mic_hint, virtual_mic_not_found,
 };
 #[cfg(target_os = "windows")]
-pub use windows::{one_click_install_supported, virtual_device_setup};
+pub use windows::{installer_os, one_click_install_supported, virtual_device_setup};
 
 /// Whether the app looks up the virtual device the user installs: everywhere
 /// but Linux, where the app creates its own.
@@ -74,6 +74,13 @@ pub fn virtual_device_setup() -> DeviceSetup {
 #[cfg(not(target_os = "windows"))]
 pub fn one_click_install_supported() -> bool {
     false
+}
+
+/// Only Windows installs the virtual device itself, so there are no install
+/// OS calls elsewhere.
+#[cfg(not(target_os = "windows"))]
+pub fn installer_os() -> Option<Box<dyn crate::install::InstallerOs>> {
+    None
 }
 
 /// The activation token a launch forwards to the running instance: only

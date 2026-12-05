@@ -39,6 +39,7 @@ use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
 use crate::install;
+use crate::install::flow::InstallView;
 use crate::mic_report::ProbeResult;
 use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
@@ -46,7 +47,8 @@ use crate::sound_list::SoundId;
 use crate::tray::{Indicator, IndicatorState, mic_indicator};
 use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
 use crate::window::device_block::{
-    self, BlockView, DOWNLOAD_LINK_TEXT, INSTALL_BUTTON, InstallActivity, Line, Offer, VB_CABLE_URL,
+    self, BlockView, DOWNLOAD_LINK_TEXT, INSTALL_BUTTON, Line, NOTE_TEXT, Offer, PostInstallNote,
+    VB_CABLE_URL,
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
@@ -179,6 +181,14 @@ pub trait WindowHost {
     fn request_probe(&mut self, id: u64);
     /// Opens `url` in the browser (the missing-device block's links).
     fn open_url(&mut self, url: &str);
+    /// Where the VB-CABLE install from the window stands.
+    fn install_state(&self) -> InstallView;
+    /// The install button: starts an attempt (refused while one runs).
+    fn start_install(&mut self);
+    /// The post-install note, while it shows.
+    fn note(&self) -> Option<PostInstallNote>;
+    /// Dismisses the post-install note for good.
+    fn dismiss_note(&mut self);
 }
 
 /// What the view takes from the platform.
@@ -254,9 +264,10 @@ enum Intent {
     DismissMessage,
     /// A link of the missing-device block.
     OpenUrl(&'static str),
-    /// The missing-device block's install button. The install flow is not
-    /// wired into the window yet, so it does nothing.
+    /// The missing-device block's install button.
     StartInstall,
+    /// The post-install note's Dismiss button.
+    DismissNote,
 }
 
 /// The main window's view state; see the module docs.
@@ -290,11 +301,18 @@ pub struct WindowView<S> {
     #[cfg(test)]
     last_block: Option<BlockView>,
     /// Where the last frame drew the block's links, with their urls, and
-    /// its install button.
+    /// its install button, with whether it was enabled.
     #[cfg(test)]
     last_block_links: Vec<(&'static str, egui::Rect)>,
     #[cfg(test)]
-    last_install_button: Option<egui::Rect>,
+    last_install_button: Option<(egui::Rect, bool)>,
+    /// The install's lines the last frame drew in the block.
+    #[cfg(test)]
+    last_install_lines: Vec<String>,
+    /// The post-install note's lines the last frame drew, with its Dismiss
+    /// button.
+    #[cfg(test)]
+    last_note: Option<(Vec<String>, egui::Rect)>,
 }
 
 impl<S: AuditionSpawner> WindowView<S> {
@@ -322,6 +340,10 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_block_links: Vec::new(),
             #[cfg(test)]
             last_install_button: None,
+            #[cfg(test)]
+            last_install_lines: Vec::new(),
+            #[cfg(test)]
+            last_note: None,
         }
     }
 
@@ -462,13 +484,15 @@ impl<S: AuditionSpawner> WindowView<S> {
         let status = host.mic_status();
         let presence = host.presence();
         let toggle = self.model.mic_toggle(presence);
+        let install = host.install_state();
         let block = device_block::block(
             &host.snapshot().map.mic().target(),
             presence,
             self.platform.setup,
             self.platform.offer,
-            InstallActivity::Idle,
+            device_block::activity(&install.state),
         );
+        let note = host.note();
         Panel::top("header")
             .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| self.header(ui, &status, toggle, &mut intents));
@@ -481,7 +505,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| {
                 self.banner(ui, &mut intents);
-                self.device_block(ui, block, &mut intents);
+                self.device_block(ui, block, &install, &mut intents);
+                self.install_note(ui, note, &mut intents);
                 match self.page {
                     Page::List => self.list(ui, &mut intents),
                     Page::Settings => self.settings(ui, &mut intents),
@@ -571,7 +596,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             }
             Intent::DismissMessage => self.message = None,
             Intent::OpenUrl(url) => host.open_url(url),
-            Intent::StartInstall => {}
+            Intent::StartInstall => host.start_install(),
+            Intent::DismissNote => host.dismiss_note(),
         }
     }
 
@@ -778,13 +804,21 @@ impl<S: AuditionSpawner> WindowView<S> {
     }
 
     /// The missing-device block, above the list and the settings page: what
-    /// is missing and why, and the platform's way to get it.
-    fn device_block(&mut self, ui: &mut Ui, block: Option<BlockView>, intents: &mut Vec<Intent>) {
+    /// is missing and why, and the platform's way to get it, with where an
+    /// install from the window stands above its button.
+    fn device_block(
+        &mut self,
+        ui: &mut Ui,
+        block: Option<BlockView>,
+        install: &InstallView,
+        intents: &mut Vec<Intent>,
+    ) {
         #[cfg(test)]
         {
             self.last_block = None;
             self.last_block_links.clear();
             self.last_install_button = None;
+            self.last_install_lines.clear();
         }
         let Some(block) = block else {
             return;
@@ -819,10 +853,21 @@ impl<S: AuditionSpawner> WindowView<S> {
             }
             match block.offer() {
                 Some(Offer::Button) => {
-                    let response = ui.button(INSTALL_BUTTON);
+                    let lines = device_block::install_lines(install);
+                    for line in &lines.lines {
+                        if line.problem {
+                            ui.colored_label(ui.visuals().error_fg_color, &line.text);
+                        } else {
+                            ui.label(&line.text);
+                        }
+                        #[cfg(test)]
+                        self.last_install_lines.push(line.text.clone());
+                    }
+                    let response =
+                        ui.add_enabled(lines.button_enabled, Button::new(INSTALL_BUTTON));
                     #[cfg(test)]
                     {
-                        self.last_install_button = Some(response.rect);
+                        self.last_install_button = Some((response.rect, lines.button_enabled));
                     }
                     if response.clicked() {
                         intents.push(Intent::StartInstall);
@@ -837,6 +882,46 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 }
                 None => {}
+            }
+        });
+        ui.add_space(COLUMN_GAP);
+    }
+
+    /// The post-install note: how to use the installed device, with a
+    /// Dismiss button, and a failed auto-enable on its own line under it.
+    fn install_note(
+        &mut self,
+        ui: &mut Ui,
+        note: Option<PostInstallNote>,
+        intents: &mut Vec<Intent>,
+    ) {
+        #[cfg(test)]
+        {
+            self.last_note = None;
+        }
+        let Some(note) = note else {
+            return;
+        };
+        Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(NOTE_TEXT);
+            let failed = note
+                .enable_error
+                .as_deref()
+                .map(device_block::enable_failed_text);
+            if let Some(text) = &failed {
+                ui.colored_label(ui.visuals().error_fg_color, text);
+            }
+            let response = ui.button(DISMISS);
+            #[cfg(test)]
+            {
+                let lines = std::iter::once(NOTE_TEXT.to_owned())
+                    .chain(failed)
+                    .collect();
+                self.last_note = Some((lines, response.rect));
+            }
+            if response.clicked() {
+                intents.push(Intent::DismissNote);
             }
         });
         ui.add_space(COLUMN_GAP);
@@ -1186,9 +1271,11 @@ mod tests {
     use crate::controller::{ConfigState, Revision};
     use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
     use crate::hotkeys;
+    use crate::install::flow::{InstallState, OfferNote};
     use crate::presence::MIC_ON_REFUSAL;
     use crate::sound_list::ListChange;
     use crate::window::audition::RunningAudition;
+    use crate::window::device_block::InstallActivity;
     use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
     use crate::window::layout::{DEFAULT_SIZE, list_width};
 
@@ -1260,6 +1347,14 @@ mod tests {
         presence: Presence,
         /// The mic status the view reads.
         status: MicStatus,
+        /// The install the view reads.
+        install: InstallView,
+        /// How many times the view started an install.
+        installs: usize,
+        /// The post-install note the view reads; `dismiss_note` clears it.
+        note: Option<PostInstallNote>,
+        /// How many times the view dismissed the note.
+        dismissals: usize,
         /// What the next `edit` does: fail with this text, or commit this
         /// config text with this list change. `None`: commit nothing new.
         next_edit: Option<Result<(String, ListChange), String>>,
@@ -1284,6 +1379,10 @@ mod tests {
                 urls: Vec::new(),
                 presence: Presence::Present,
                 status: MicStatus::Off,
+                install: InstallView::default(),
+                installs: 0,
+                note: None,
+                dismissals: 0,
                 next_edit: None,
                 next_reload: None,
             }
@@ -1359,6 +1458,23 @@ mod tests {
 
         fn open_url(&mut self, url: &str) {
             self.urls.push(url.to_string());
+        }
+
+        fn install_state(&self) -> InstallView {
+            self.install.clone()
+        }
+
+        fn start_install(&mut self) {
+            self.installs += 1;
+        }
+
+        fn note(&self) -> Option<PostInstallNote> {
+            self.note.clone()
+        }
+
+        fn dismiss_note(&mut self) {
+            self.dismissals += 1;
+            self.note = None;
         }
     }
 
@@ -1994,6 +2110,7 @@ mod tests {
             NO_HOTKEY,
             INSTALL_BUTTON,
             DOWNLOAD_LINK_TEXT,
+            NOTE_TEXT,
         ];
         let mut strings: Vec<(String, FontFamily)> = proportional
             .iter()
@@ -2005,6 +2122,20 @@ mod tests {
         for label in every_hotkey_label() {
             strings.push((label, FontFamily::Proportional));
         }
+        for state in every_install_state() {
+            for line in device_block::install_lines(&InstallView {
+                state,
+                running: false,
+            })
+            .lines
+            {
+                strings.push((line.text, FontFamily::Proportional));
+            }
+        }
+        strings.push((
+            device_block::enable_failed_text("the config is read-only"),
+            FontFamily::Proportional,
+        ));
         for block in every_block() {
             for line in block.lines() {
                 match line {
@@ -2018,6 +2149,29 @@ mod tests {
             }
         }
         strings
+    }
+
+    /// Every state of the install flow (a failure with a sample reason).
+    fn every_install_state() -> Vec<InstallState> {
+        vec![
+            InstallState::Offer {
+                note: OfferNote::None,
+            },
+            InstallState::Offer {
+                note: OfferNote::Failed("VB-CABLE setup exited with code 1".to_owned()),
+            },
+            InstallState::Offer {
+                note: OfferNote::AlreadyRunning,
+            },
+            InstallState::Preparing,
+            InstallState::AwaitingApproval,
+            InstallState::Installing,
+            InstallState::WaitingForDevice {
+                until: Instant::now(),
+            },
+            InstallState::Installed { enable: None },
+            InstallState::RestartNeeded,
+        ]
     }
 
     /// Every variant of the missing-device block, with this platform's hint.
@@ -2100,7 +2254,10 @@ mod tests {
         let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, PLATFORM);
         let block = view.last_block.clone().expect("the block was drawn");
         assert_eq!(block.offer(), Some(Offer::Button));
-        assert!(view.last_install_button.is_some());
+        assert_eq!(
+            view.last_install_button.map(|(_, enabled)| enabled),
+            Some(true)
+        );
         // The vendor link in the text.
         assert_eq!(view.last_block_links.len(), 1);
         assert_eq!(view.last_block_links[0].0, VB_CABLE_URL);
@@ -2160,6 +2317,129 @@ mod tests {
         assert!(matches!(block, BlockView::Custom { .. }));
         assert!(view.last_block_links.is_empty());
         assert_eq!(view.last_install_button, None);
+    }
+
+    /// The default config's view with `install` and the device `presence`,
+    /// two frames drawn.
+    fn install_view(
+        install: InstallView,
+        presence: Presence,
+    ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.presence = presence;
+        host.install = install;
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        (ctx, view, host)
+    }
+
+    #[test]
+    fn every_install_state_is_drawn_in_the_block() {
+        for state in every_install_state() {
+            if matches!(state, InstallState::Installed { .. }) {
+                continue;
+            }
+            let running = device_block::activity(&state) == InstallActivity::Running;
+            let install = InstallView {
+                state: state.clone(),
+                running,
+            };
+            // A running install shows the block even before the device's
+            // presence is known.
+            let presence = if running {
+                Presence::Unknown
+            } else {
+                Presence::Absent
+            };
+            let (_ctx, view, _host) = install_view(install.clone(), presence);
+            assert!(view.last_block.is_some(), "{state:?}");
+            let expected: Vec<String> = device_block::install_lines(&install)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect();
+            assert_eq!(view.last_install_lines, expected, "{state:?}");
+            assert_eq!(
+                view.last_install_button.map(|(_, enabled)| enabled),
+                Some(!running),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_install_button_starts_an_install() {
+        let (ctx, mut view, mut host) = install_view(InstallView::default(), Presence::Absent);
+        let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+        assert!(enabled);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.installs, 1);
+        assert!(host.edits.is_empty());
+    }
+
+    #[test]
+    fn the_install_button_is_disabled_while_an_attempt_runs() {
+        let install = InstallView {
+            state: InstallState::Installing,
+            running: true,
+        };
+        let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
+        let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+        assert!(!enabled);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.installs, 0);
+    }
+
+    #[test]
+    fn the_note_is_dismissed_and_gone_in_the_next_frame() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.note = Some(PostInstallNote::default());
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        // The device is there: no block, only the note.
+        assert_eq!(view.last_block, None);
+        let (lines, rect) = view.last_note.clone().expect("the note was drawn");
+        assert_eq!(lines, [NOTE_TEXT]);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.dismissals, 1);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_note, None);
+    }
+
+    #[test]
+    fn a_failed_enable_shows_under_the_note() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.install = InstallView {
+            state: InstallState::Installed {
+                enable: Some(Err("the config is read-only".to_owned())),
+            },
+            running: false,
+        };
+        host.note = Some(PostInstallNote {
+            enable_error: Some("the config is read-only".to_owned()),
+        });
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let (lines, _) = view.last_note.clone().expect("the note was drawn");
+        assert_eq!(
+            lines,
+            [
+                NOTE_TEXT.to_owned(),
+                device_block::enable_failed_text("the config is read-only"),
+            ]
+        );
+        // Apart from the install's own result: no block, no failure line.
+        assert_eq!(view.last_block, None);
+        assert!(view.last_install_lines.is_empty());
+        assert_eq!(view.message, None);
     }
 
     #[test]

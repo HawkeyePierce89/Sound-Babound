@@ -117,7 +117,8 @@ impl Pin {
         })
     }
 
-    /// The setup program's arguments.
+    /// The setup program's arguments, one by one.
+    #[cfg(test)]
     pub fn install_args(&self) -> Vec<&str> {
         self.install_args.split_whitespace().collect()
     }

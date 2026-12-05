@@ -131,10 +131,6 @@ impl PresenceTracker {
 
     /// Looks the device up every [`PRESENCE_FAST_INTERVAL`] while `fast`
     /// holds, every [`PRESENCE_INTERVAL`] otherwise.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the install's device wait sets it")
-    )]
     pub fn set_fast(&mut self, fast: bool) {
         self.fast = fast;
     }

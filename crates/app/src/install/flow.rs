@@ -58,6 +58,26 @@ pub enum InstallState {
     RestartNeeded,
 }
 
+/// What the window shows of the install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallView {
+    pub state: InstallState,
+    /// Whether an attempt runs ([`InstallFlow::attempt_running`]): the
+    /// install button is disabled.
+    pub running: bool,
+}
+
+impl Default for InstallView {
+    fn default() -> Self {
+        InstallView {
+            state: InstallState::Offer {
+                note: OfferNote::None,
+            },
+            running: false,
+        }
+    }
+}
+
 /// What the shell does for the flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -113,6 +133,24 @@ impl InstallFlow {
 
     pub fn state(&self) -> &InstallState {
         &self.state
+    }
+
+    /// The state and whether an attempt runs, for the window.
+    pub fn view(&self) -> InstallView {
+        InstallView {
+            state: self.state.clone(),
+            running: self.attempt_running(),
+        }
+    }
+
+    /// Why turning the mic on after the install failed, if it did.
+    pub fn enable_error(&self) -> Option<&str> {
+        match &self.state {
+            InstallState::Installed {
+                enable: Some(Err(error)),
+            } => Some(error),
+            _ => None,
+        }
     }
 
     /// Whether an attempt runs: its runner has not ended, or the flow still

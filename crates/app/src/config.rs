@@ -588,21 +588,25 @@ pub fn replace_value(value: &mut Value, new: Value) {
     *value.decor_mut() = decor;
 }
 
+/// Replaces the config at `path` with `text` through [`replace_file`].
+fn write_atomically(path: &Path, text: &str) -> Result<()> {
+    replace_file(path, text).with_context(|| format!("failed to write config {}", path.display()))
+}
+
 /// Replaces `path` with `text` through a temp file and a rename.
 ///
 /// The temp file has a name no other writer uses (see [`create_temp`]), so
 /// even writers that do not share [`update_config`]'s lock each rename a
-/// complete file of their own and the config is never a mix of two.
-fn write_atomically(path: &Path, text: &str) -> Result<()> {
+/// complete file of their own and the file is never a mix of two.
+pub fn replace_file(path: &Path, text: &str) -> Result<()> {
     let name = path
         .file_name()
-        .ok_or_else(|| anyhow!("config path {} has no file name", path.display()))?;
+        .ok_or_else(|| anyhow!("path {} has no file name", path.display()))?;
     let pid = std::process::id();
     let candidates = std::iter::repeat_with(|| TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed))
         .take(TEMP_ATTEMPTS)
         .map(|seq| path.with_file_name(temp_name(name, pid, seq)));
-    let (tmp, mut file) = create_temp(candidates)
-        .with_context(|| format!("failed to write config {}", path.display()))?;
+    let (tmp, mut file) = create_temp(candidates)?;
     let written = (|| -> std::io::Result<()> {
         file.write_all(text.as_bytes())?;
         if let Ok(meta) = fs::metadata(path) {
@@ -614,7 +618,7 @@ fn write_atomically(path: &Path, text: &str) -> Result<()> {
     })();
     if let Err(err) = written {
         let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("failed to write config {}", path.display()));
+        return Err(err.into());
     }
     Ok(())
 }

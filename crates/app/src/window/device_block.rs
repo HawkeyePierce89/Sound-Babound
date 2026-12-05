@@ -3,9 +3,12 @@
 //! "Mic to call" needs a virtual audio cable. While the configured device is
 //! absent, the window explains what is missing above the list and the
 //! settings page. [`block`] decides whether the block shows and what it
-//! says; the view only draws the [`BlockView`].
+//! says, [`install_lines`] what it says of an install from the window, and
+//! [`PostInstallNote`] is the note once the installed device is there; the
+//! view only draws them.
 
 use crate::config::DeviceTarget;
+use crate::install::flow::{InstallState, InstallView, OfferNote};
 use crate::platform::DeviceSetup;
 use crate::presence::Presence;
 
@@ -40,6 +43,104 @@ pub const INSTALL_BUTTON: &str = "Install VB-CABLE";
 /// The link offered instead of the button.
 pub const DOWNLOAD_LINK_TEXT: &str = "Download VB-CABLE from www.vb-cable.com";
 
+/// The install is extracting and verifying the pack.
+pub const PREPARING: &str = "Preparing the installation…";
+
+/// The elevation prompt is up.
+pub const AWAITING_APPROVAL: &str = "Waiting for Windows approval…";
+
+/// What Windows may ask after the elevation prompt.
+pub const DEVICE_SOFTWARE_NOTE: &str =
+    "Windows may also ask whether to install the device software: allow it.";
+
+/// The setup program runs.
+pub const INSTALLING: &str = "Installing VB-CABLE…";
+
+/// The setup exited; Windows has not added the device yet.
+pub const FINISHING: &str = "Finishing: waiting for Windows to add the VB-CABLE device…";
+
+/// The device did not show up after the setup.
+pub const RESTART_NEEDED: &str = "VB-CABLE is installed, but Windows needs a restart before \
+                                  the device shows up. Restart Windows, then turn \"Mic to \
+                                  call\" on.";
+
+/// Another install runs, or an earlier attempt's setup still does.
+pub const ALREADY_RUNNING: &str =
+    "An installation is already running. Wait for it to finish, then try again.";
+
+/// The post-install note.
+pub const NOTE_TEXT: &str =
+    "VB-CABLE is installed. In your call app, choose \"CABLE Output\" as the microphone.";
+
+/// The line for a failed install, with its reason.
+pub fn failed_text(reason: &str) -> String {
+    format!("The installation failed: {reason}")
+}
+
+/// The line under the note when turning the mic on after the install
+/// failed.
+pub fn enable_failed_text(error: &str) -> String {
+    format!("\"Mic to call\" could not be turned on: {error}")
+}
+
+/// The note shown once an install from the window found its device, until
+/// it is dismissed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PostInstallNote {
+    /// Why turning "Mic to call" on afterwards failed, if it did.
+    pub enable_error: Option<String>,
+}
+
+/// A line the block shows of the install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusLine {
+    pub text: String,
+    /// Drawn as a problem (a failure).
+    pub problem: bool,
+}
+
+/// What the block shows of an install, above its button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallLines {
+    pub lines: Vec<StatusLine>,
+    /// Whether the install button takes a click: not while an attempt runs.
+    pub button_enabled: bool,
+}
+
+/// The install's lines for `view`.
+pub fn install_lines(view: &InstallView) -> InstallLines {
+    let line = |text: &str| StatusLine {
+        text: text.to_owned(),
+        problem: false,
+    };
+    let lines = match &view.state {
+        InstallState::Offer {
+            note: OfferNote::None,
+        }
+        | InstallState::Installed { .. } => Vec::new(),
+        InstallState::Offer {
+            note: OfferNote::Failed(reason),
+        } => vec![StatusLine {
+            text: failed_text(reason),
+            problem: true,
+        }],
+        InstallState::Offer {
+            note: OfferNote::AlreadyRunning,
+        } => vec![line(ALREADY_RUNNING)],
+        InstallState::Preparing => vec![line(PREPARING)],
+        InstallState::AwaitingApproval => {
+            vec![line(AWAITING_APPROVAL), line(DEVICE_SOFTWARE_NOTE)]
+        }
+        InstallState::Installing => vec![line(INSTALLING)],
+        InstallState::WaitingForDevice { .. } => vec![line(FINISHING)],
+        InstallState::RestartNeeded => vec![line(RESTART_NEEDED)],
+    };
+    InstallLines {
+        lines,
+        button_enabled: !view.running,
+    }
+}
+
 /// What the block offers to get the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
@@ -67,11 +168,21 @@ pub enum InstallActivity {
     Idle,
     /// An install is running (preparing, waiting for approval, installing
     /// or waiting for the device).
-    #[allow(dead_code)]
     Running,
     /// The install finished, but the device needs a restart of Windows.
-    #[allow(dead_code)]
     RestartNeeded,
+}
+
+/// Where the install in `state` stands, as far as the block cares.
+pub fn activity(state: &InstallState) -> InstallActivity {
+    match state {
+        InstallState::Offer { .. } | InstallState::Installed { .. } => InstallActivity::Idle,
+        InstallState::Preparing
+        | InstallState::AwaitingApproval
+        | InstallState::Installing
+        | InstallState::WaitingForDevice { .. } => InstallActivity::Running,
+        InstallState::RestartNeeded => InstallActivity::RestartNeeded,
+    }
 }
 
 /// A line of the block.
@@ -358,6 +469,100 @@ mod tests {
             InstallActivity::Idle,
         );
         assert_eq!(not_x64, Some(view));
+    }
+
+    fn view_of(state: InstallState, running: bool) -> InstallView {
+        InstallView { state, running }
+    }
+
+    fn texts(lines: &InstallLines) -> Vec<&str> {
+        lines.lines.iter().map(|line| line.text.as_str()).collect()
+    }
+
+    #[test]
+    fn every_install_state_has_its_lines() {
+        let until = std::time::Instant::now();
+        let cases: [(InstallState, &[&str]); 6] = [
+            (InstallState::Preparing, &[PREPARING]),
+            (
+                InstallState::AwaitingApproval,
+                &[AWAITING_APPROVAL, DEVICE_SOFTWARE_NOTE],
+            ),
+            (InstallState::Installing, &[INSTALLING]),
+            (InstallState::WaitingForDevice { until }, &[FINISHING]),
+            (InstallState::RestartNeeded, &[RESTART_NEEDED]),
+            (
+                InstallState::Offer {
+                    note: OfferNote::AlreadyRunning,
+                },
+                &[ALREADY_RUNNING],
+            ),
+        ];
+        for (state, expected) in cases {
+            let lines = install_lines(&view_of(state.clone(), false));
+            assert_eq!(texts(&lines), expected, "{state:?}");
+            assert!(lines.lines.iter().all(|line| !line.problem));
+        }
+        assert!(texts(&install_lines(&InstallView::default())).is_empty());
+        assert!(
+            texts(&install_lines(&view_of(
+                InstallState::Installed { enable: None },
+                false
+            )))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failure_shows_its_reason_as_a_problem() {
+        let lines = install_lines(&view_of(
+            InstallState::Offer {
+                note: OfferNote::Failed("VB-CABLE setup exited with code 3".to_owned()),
+            },
+            false,
+        ));
+        assert_eq!(
+            lines.lines,
+            [StatusLine {
+                text: "The installation failed: VB-CABLE setup exited with code 3".to_owned(),
+                problem: true,
+            }]
+        );
+        assert!(lines.button_enabled);
+    }
+
+    #[test]
+    fn the_button_is_disabled_while_an_attempt_runs() {
+        assert!(!install_lines(&view_of(InstallState::Installing, true)).button_enabled);
+        assert!(install_lines(&view_of(InstallState::RestartNeeded, false)).button_enabled);
+    }
+
+    #[test]
+    fn the_activity_of_every_state() {
+        let until = std::time::Instant::now();
+        for state in [
+            InstallState::Preparing,
+            InstallState::AwaitingApproval,
+            InstallState::Installing,
+            InstallState::WaitingForDevice { until },
+        ] {
+            assert_eq!(activity(&state), InstallActivity::Running, "{state:?}");
+        }
+        assert_eq!(
+            activity(&InstallState::RestartNeeded),
+            InstallActivity::RestartNeeded
+        );
+        for state in [
+            InstallState::Offer {
+                note: OfferNote::None,
+            },
+            InstallState::Offer {
+                note: OfferNote::Failed("x".to_owned()),
+            },
+            InstallState::Installed { enable: None },
+        ] {
+            assert_eq!(activity(&state), InstallActivity::Idle, "{state:?}");
+        }
     }
 
     #[test]

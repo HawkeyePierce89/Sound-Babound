@@ -37,29 +37,20 @@
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
-// The install runner (Task 7) is the first caller outside the tests.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod archive;
 #[cfg(test)]
 pub mod fake;
-// The shell (Task 8) is the first caller outside the tests.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod flow;
-#[cfg_attr(not(test), allow(dead_code))]
+pub mod note;
 pub mod runner;
 
-// The install runner reads the pin at runtime; until then only the tests and
-// `build.rs` use it.
-#[cfg_attr(not(test), allow(dead_code))]
 mod pin;
 
 /// The pin file's text, as checked in.
-#[cfg_attr(not(test), allow(dead_code))]
 const PIN_TEXT: &str = include_str!("../../vbcable-release.toml");
 
 /// The pinned release, parsed from the checked-in pin file (which `build.rs`
 /// has already parsed, so this fails only if the two disagree).
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn release_pin() -> anyhow::Result<pin::Pin> {
     Ok(pin::Pin::parse(PIN_TEXT)?)
 }
@@ -71,13 +62,13 @@ pub trait LockedFile: Read + Seek + Send {}
 impl<T: Read + Seek + Send> LockedFile for T {}
 
 /// A started setup program.
-#[cfg_attr(not(test), allow(dead_code))]
 pub trait RunningInstaller: Send {
     /// Waits for the program to exit and gives its exit code.
     fn wait(self: Box<Self>) -> anyhow::Result<u32>;
 }
 
-/// Why the elevated setup did not start.
+/// Why the elevated setup did not start. Only the Windows implementation
+/// constructs it.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchError {
@@ -87,7 +78,8 @@ pub enum LaunchError {
     Other(String),
 }
 
-/// What [`InstallerOs::remove_dir`] did.
+/// What [`InstallerOs::remove_dir`] did. Only the Windows implementation
+/// constructs it.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoveOutcome {
@@ -103,7 +95,6 @@ pub enum RemoveOutcome {
 /// The OS calls of an install: the only part of it that is not pure. The
 /// Windows implementation lives in `platform/windows_installer.rs`; the
 /// tests use [`fake::FakeOs`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub trait InstallerOs: Send {
     /// Takes the machine-wide install lock, held until the returned guard
     /// drops; `None` when another install holds it.
