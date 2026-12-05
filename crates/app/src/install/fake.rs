@@ -10,7 +10,59 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::pin::Pin;
 use super::{InstallerOs, LaunchError, LockedFile, RemoveOutcome, RunningInstaller};
+
+/// The setup program's name in [`test_pin`] and [`clean_pack`].
+pub const SETUP: &str = "VBCABLE_Setup_x64.exe";
+
+/// A pin naming [`SETUP`] and `-i -h` (the runner never checks the length
+/// and hash: the pack was checked when it was embedded).
+pub fn test_pin() -> Pin {
+    Pin {
+        url: "https://example.invalid/pack.zip".to_owned(),
+        file: "pack.zip".to_owned(),
+        version: "1".to_owned(),
+        length: 0,
+        sha256: [0; 32],
+        setup_x64: SETUP.to_owned(),
+        install_args: "-i -h".to_owned(),
+    }
+}
+
+/// A zip of `files` (name, bytes), deflated, in order; a name's parent
+/// directories are implied.
+pub fn pack_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+    use zip::write::{SimpleFileOptions, ZipWriter};
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in files {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// A small pack with [`SETUP`], a companion file and a subdirectory.
+pub fn clean_pack() -> Vec<u8> {
+    pack_of(&[
+        (SETUP, b"MZ setup program"),
+        ("vbMmeCable64_win10.inf", b"[Version]"),
+        ("x64/vbaudio_cable64_win10.sys", b"driver bytes"),
+    ])
+}
+
+/// Waits (up to 10 s) until `done` holds; panics otherwise.
+pub fn wait_until(mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not met in 10 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 
 /// What the next [`InstallerOs::launch_elevated`] does.
 pub enum Launch {

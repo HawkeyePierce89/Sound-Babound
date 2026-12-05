@@ -263,7 +263,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 - Create: `crates/app/src/install/flow.rs`, `crates/app/src/install/runner.rs`
 - Modify: `crates/app/src/install/mod.rs`
 
-- [ ] `runner.rs`: `run_attempt(os, pack, pin, attempt, send)` runs one attempt on its own thread and reports `InstallEvent { attempt, step }`:
+- [x] `runner.rs`: `run_attempt(os, pack, pin, attempt, send)` runs one attempt on its own thread and reports `InstallEvent { attempt, step }`:
   1. Take the machine lock. `None` sends `Busy`.
   2. Remove leftover attempt directories under `work_root`. An `InUse` one sends `Busy`.
   3. Create a fresh private directory with a random name, then extract, lock and verify. Any failure removes the directory, sends `Failed(reason)` and launches nothing.
@@ -272,7 +272,9 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
   6. Drop the handles, remove the directory, release the lock, and send `Finished`.
 
   `AwaitingApproval` is sent before the blocking elevation call, which returns once the UAC prompt is answered. `cleanup_leftovers(os)` runs once at startup on its own thread and reports `Busy` for a directory that is still in use (an installer left running when the app quit).
-- [ ] `flow.rs`, the pure `InstallFlow` (no threads, a fake clock):
+
+  Done as: `Step { Busy, Failed, AwaitingApproval, Cancelled, Installing, Exited, Finished }`; every attempt ends with exactly one of `Busy`, `Failed`, `Cancelled` or `Finished` (`Step::ends_attempt`). `run_attempt` spawns a detached thread over the inline `attempt` (which the tests call) and returns the spawn's `io::Result`, so the shell reports a failed spawn as `Failed`. Attempt directories are named `attempt-<64 random bits>` (std's randomly keyed hasher); only those are leftovers, and one that fails to be removed for another reason than `InUse` is logged and skipped. `cleanup_leftovers` also takes the machine lock (a busy lock reports `Busy`), reports as attempt `CLEANUP_ATTEMPT` (0) and sends nothing when all is clean. A failed `wait` sends `Failed` after the cleanup.
+- [x] `flow.rs`, the pure `InstallFlow` (no threads, a fake clock):
   - States:
     - `Offer { note: None | Failed(reason) | AlreadyRunning }`.
     - `Preparing`, `AwaitingApproval`, `Installing`.
@@ -294,7 +296,8 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
   - `enable_result(Result)` records a failed save separately from the install result.
   - `fast_presence()` says when the tracker should poll every 1 s.
   - `next_due(now)` gives the loop's deadline.
-- [ ] Tests (a fake OS, a fake clock, the runner run inline):
+  - Done as: `start(target, mic_enabled)`, `presence(Presence)` and `next_due()` take no clock (they need none); `event` and `presence` return `Vec<Effect>`. `attempt_running()` (the runner has not ended, or the device wait runs) is what refuses `start` and disables the button. A zero exit while the device is already `Present` counts as found at once; a `Present` in `RestartNeeded` still counts as installed; `Absent` after `Installed` goes back to the plain offer. `fast_presence()` holds while `Installing` and `WaitingForDevice`.
+- [x] Tests (a fake OS, a fake clock, the runner run inline):
   - The happy path to `Installed` with `EnableMic`.
   - Every pre-launch failure (lock busy, leftover in use, extraction, verification, missing setup program) asserts zero launch calls and a removed directory.
   - A dismissed UAC prompt returns to the plain offer.
@@ -309,7 +312,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
     - withdrawn by a target change;
     - no `EnableMic` when the mic is already on;
     - a failed enable is recorded while the install still reads installed.
-- [ ] Run the project test suite; it must pass before Task 8.
+- [x] Run the project test suite; it must pass before Task 8.
 
 ### Task 8: Wire the install flow and the post-install note into the shell and the window
 

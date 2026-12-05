@@ -42,6 +42,11 @@ use std::path::{Path, PathBuf};
 pub mod archive;
 #[cfg(test)]
 pub mod fake;
+// The shell (Task 8) is the first caller outside the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod flow;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod runner;
 
 // The install runner reads the pin at runtime; until then only the tests and
 // `build.rs` use it.
@@ -103,7 +108,9 @@ pub trait InstallerOs: Send {
     /// Takes the machine-wide install lock, held until the returned guard
     /// drops; `None` when another install holds it.
     fn lock_machine(&self) -> anyhow::Result<Option<Box<dyn Send>>>;
-    /// The directory the attempt directories are created in.
+    /// The directory the attempt directories are created in. Every entry
+    /// in it named `attempt-…` is an attempt's, which a later attempt or the
+    /// startup cleanup removes.
     fn work_root(&self) -> anyhow::Result<PathBuf>;
     /// Creates a directory only the current user can access; fails if it
     /// already exists.
