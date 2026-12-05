@@ -5,9 +5,11 @@
 //! presses, the virtual mic worker's replies, show requests from later
 //! launches, the capture's ack, the file picker's result, the report probes,
 //! audition exits and egui's repaint requests are forwarded into it as
-//! [`UserEvent`]s through an [`EventLoopProxy`]. What they do is decided by
-//! [`actions`], the [`Controller`], [`WithVirtualMic`], the window's
-//! [`WindowView`] and the pure [`lifecycle`](crate::lifecycle) decisions.
+//! [`UserEvent`]s through an [`EventLoopProxy`], and so are the virtual
+//! device's presence lookups and the VB-CABLE install's steps. What they do
+//! is decided by [`actions`], the [`Controller`], [`WithVirtualMic`], the
+//! window's [`WindowView`] and the pure [`lifecycle`](crate::lifecycle)
+//! decisions.
 //!
 //! The window is created on start and on every show request, and destroyed
 //! when it is hidden (closing it with "Minimize to tray" on); the loop, the
@@ -34,22 +36,29 @@ use crate::actions::{self, Action, AudioControl, MENU_OPEN};
 use crate::config_edit::ConfigEdit;
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
+use crate::install::flow::{Effect, InstallFlow, InstallView};
+use crate::install::note::NoteStore;
+use crate::install::runner::{self, InstallEvent, Step};
 use crate::instance::{self, Election, Instance};
 use crate::lifecycle::{
     CloseDecision, HideOps, HideSteps, OpenPlatform, Shutdown, ShutdownSteps, WindowOp,
     WindowState, close_decision, open_ops,
 };
 use crate::mic_report::{self, ProbeResult, ProbeWorker};
+use crate::presence::{
+    MicToggle, Presence, PresenceResult, PresenceTracker, PresenceWorker, mic_toggle, refuse_edit,
+};
 use crate::tray::{TrayHost, TrayModel, tray_mic_status};
 use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
 use crate::window::audition::{Auditions, ExitReport, ProcessAudition};
+use crate::window::device_block::PostInstallNote;
 use crate::window::layout::{DEFAULT_SIZE, MIN_SIZE};
 use crate::window::model::Snapshot;
 use crate::window::painter::WindowPainter;
 use crate::window::view::{
     self, PickerResult, TITLE, ViewPlatform, WindowHost, WindowView, setup_context,
 };
-use crate::{icon, paths, platform};
+use crate::{icon, install, paths, platform};
 
 /// How often the mic status line is refreshed while the mic is enabled.
 const MIC_POLL: Duration = Duration::from_secs(1);
@@ -82,6 +91,10 @@ pub enum UserEvent {
     PickerResult(PickerResult),
     /// A report probe came back (boxed: the report is large).
     ProbeResult(Box<ProbeResult>),
+    /// A virtual device presence lookup came back.
+    Presence(PresenceResult),
+    /// A step of a VB-CABLE install attempt (or of the startup cleanup).
+    Install(InstallEvent),
     /// An audition child exited: its report waits on the exits channel.
     AuditionExited,
     /// egui asked for a frame after `delay`.
@@ -118,6 +131,17 @@ pub fn run() -> Result<()> {
         show_proxy.send_event(UserEvent::Show { token }).is_ok()
     })?;
 
+    // An earlier run may have left an install's files behind (or its setup
+    // still runs): cleaned up, or reported as busy, off the loop.
+    if let Some(os) = platform::installer_os() {
+        let cleanup_proxy = proxy.clone();
+        if let Err(err) = runner::cleanup_leftovers(os, move |event| {
+            let _ = cleanup_proxy.send_event(UserEvent::Install(event));
+        }) {
+            tracing::warn!("cannot start the VB-CABLE cleanup thread: {err}");
+        }
+    }
+
     let config_path = match paths::ensure_default_config() {
         Ok(path) => Some(path),
         Err(err) => {
@@ -144,6 +168,11 @@ pub fn run() -> Result<()> {
         let _ = probe_proxy.send_event(UserEvent::ProbeResult(Box::new(result)));
     })
     .context("could not start the mic report thread")?;
+    let presence_proxy = proxy.clone();
+    let presence_worker = PresenceWorker::spawn(babound_engine::find_mic_sink, move |result| {
+        let _ = presence_proxy.send_event(UserEvent::Presence(result));
+    })
+    .context("could not start the presence thread")?;
     let (exits, audition_exits) = mpsc::channel();
     let exit_proxy = Mutex::new(proxy.clone());
     let auditions = Auditions::new(ProcessAudition::new(
@@ -168,11 +197,21 @@ pub fn run() -> Result<()> {
         controller,
         proxy,
         probes,
+        presence: PresenceTracker::new(platform::detects_virtual_device()),
+        presence_worker,
+        install: InstallFlow::new(),
+        note: NoteStore::load(
+            paths::ui_state_file()
+                .map_err(|err| tracing::warn!("{err:#}"))
+                .ok(),
+        ),
         tray: None,
         mic_label: String::new(),
         last_mic_status: MicStatus::Off,
         tray_dirty: false,
+        view_stale: false,
     };
+    shell.sync_committed_mic();
     shell.last_mic_status = shell.mic_status();
     shell.mic_label = shell.current_mic_label();
     let view = WindowView::new(&shell.host(None), auditions, ViewPlatform::current());
@@ -223,6 +262,17 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// The loop's next wake-up for the work it does whether or not a window
+/// is shown: the mic poll, the install's device wait and the presence
+/// lookup. Pure.
+fn background_deadline(
+    mic: Option<Instant>,
+    install: Option<Instant>,
+    presence: Option<Instant>,
+) -> Option<Instant> {
+    earliest(earliest(mic, install), presence)
 }
 
 /// The event loop's control flow for the next wake-up deadline. Pure.
@@ -309,13 +359,23 @@ fn window_attributes(token: Option<&str>) -> WindowAttributes {
 }
 
 /// The part of the app the window's view talks to (through [`Host`]) and
-/// the tray reads: the controller, the loop proxy, the probe worker and the
-/// tray.
+/// the tray reads: the controller, the loop proxy, the probe worker, the
+/// virtual device's presence, the VB-CABLE install and the tray.
 struct Shell {
     /// The committed config, the audio (taken on quit) and the hotkeys.
     controller: Controller<AppAudio>,
     proxy: EventLoopProxy<UserEvent>,
     probes: ProbeWorker,
+    /// Whether the virtual device the committed `[mic]` table names is
+    /// there, looked up whether the mic is on or off and the window shown
+    /// or hidden.
+    presence: PresenceTracker,
+    presence_worker: PresenceWorker,
+    /// The VB-CABLE install from the window. Owned here, so hiding the
+    /// window cancels nothing and a reopened one shows where it stands.
+    install: InstallFlow,
+    /// The post-install note's persisted state.
+    note: NoteStore,
     /// The tray icon; `None` before `resumed`, after quit, or when it could
     /// not be created.
     tray: Option<Box<dyn TrayHost>>,
@@ -328,6 +388,9 @@ struct Shell {
     /// Whether an edit or reload from the window changed what the tray
     /// shows.
     tray_dirty: bool,
+    /// Whether the shell committed a config change the window's view has
+    /// not read yet (the mic turned on after an install).
+    view_stale: bool,
 }
 
 impl Shell {
@@ -348,12 +411,183 @@ impl Shell {
         }
     }
 
-    /// The tray's "Mic to call" toggle.
+    /// The tray's "Mic to call" toggle. Turning the mic on while the
+    /// virtual device is absent is refused (a click on a menu shown before
+    /// the device went away).
     fn toggle_mic(&mut self) {
+        if let Some(reason) = self.mic_toggle().refusal {
+            tracing::warn!("{reason}; the mic stays off");
+            self.refresh_tray();
+            return;
+        }
         if let Err(err) = self.controller.toggle_mic() {
             tracing::error!("{err:#}; the mic setting is unchanged");
         }
+        self.sync_committed_mic();
         self.refresh_mic_status();
+    }
+
+    /// The "Mic to call" rule for the committed `[mic] enabled` and the
+    /// device's presence.
+    fn mic_toggle(&self) -> MicToggle {
+        mic_toggle(self.controller.map().mic().enabled, self.presence.state())
+    }
+
+    /// Takes the committed `[mic]` table (at start, after every edit, tray
+    /// toggle and reload): looks up the virtual device it names (the same
+    /// device changes nothing; another one is unknown until its first
+    /// answer) and tells the install flow, which withdraws its intent to
+    /// turn the mic on when the target changes or the mic is turned off.
+    fn sync_committed_mic(&mut self) {
+        let mic = self.controller.map().mic();
+        let (target, enabled) = (mic.target(), mic.enabled);
+        let before = self.presence.state();
+        self.presence.set_target(target.clone());
+        self.install.config_changed(target, enabled);
+        // A target change ends a device wait, and with it the fast pace.
+        self.presence.set_fast(self.install.fast_presence());
+        // A new target is unknown until its first answer: the flow and the
+        // tray must not keep the old target's presence.
+        self.presence_changed(before);
+    }
+
+    /// The install button: a new attempt, run on its own thread. Refused
+    /// while an attempt runs. Anything that keeps the runner from starting
+    /// fails the attempt.
+    fn start_install(&mut self) {
+        let mic = self.controller.map().mic();
+        let Some(Effect::Run(attempt)) = self.install.start(mic.target(), mic.enabled) else {
+            return;
+        };
+        tracing::info!(attempt, "installing VB-CABLE");
+        let proxy = self.proxy.clone();
+        let started = (|| -> Result<()> {
+            let os = platform::installer_os()
+                .context("the one-click install is not available on this system")?;
+            let pack = install::embedded_pack().context("this build has no VB-CABLE pack")?;
+            let pin = install::release_pin()?;
+            runner::run_attempt(os, pack, pin, attempt, move |event| {
+                let _ = proxy.send_event(UserEvent::Install(event));
+            })
+            .context("cannot start the install thread")
+        })();
+        if let Err(err) = started {
+            self.on_install(InstallEvent {
+                attempt,
+                step: Step::Failed(format!("{err:#}")),
+            });
+        }
+        self.presence.set_fast(self.install.fast_presence());
+    }
+
+    /// A step of an install attempt.
+    fn on_install(&mut self, event: InstallEvent) {
+        match &event.step {
+            Step::Failed(reason) => tracing::error!("the VB-CABLE install failed: {reason}"),
+            Step::Exited(code) => tracing::info!(code, "the VB-CABLE setup exited"),
+            step => tracing::debug!(attempt = event.attempt, ?step, "VB-CABLE install"),
+        }
+        let effects = self.install.event(event, Instant::now());
+        self.install_effects(effects);
+    }
+
+    /// Carries out the install flow's effects, then sets the presence
+    /// lookups' pace for its state.
+    fn install_effects(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                // Only the install button starts a runner.
+                Effect::Run(_) => {}
+                Effect::EnableMic => self.enable_mic_after_install(),
+                Effect::ArmNote => {
+                    if let Err(err) = self.note.arm() {
+                        tracing::warn!("{err:#}; the post-install note is not kept");
+                    }
+                }
+            }
+        }
+        self.presence.set_fast(self.install.fast_presence());
+    }
+
+    /// Turns "Mic to call" on after the install found its device, and tells
+    /// the flow how that went (the window shows a failure apart from the
+    /// install's result).
+    fn enable_mic_after_install(&mut self) {
+        let result = self.controller.edit(ConfigEdit::SetMicEnabled(true));
+        let saved = result.is_ok();
+        match &result {
+            Ok(()) => tracing::info!("VB-CABLE is installed; Mic to call is on"),
+            Err(err) => tracing::error!("{err:#}; Mic to call stays off"),
+        }
+        self.install
+            .enable_result(result.map_err(|err| format!("{err:#}")));
+        if saved {
+            self.view_stale = true;
+            self.sync_committed_mic();
+            self.refresh_mic_status();
+        }
+    }
+
+    /// Moves the install on once its device wait is over. Returns its next
+    /// deadline and whether its state changed.
+    fn tick_install(&mut self, now: Instant) -> (Option<Instant>, bool) {
+        // `tick` returns effects exactly when it changed the state.
+        let effects = self.install.tick(now);
+        let changed = !effects.is_empty();
+        if changed {
+            self.install_effects(effects);
+        }
+        (self.install.next_due(), changed)
+    }
+
+    /// The post-install note, while it shows.
+    fn post_install_note(&self) -> Option<PostInstallNote> {
+        self.note
+            .shows(&self.controller.map().mic().target(), self.presence.state())
+            .then(|| PostInstallNote {
+                enable_error: self.install.enable_error().map(str::to_owned),
+            })
+    }
+
+    /// Asks for a presence lookup when one is due. Returns the tracker's
+    /// next deadline and whether the presence changed (a lookup that hangs
+    /// turns it unknown).
+    fn poll_presence(&mut self, now: Instant) -> (Option<Instant>, bool) {
+        let before = self.presence.state();
+        if let Some(request) = self.presence.poll(now)
+            && !self.presence_worker.request(request)
+        {
+            tracing::warn!("the presence thread is gone; the virtual device is not looked up");
+        }
+        let changed = self.presence_changed(before);
+        (self.presence.next_due(now), changed)
+    }
+
+    /// Takes a presence lookup's answer; returns whether the presence
+    /// changed.
+    fn on_presence(&mut self, result: PresenceResult) -> bool {
+        let before = self.presence.state();
+        let taken =
+            self.presence
+                .finished(result.id, result.generation, &result.result, Instant::now());
+        if taken && let Err(err) = &result.result {
+            tracing::debug!("the virtual device lookup failed: {err}");
+        }
+        self.presence_changed(before)
+    }
+
+    /// Whether the presence differs from `before`; a change is logged,
+    /// told to the install flow and refreshes the tray.
+    fn presence_changed(&mut self, before: Presence) -> bool {
+        let now = self.presence.state();
+        if now == before {
+            return false;
+        }
+        tracing::debug!(?before, ?now, "virtual device presence changed");
+        let effects = self.install.presence(now);
+        self.install_effects(effects);
+        self.refresh_tray();
+        true
     }
 
     /// Re-reads the config and swaps hotkeys, menu and sounds. On any error
@@ -376,13 +610,19 @@ impl Shell {
         // Also after a failure: a file that no longer loads disables the
         // mic toggle.
         self.tray_dirty = true;
+        self.sync_committed_mic();
         result
     }
 
     /// The tray menu for the committed board and the current status line.
     fn tray_model(&self) -> TrayModel {
         let broken = matches!(self.controller.config_state(), ConfigState::Broken { .. });
-        TrayModel::new(self.controller.map(), &self.mic_label, broken)
+        TrayModel::new(
+            self.controller.map(),
+            &self.mic_label,
+            broken,
+            self.mic_toggle(),
+        )
     }
 
     /// Shows the current [`TrayModel`] in the tray (unchanged entries stay).
@@ -501,10 +741,16 @@ impl WindowHost for Host<'_> {
         Snapshot::of(&self.shell.controller)
     }
 
+    /// Refuses turning the mic on while the virtual device is absent (the
+    /// view shows the error); everything else goes to the controller.
     fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+        if let Some(reason) = refuse_edit(&edit, self.shell.presence.state()) {
+            anyhow::bail!("{reason}");
+        }
         let result = self.shell.controller.edit(edit);
         if result.is_ok() {
             self.shell.tray_dirty = true;
+            self.shell.sync_committed_mic();
         }
         result
     }
@@ -533,6 +779,10 @@ impl WindowHost for Host<'_> {
 
     fn mic_status(&self) -> MicStatus {
         self.shell.mic_status()
+    }
+
+    fn presence(&self) -> Presence {
+        self.shell.presence.state()
     }
 
     /// Creates the picker's future here, on the loop thread, with the window
@@ -566,6 +816,30 @@ impl WindowHost for Host<'_> {
             .map_or_else(PathBuf::new, PathBuf::from);
         if !self.shell.probes.request(id, path) {
             tracing::warn!("the mic report thread is gone; the report is not refreshed");
+        }
+    }
+
+    fn open_url(&mut self, url: &str) {
+        if let Err(err) = opener::open_browser(url) {
+            tracing::warn!("cannot open {url}: {err}");
+        }
+    }
+
+    fn install_state(&self) -> InstallView {
+        self.shell.install.view()
+    }
+
+    fn start_install(&mut self) {
+        self.shell.start_install();
+    }
+
+    fn note(&self) -> Option<PostInstallNote> {
+        self.shell.post_install_note()
+    }
+
+    fn dismiss_note(&mut self) {
+        if let Err(err) = self.shell.note.dismiss() {
+            tracing::warn!("{err:#}; the dismissal is not kept");
         }
     }
 }
@@ -782,6 +1056,14 @@ impl App {
         });
     }
 
+    /// Lets the view read a config change the shell committed by itself.
+    fn sync_view(&mut self) {
+        if std::mem::take(&mut self.shell.view_stale) {
+            self.view.refresh(&mut self.shell.host(None));
+            self.request_redraw();
+        }
+    }
+
     /// Hands the audition exit reports waiting on the channel to the view.
     fn drain_audition_exits(&mut self) {
         while let Ok((id, report)) = self.audition_exits.try_recv() {
@@ -856,6 +1138,17 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_redraw();
                 }
             }
+            UserEvent::Presence(result) => {
+                if self.shell.on_presence(result) {
+                    self.request_redraw();
+                }
+                self.sync_view();
+            }
+            UserEvent::Install(event) => {
+                self.shell.on_install(event);
+                self.sync_view();
+                self.request_redraw();
+            }
             UserEvent::AuditionExited => {
                 self.drain_audition_exits();
                 self.request_redraw();
@@ -914,9 +1207,13 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let now = Instant::now();
         let (mut next, changed) = self.shell.poll(&mut self.next_mic_poll, now);
-        if changed {
+        let (install, install_changed) = self.shell.tick_install(now);
+        let (presence, presence_changed) = self.shell.poll_presence(now);
+        next = background_deadline(next, install, presence);
+        if changed || presence_changed || install_changed {
             self.request_redraw();
         }
+        self.sync_view();
         if self.painter.is_some() {
             let report = self.view.next_due(now);
             match earliest(self.repaint_at, report) {
@@ -1158,6 +1455,120 @@ mod tests {
             assert_eq!(map.for_menu_id(id.as_ref()), Some(Action::Play(item.id)));
         }
         assert_eq!(map.for_menu_id("sound-999999"), None);
+    }
+
+    /// Runs the loop's deadlines with a fake clock: the mic poll
+    /// (`mic_on`), the presence tracker, the report panel's probes while the
+    /// window is shown, and a fake worker that answers each lookup 100 ms
+    /// later from `device_at`. Returns `(time, presence)` at every wake-up.
+    /// Every wake-up's deadline is never later than the presence's due
+    /// time.
+    fn run_loop(
+        mic_on: bool,
+        window_shown: bool,
+        device_at: impl Fn(Instant) -> bool,
+        start: Instant,
+        until: Instant,
+    ) -> Vec<(Instant, Presence)> {
+        use crate::config::MicConfig;
+        use crate::mic_report::ReportRefresher;
+        use crate::presence::PresenceRequest;
+
+        const ANSWER: Duration = Duration::from_millis(100);
+        let mut tracker = PresenceTracker::new(true);
+        tracker.set_target(MicConfig::default().target());
+        let mut report = ReportRefresher::new();
+        if window_shown {
+            report.show();
+        }
+        let mut next_mic_poll = None;
+        let mut pending: Option<(PresenceRequest, Instant)> = None;
+        let mut seen = Vec::new();
+        let mut now = start;
+        while now < until {
+            // The worker's answer, delivered as a loop event.
+            if let Some((request, _)) = pending.take_if(|(_, at)| *at <= now) {
+                let result = Ok(device_at(now).then(|| "CABLE Input".to_string()));
+                tracker.finished(request.id, request.generation, &result, now);
+            }
+            // `about_to_wait`.
+            let (_, mic_next) = mic_poll(mic_on, next_mic_poll, now);
+            next_mic_poll = mic_next;
+            if let Some(request) = tracker.poll(now) {
+                pending = Some((request, now + ANSWER));
+            }
+            // The loop's own deadline: oversleeping the presence lookup would
+            // show a change late and fail the five-second limit.
+            let mut next = background_deadline(mic_next, None, tracker.next_due(now));
+            if window_shown {
+                if let Some(id) = report.poll(now) {
+                    report.finished(id, now);
+                }
+                next = earliest(next, report.next_due(now));
+            }
+            seen.push((now, tracker.state()));
+            // Asleep until the deadline or the worker's answer.
+            let wake = earliest(next, pending.as_ref().map(|(_, at)| *at));
+            now = wake.expect("the loop always has a wake-up").max(now);
+        }
+        seen
+    }
+
+    /// When the presence first reads `state` at or after `from`.
+    fn first_seen(seen: &[(Instant, Presence)], from: Instant, state: Presence) -> Instant {
+        seen.iter()
+            .find(|(at, seen)| *at >= from && *seen == state)
+            .map(|(at, _)| *at)
+            .unwrap_or_else(|| panic!("{state:?} never seen after {from:?}"))
+    }
+
+    #[test]
+    fn the_background_deadline_is_the_earliest_of_its_parts() {
+        let now = Instant::now();
+        let at = |ms| Some(now + Duration::from_millis(ms));
+        assert_eq!(background_deadline(None, None, None), None);
+        assert_eq!(background_deadline(at(30), at(20), at(10)), at(10));
+        assert_eq!(background_deadline(at(30), at(10), at(20)), at(10));
+        assert_eq!(background_deadline(at(10), None, at(20)), at(10));
+        assert_eq!(background_deadline(None, at(20), None), at(20));
+        assert_eq!(background_deadline(None, None, at(5)), at(5));
+    }
+
+    #[test]
+    fn presence_changes_show_within_five_seconds_whatever_the_mic_and_window() {
+        let limit = Duration::from_secs(5);
+        for mic_on in [false, true] {
+            for window_shown in [false, true] {
+                let start = Instant::now();
+                let appears = start + Duration::from_millis(3_250);
+                let disappears = start + Duration::from_millis(17_700);
+                let device_at = |at: Instant| at >= appears && at < disappears;
+                let seen = run_loop(
+                    mic_on,
+                    window_shown,
+                    device_at,
+                    start,
+                    start + Duration::from_secs(30),
+                );
+                let case = format!("mic on {mic_on}, window shown {window_shown}");
+                assert!(
+                    first_seen(&seen, start, Presence::Absent) < appears,
+                    "{case}"
+                );
+                let present = first_seen(&seen, appears, Presence::Present);
+                assert!(
+                    present - appears <= limit,
+                    "{case}: {:?}",
+                    present - appears
+                );
+                let absent = first_seen(&seen, disappears, Presence::Absent);
+                assert!(
+                    absent - disappears <= limit,
+                    "{case}: {:?}",
+                    absent - disappears
+                );
+            }
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ use crate::hotkey_capture::{
 };
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN, hotkey_spec, parse_hotkey};
 use crate::platform::HotkeyStyle;
+use crate::presence::{MicToggle, Presence, mic_toggle};
 use crate::sound_list::{SoundId, SoundList};
 
 /// The file extensions the file picker offers: the formats the engine
@@ -391,6 +392,13 @@ impl WindowModel {
     pub fn set_minimize_to_tray(&self, on: bool) -> Option<ConfigEdit> {
         (self.editable() && on != self.minimize_to_tray)
             .then_some(ConfigEdit::SetMinimizeToTray(on))
+    }
+
+    /// The "Mic to call" rule for the committed `[mic] enabled` and the
+    /// virtual device's `presence`: a ticked box can always be unticked, an
+    /// unticked one is refused while the device is absent.
+    pub fn mic_toggle(&self, presence: Presence) -> MicToggle {
+        mic_toggle(self.mic_enabled, presence)
     }
 
     /// The "Mic to call" toggle; nothing if unchanged.

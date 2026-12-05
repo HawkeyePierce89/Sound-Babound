@@ -12,6 +12,8 @@ use crate::config::DEFAULT_CONFIG;
 const APP_DIR: &str = "sound-babound";
 /// Config file name inside [`config_dir`].
 const CONFIG_FILE: &str = "config.toml";
+/// The window's small persisted state, next to the config.
+const UI_STATE_FILE: &str = "ui-state.toml";
 
 /// `dirs::config_dir()/sound-babound`.
 pub fn config_dir() -> Result<PathBuf> {
@@ -23,6 +25,12 @@ pub fn config_dir() -> Result<PathBuf> {
 /// `config.toml` inside [`config_dir`].
 pub fn config_file() -> Result<PathBuf> {
     Ok(config_dir()?.join(CONFIG_FILE))
+}
+
+/// `ui-state.toml` inside [`config_dir`]: what the window remembers that is
+/// not configuration (the post-install note).
+pub fn ui_state_file() -> Result<PathBuf> {
+    Ok(config_dir()?.join(UI_STATE_FILE))
 }
 
 /// Writes the commented default config if the config file is missing.
@@ -66,6 +74,7 @@ mod tests {
         let dir = config_dir().unwrap();
         assert!(dir.ends_with(APP_DIR));
         assert_eq!(config_file().unwrap(), dir.join(CONFIG_FILE));
+        assert_eq!(ui_state_file().unwrap(), dir.join(UI_STATE_FILE));
     }
 
     #[test]

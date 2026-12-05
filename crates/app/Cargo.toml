@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+build = "build.rs"
+
 [[bin]]
 name = "sound-babound"
 path = "src/main.rs"
@@ -28,9 +30,24 @@ egui.workspace = true
 winit.workspace = true
 egui-winit.workspace = true
 egui_glow.workspace = true
+# The VB-CABLE driver pack's extraction (flate2 only picks zip's Deflate backend)
+zip.workspace = true
+flate2.workspace = true
 glutin.workspace = true
 glutin-winit.workspace = true
 glow.workspace = true
+
+[build-dependencies]
+# The VB-CABLE pin check before the pack is embedded
+sha2.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints.rust]
+# Set by build.rs for the app itself, never for the build script: the pin's
+# pack check compiles only where `sha2` is available.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(babound_app)"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk.workspace = true
@@ -46,13 +63,20 @@ objc2-foundation.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# The single-instance named pipe
+# The single-instance named pipe; the machine type check (IsWow64Process2);
+# the VB-CABLE install: its mutex (CreateMutexW) and the elevated setup
+# (ShellExecuteExW, whose SHELLEXECUTEINFOW needs Win32_System_Registry, in
+# a COM apartment)
 windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

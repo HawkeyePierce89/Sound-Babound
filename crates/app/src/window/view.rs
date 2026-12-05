@@ -29,8 +29,8 @@ use std::time::Instant;
 use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
-    Align, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel, RichText,
-    ScrollArea, Slider, TextEdit, TextStyle, ThemePreference, Ui, Vec2,
+    Align, Atom, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel,
+    RichText, ScrollArea, Slider, TextEdit, TextStyle, ThemePreference, Ui, Vec2, Visuals,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -38,11 +38,18 @@ use crate::controller::Invalidated;
 use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
+use crate::install;
+use crate::install::flow::InstallView;
 use crate::mic_report::ProbeResult;
-use crate::platform::{self, HotkeyKeys, HotkeyStyle};
+use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
+use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
-use crate::tray::{IndicatorState, mic_indicator};
+use crate::tray::{Indicator, IndicatorState, mic_indicator};
 use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
+use crate::window::device_block::{
+    self, BlockView, DOWNLOAD_LINK_TEXT, INSTALL_BUTTON, Line, NOTE_TEXT, Offer, PostInstallNote,
+    VB_CABLE_URL,
+};
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
     COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, columns, elide_end, elide_middle,
@@ -74,6 +81,77 @@ const RELOAD_WIDTH: f32 = 72.0;
 const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
      never into the call.";
 
+/// The "Mic to call" box.
+const MIC_BOX_LABEL: &str = "Mic to call";
+
+/// The "Mic to call" box's tooltip.
+const MIC_BOX_TOOLTIP: &str = "Sends the sounds, and your microphone, into the call";
+
+/// The indicator chip's tooltip.
+const CHIP_TOOLTIP: &str = "Shows the full virtual mic report";
+
+/// The settings view's heading, also the header's switch to it.
+const SETTINGS: &str = "Settings";
+
+/// The settings switch's tooltip.
+const SETTINGS_TOOLTIP: &str = "Shows the settings; click again for the sound list";
+
+/// The report panel before its first result.
+const CHECKING: &str = "Checking…";
+
+/// The broken-config banner's text.
+const BROKEN_TEXT: &str =
+    "The config file could not be loaded. Nothing can be changed until it loads.";
+
+/// The banner's Reload button.
+const RELOAD: &str = "Reload";
+
+/// The message line's dismiss button.
+const DISMISS_MARK: &str = "×";
+
+/// The dismiss button's tooltip.
+const DISMISS: &str = "Dismiss";
+
+/// The "Add sound…" button.
+const ADD_SOUND: &str = "Add sound…";
+
+/// The "Add sound…" button's tooltip.
+const ADD_SOUND_TOOLTIP: &str = "Adds an audio file (WAV, FLAC, OGG or MP3) as a new sound";
+
+/// A row's Play button.
+const PLAY: &str = "Play";
+
+/// A row's Play button while it plays.
+const STOP: &str = "Stop";
+
+/// A row's remove button.
+const REMOVE_MARK: &str = "×";
+
+/// The remove button's tooltip.
+const REMOVE_TOOLTIP: &str = "Removes this sound from the list";
+
+/// The settings view's "Minimize to tray" box.
+const MINIMIZE_LABEL: &str = "Minimize to tray";
+
+/// The "Minimize to tray" box's tooltip.
+const MINIMIZE_TOOLTIP: &str =
+    "On: closing the window keeps the app running in the tray. Off: closing the window quits.";
+
+/// The label of the Stop all hotkey field.
+const STOP_ALL_LABEL: &str = "Stop all hotkey";
+
+/// The label of the master volume slider.
+const MASTER_VOLUME_LABEL: &str = "Master volume";
+
+/// A hotkey field until its capture is armed.
+const WAITING: &str = "Waiting…";
+
+/// A hotkey field while its capture is armed.
+const PRESS_A_KEY: &str = "Press a key…";
+
+/// A hotkey field without a binding.
+const NO_HOTKEY: &str = "None";
+
 /// What the view needs from the shell: the committed state and the calls
 /// that change it.
 pub trait WindowHost {
@@ -92,12 +170,25 @@ pub trait WindowHost {
     fn resume_hotkeys(&mut self);
     /// The live mic status (`tray::tray_mic_status`).
     fn mic_status(&self) -> MicStatus;
+    /// Whether the virtual device is there; turning the mic on is refused
+    /// while it is absent.
+    fn presence(&self) -> Presence;
     /// Opens the file picker with the window as parent; its result comes
     /// back as [`WindowView::picked`] with `tag`.
     fn open_picker(&mut self, tag: u64);
     /// Queues the report probe `id` on the probe worker; its result comes
     /// back as [`WindowView::probe_finished`].
     fn request_probe(&mut self, id: u64);
+    /// Opens `url` in the browser (the missing-device block's links).
+    fn open_url(&mut self, url: &str);
+    /// Where the VB-CABLE install from the window stands.
+    fn install_state(&self) -> InstallView;
+    /// The install button: starts an attempt (refused while one runs).
+    fn start_install(&mut self);
+    /// The post-install note, while it shows.
+    fn note(&self) -> Option<PostInstallNote>;
+    /// Dismisses the post-install note for good.
+    fn dismiss_note(&mut self);
 }
 
 /// What the view takes from the platform.
@@ -111,6 +202,10 @@ pub struct ViewPlatform {
     pub hotkeys_supported: bool,
     /// The report's advice for a virtual device that is not found.
     pub missing_hint: &'static str,
+    /// How the user gets the virtual device (the missing-device block).
+    pub setup: DeviceSetup,
+    /// What the missing-device block offers on the VB-CABLE platform.
+    pub offer: Offer,
 }
 
 impl ViewPlatform {
@@ -121,6 +216,11 @@ impl ViewPlatform {
             keys: platform::hotkey_keys(),
             hotkeys_supported: platform::global_hotkeys_supported(),
             missing_hint: platform::virtual_device_missing_hint(),
+            setup: platform::virtual_device_setup(),
+            offer: device_block::offer(
+                install::embedded_pack().is_some(),
+                platform::one_click_install_supported(),
+            ),
         }
     }
 }
@@ -162,6 +262,12 @@ enum Intent {
     GainDraft(f32),
     GainCommit(f32),
     DismissMessage,
+    /// A link of the missing-device block.
+    OpenUrl(&'static str),
+    /// The missing-device block's install button.
+    StartInstall,
+    /// The post-install note's Dismiss button.
+    DismissNote,
 }
 
 /// The main window's view state; see the module docs.
@@ -184,6 +290,29 @@ pub struct WindowView<S> {
     picker_open: bool,
     /// The list's columns in the last frame.
     last_columns: Option<Columns>,
+    /// The "Mic to call" box in the last frame: where it was and whether it
+    /// was enabled, so tests can click it.
+    #[cfg(test)]
+    last_mic_box: Option<(egui::Rect, bool)>,
+    /// Where the last frame drew the indicator chip.
+    #[cfg(test)]
+    last_chip: Option<egui::Rect>,
+    /// The missing-device block the last frame drew.
+    #[cfg(test)]
+    last_block: Option<BlockView>,
+    /// Where the last frame drew the block's links, with their urls, and
+    /// its install button, with whether it was enabled.
+    #[cfg(test)]
+    last_block_links: Vec<(&'static str, egui::Rect)>,
+    #[cfg(test)]
+    last_install_button: Option<(egui::Rect, bool)>,
+    /// The install's lines the last frame drew in the block.
+    #[cfg(test)]
+    last_install_lines: Vec<String>,
+    /// The post-install note's lines the last frame drew, with its Dismiss
+    /// button.
+    #[cfg(test)]
+    last_note: Option<(Vec<String>, egui::Rect)>,
 }
 
 impl<S: AuditionSpawner> WindowView<S> {
@@ -201,6 +330,20 @@ impl<S: AuditionSpawner> WindowView<S> {
             generation: 0,
             picker_open: false,
             last_columns: None,
+            #[cfg(test)]
+            last_mic_box: None,
+            #[cfg(test)]
+            last_chip: None,
+            #[cfg(test)]
+            last_block: None,
+            #[cfg(test)]
+            last_block_links: Vec::new(),
+            #[cfg(test)]
+            last_install_button: None,
+            #[cfg(test)]
+            last_install_lines: Vec::new(),
+            #[cfg(test)]
+            last_note: None,
         }
     }
 
@@ -339,9 +482,20 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         let mut intents = Vec::new();
         let status = host.mic_status();
+        let presence = host.presence();
+        let toggle = self.model.mic_toggle(presence);
+        let install = host.install_state();
+        let block = device_block::block(
+            &host.snapshot().map.mic().target(),
+            presence,
+            self.platform.setup,
+            self.platform.offer,
+            device_block::activity(&install.state),
+        );
+        let note = host.note();
         Panel::top("header")
             .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
-            .show(ui, |ui| self.header(ui, &status, &mut intents));
+            .show(ui, |ui| self.header(ui, &status, toggle, &mut intents));
         if self.message.is_some() {
             Panel::bottom("message")
                 .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
@@ -351,6 +505,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| {
                 self.banner(ui, &mut intents);
+                self.device_block(ui, block, &install, &mut intents);
+                self.install_note(ui, note, &mut intents);
                 match self.page {
                     Page::List => self.list(ui, &mut intents),
                     Page::Settings => self.settings(ui, &mut intents),
@@ -439,6 +595,9 @@ impl<S: AuditionSpawner> WindowView<S> {
                 }
             }
             Intent::DismissMessage => self.message = None,
+            Intent::OpenUrl(url) => host.open_url(url),
+            Intent::StartInstall => host.start_install(),
+            Intent::DismissNote => host.dismiss_note(),
         }
     }
 
@@ -526,36 +685,67 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
     }
 
-    /// The title, the mic toggle, the indicator chip, the gear, the Wayland
-    /// notice and, when open, the full report.
-    fn header(&self, ui: &mut Ui, status: &MicStatus, intents: &mut Vec<Intent>) {
+    /// The title, the mic toggle, the indicator chip, the settings switch,
+    /// the Wayland notice and, when open, the full report.
+    ///
+    /// The chip's status dot is painted as a circle, not drawn as a glyph:
+    /// the shipped fonts have no "●".
+    ///
+    /// The mic box is disabled while the config is broken, and while it is
+    /// unticked and `toggle` refuses turning the mic on (the virtual device
+    /// is absent), with the reason on hover. A ticked box can always be
+    /// unticked.
+    fn header(
+        &mut self,
+        ui: &mut Ui,
+        status: &MicStatus,
+        toggle: MicToggle,
+        intents: &mut Vec<Intent>,
+    ) {
         let enabled = self.model.mic_enabled();
         let indicator = mic_indicator(enabled, status);
         ui.horizontal(|ui| {
             ui.heading(TITLE);
             ui.add_space(COLUMN_GAP);
             let mut on = enabled;
-            if ui
-                .add_enabled(self.model.editable(), Checkbox::new(&mut on, "Mic to call"))
-                .on_hover_text("Sends the sounds, and your microphone, into the call")
-                .changed()
+            let box_enabled = self.model.editable() && toggle.allowed;
+            let mut mic_box = ui
+                .add_enabled(box_enabled, Checkbox::new(&mut on, MIC_BOX_LABEL))
+                .on_hover_text(MIC_BOX_TOOLTIP);
+            if let Some(reason) = toggle.refusal {
+                mic_box = mic_box.on_disabled_hover_text(reason);
+            }
+            #[cfg(test)]
+            {
+                self.last_mic_box = Some((mic_box.rect, box_enabled));
+            }
+            if mic_box.changed()
                 && let Some(edit) = self.model.set_mic_enabled(on)
             {
                 intents.push(Intent::Edit(edit));
             }
-            let color = indicator_color(ui, indicator.state);
-            let chip = RichText::new(format!("● {}", indicator.text)).color(color);
-            if ui
-                .selectable_label(self.report.is_open(), chip)
-                .on_hover_text("Shows the full virtual mic report")
-                .clicked()
+            let color = indicator_color(ui.visuals(), indicator.state);
+            // The dot is a painted circle, not a glyph: no shipped font is
+            // needed for it.
+            let dot = Atom::paint(Vec2::splat(CHIP_DOT_SIZE), move |ui, args| {
+                ui.painter()
+                    .circle_filled(args.rect.center(), CHIP_DOT_SIZE / 2.0, color);
+            });
+            let text = RichText::new(chip_text(&indicator)).color(color);
+            let chip = ui
+                .add(Button::selectable(self.report.is_open(), (dot, text)))
+                .on_hover_text(CHIP_TOOLTIP);
+            #[cfg(test)]
             {
+                self.last_chip = Some(chip.rect);
+            }
+            if chip.clicked() {
                 intents.push(Intent::ToggleReport);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .selectable_label(self.page == Page::Settings, RichText::new("⚙").size(18.0))
-                    .on_hover_text("Settings")
+                    .selectable_label(self.page == Page::Settings, SETTINGS)
+                    .on_hover_text(SETTINGS_TOOLTIP)
                     .clicked()
                 {
                     intents.push(Intent::SwitchPage);
@@ -572,7 +762,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 ui.set_width(ui.available_width());
                 match self.report.text() {
                     ReportText::Checking => {
-                        ui.weak("Checking…");
+                        ui.weak(CHECKING);
                     }
                     ReportText::Report(report) => {
                         ui.monospace(report.text.trim_end());
@@ -592,10 +782,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             .stroke((1.0, error))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.colored_label(
-                    error,
-                    "The config file could not be loaded. Nothing can be changed until it loads.",
-                );
+                ui.colored_label(error, BROKEN_TEXT);
                 ui.label(banner.error);
                 ui.horizontal(|ui| {
                     // The path's start and its file name stay; the full
@@ -608,11 +795,137 @@ impl<S: AuditionSpawner> WindowView<S> {
                     if let Some(full) = elided.tooltip {
                         label.on_hover_text(full);
                     }
-                    if ui.button("Reload").clicked() {
+                    if ui.button(RELOAD).clicked() {
                         intents.push(Intent::Reload);
                     }
                 });
             });
+        ui.add_space(COLUMN_GAP);
+    }
+
+    /// The missing-device block, above the list and the settings page: what
+    /// is missing and why, and the platform's way to get it, with where an
+    /// install from the window stands above its button.
+    fn device_block(
+        &mut self,
+        ui: &mut Ui,
+        block: Option<BlockView>,
+        install: &InstallView,
+        intents: &mut Vec<Intent>,
+    ) {
+        #[cfg(test)]
+        {
+            self.last_block = None;
+            self.last_block_links.clear();
+            self.last_install_button = None;
+            self.last_install_lines.clear();
+        }
+        let Some(block) = block else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.last_block = Some(block.clone());
+        }
+        let warn = ui.visuals().warn_fg_color;
+        Frame::group(ui.style()).stroke((1.0, warn)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (index, line) in block.lines().iter().enumerate() {
+                match line {
+                    // The first line says what is missing.
+                    Line::Text(text) if index == 0 => {
+                        ui.colored_label(warn, text);
+                    }
+                    Line::Text(text) => {
+                        ui.label(text);
+                    }
+                    // The link on its own line, so it never wraps.
+                    Line::TextWithLink { text, link, url } => {
+                        ui.label(*text);
+                        let response = ui.link(*link).on_hover_text(*url);
+                        #[cfg(test)]
+                        self.last_block_links.push((*url, response.rect));
+                        if response.clicked() {
+                            intents.push(Intent::OpenUrl(url));
+                        }
+                    }
+                }
+            }
+            // An install's status shows in any block: the target may have
+            // changed while its setup still runs.
+            let lines = device_block::install_lines(install);
+            for line in &lines.lines {
+                if line.problem {
+                    ui.colored_label(ui.visuals().error_fg_color, &line.text);
+                } else {
+                    ui.label(&line.text);
+                }
+                #[cfg(test)]
+                self.last_install_lines.push(line.text.clone());
+            }
+            match block.offer() {
+                Some(Offer::Button) => {
+                    let response =
+                        ui.add_enabled(lines.button_enabled, Button::new(INSTALL_BUTTON));
+                    #[cfg(test)]
+                    {
+                        self.last_install_button = Some((response.rect, lines.button_enabled));
+                    }
+                    if response.clicked() {
+                        intents.push(Intent::StartInstall);
+                    }
+                }
+                Some(Offer::Link) => {
+                    let response = ui.link(DOWNLOAD_LINK_TEXT).on_hover_text(VB_CABLE_URL);
+                    #[cfg(test)]
+                    self.last_block_links.push((VB_CABLE_URL, response.rect));
+                    if response.clicked() {
+                        intents.push(Intent::OpenUrl(VB_CABLE_URL));
+                    }
+                }
+                None => {}
+            }
+        });
+        ui.add_space(COLUMN_GAP);
+    }
+
+    /// The post-install note: how to use the installed device, with a
+    /// Dismiss button, and a failed auto-enable on its own line under it.
+    fn install_note(
+        &mut self,
+        ui: &mut Ui,
+        note: Option<PostInstallNote>,
+        intents: &mut Vec<Intent>,
+    ) {
+        #[cfg(test)]
+        {
+            self.last_note = None;
+        }
+        let Some(note) = note else {
+            return;
+        };
+        Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(NOTE_TEXT);
+            let failed = note
+                .enable_error
+                .as_deref()
+                .map(device_block::enable_failed_text);
+            if let Some(text) = &failed {
+                ui.colored_label(ui.visuals().error_fg_color, text);
+            }
+            let response = ui.button(DISMISS);
+            #[cfg(test)]
+            {
+                let lines = std::iter::once(NOTE_TEXT.to_owned())
+                    .chain(failed)
+                    .collect();
+                self.last_note = Some((lines, response.rect));
+            }
+            if response.clicked() {
+                intents.push(Intent::DismissNote);
+            }
+        });
         ui.add_space(COLUMN_GAP);
     }
 
@@ -622,7 +935,11 @@ impl<S: AuditionSpawner> WindowView<S> {
             return;
         };
         ui.horizontal(|ui| {
-            if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+            if ui
+                .small_button(DISMISS_MARK)
+                .on_hover_text(DISMISS)
+                .clicked()
+            {
                 intents.push(Intent::DismissMessage);
             }
             ui.colored_label(ui.visuals().error_fg_color, message);
@@ -646,9 +963,9 @@ impl<S: AuditionSpawner> WindowView<S> {
                 if ui
                     .add_enabled(
                         self.model.editable() && !self.picker_open,
-                        Button::new("Add sound…"),
+                        Button::new(ADD_SOUND),
                     )
-                    .on_hover_text("Adds an audio file (WAV, FLAC, OGG or MP3) as a new sound")
+                    .on_hover_text(ADD_SOUND_TOOLTIP)
                     .clicked()
                 {
                     intents.push(Intent::AddSound);
@@ -682,7 +999,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             });
             cell(ui, columns.play, |ui| {
                 let playing = self.auditions.playing() == Some(row.id);
-                let button = Button::new(if playing { "Stop" } else { "Play" })
+                let button = Button::new(if playing { STOP } else { PLAY })
                     .min_size(Vec2::new(columns.play, 0.0));
                 let response = ui.add_enabled(row.playable.is_ok(), button);
                 let response = match &row.playable {
@@ -708,8 +1025,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             cell(ui, columns.remove, |ui| {
                 if row.removable
                     && ui
-                        .add(Button::new("🗙").min_size(Vec2::new(columns.remove, 0.0)))
-                        .on_hover_text("Removes this sound from the list")
+                        .add(Button::new(REMOVE_MARK).min_size(Vec2::new(columns.remove, 0.0)))
+                        .on_hover_text(REMOVE_TOOLTIP)
                         .clicked()
                 {
                     intents.push(Intent::Remove(row.id));
@@ -728,14 +1045,12 @@ impl<S: AuditionSpawner> WindowView<S> {
     fn settings(&self, ui: &mut Ui, intents: &mut Vec<Intent>) {
         let editable = self.model.editable();
         ui.spacing_mut().item_spacing.y = 10.0;
-        ui.heading("Settings");
+        ui.heading(SETTINGS);
 
         let mut minimize = self.model.minimize_to_tray();
         if ui
-            .add_enabled(editable, Checkbox::new(&mut minimize, "Minimize to tray"))
-            .on_hover_text(
-                "On: closing the window keeps the app running in the tray. Off: closing the window quits.",
-            )
+            .add_enabled(editable, Checkbox::new(&mut minimize, MINIMIZE_LABEL))
+            .on_hover_text(MINIMIZE_TOOLTIP)
             .changed()
             && let Some(edit) = self.model.set_minimize_to_tray(minimize)
         {
@@ -744,7 +1059,7 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         let stop_all = self.model.stop_all();
         ui.horizontal(|ui| {
-            ui.label("Stop all hotkey");
+            ui.label(STOP_ALL_LABEL);
             if self.hotkey_field(
                 ui,
                 CaptureTarget::StopAll,
@@ -764,7 +1079,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
 
         ui.horizontal(|ui| {
-            ui.label("Master volume");
+            ui.label(MASTER_VOLUME_LABEL);
             let mut gain = self.gain_draft.unwrap_or(self.model.master_gain());
             let response = ui
                 .add_enabled(
@@ -795,10 +1110,10 @@ impl<S: AuditionSpawner> WindowView<S> {
         let state = self.capture.state();
         let text = match state {
             CaptureState::Requested { target: t, .. } if t == target => {
-                RichText::new("Waiting…").weak()
+                RichText::new(WAITING).weak()
             }
-            CaptureState::Armed { target: t } if t == target => RichText::new("Press a key…"),
-            _ if label.is_empty() => RichText::new("None").weak(),
+            CaptureState::Armed { target: t } if t == target => RichText::new(PRESS_A_KEY),
+            _ if label.is_empty() => RichText::new(NO_HOTKEY).weak(),
             _ => {
                 let font = TextStyle::Button.resolve(ui.style());
                 let inner = width - 2.0 * ui.spacing().button_padding.x;
@@ -846,9 +1161,16 @@ pub fn setup_context(ctx: &egui::Context) {
     });
 }
 
-/// The indicator chip's color for `state`.
-fn indicator_color(ui: &Ui, state: IndicatorState) -> Color32 {
-    let visuals = ui.visuals();
+/// The diameter of the indicator chip's status dot, in points.
+const CHIP_DOT_SIZE: f32 = 9.0;
+
+/// The indicator chip's text, beside its painted dot. Pure.
+pub fn chip_text(indicator: &Indicator) -> &str {
+    &indicator.text
+}
+
+/// The indicator chip's color (its dot and its text) for `state`.
+fn indicator_color(visuals: &Visuals, state: IndicatorState) -> Color32 {
     match state {
         IndicatorState::Off => visuals.weak_text_color(),
         IndicatorState::Starting => visuals.warn_fg_color,
@@ -941,14 +1263,21 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use babound_engine::{BuildErrorKind, CaptureStatus};
+    use egui::FontFamily;
+
     use super::*;
     use crate::actions::Soundboard;
     use crate::config::{self, BUILTIN_SOUNDS};
     use crate::config_edit::EntryTarget;
     use crate::controller::{ConfigState, Revision};
+    use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
     use crate::hotkeys;
+    use crate::install::flow::{InstallState, OfferNote};
+    use crate::presence::MIC_ON_REFUSAL;
     use crate::sound_list::ListChange;
     use crate::window::audition::RunningAudition;
+    use crate::window::device_block::InstallActivity;
     use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
     use crate::window::layout::{DEFAULT_SIZE, list_width};
 
@@ -1014,6 +1343,20 @@ mod tests {
         resumes: usize,
         pickers: Vec<u64>,
         probes: Vec<u64>,
+        /// The urls the view opened.
+        urls: Vec<String>,
+        /// The virtual device's presence the view reads.
+        presence: Presence,
+        /// The mic status the view reads.
+        status: MicStatus,
+        /// The install the view reads.
+        install: InstallView,
+        /// How many times the view started an install.
+        installs: usize,
+        /// The post-install note the view reads; `dismiss_note` clears it.
+        note: Option<PostInstallNote>,
+        /// How many times the view dismissed the note.
+        dismissals: usize,
         /// What the next `edit` does: fail with this text, or commit this
         /// config text with this list change. `None`: commit nothing new.
         next_edit: Option<Result<(String, ListChange), String>>,
@@ -1035,6 +1378,13 @@ mod tests {
                 resumes: 0,
                 pickers: Vec::new(),
                 probes: Vec::new(),
+                urls: Vec::new(),
+                presence: Presence::Present,
+                status: MicStatus::Off,
+                install: InstallView::default(),
+                installs: 0,
+                note: None,
+                dismissals: 0,
                 next_edit: None,
                 next_reload: None,
             }
@@ -1093,7 +1443,11 @@ mod tests {
         }
 
         fn mic_status(&self) -> MicStatus {
-            MicStatus::Off
+            self.status.clone()
+        }
+
+        fn presence(&self) -> Presence {
+            self.presence
         }
 
         fn open_picker(&mut self, tag: u64) {
@@ -1103,6 +1457,27 @@ mod tests {
         fn request_probe(&mut self, id: u64) {
             self.probes.push(id);
         }
+
+        fn open_url(&mut self, url: &str) {
+            self.urls.push(url.to_string());
+        }
+
+        fn install_state(&self) -> InstallView {
+            self.install.clone()
+        }
+
+        fn start_install(&mut self) {
+            self.installs += 1;
+        }
+
+        fn note(&self) -> Option<PostInstallNote> {
+            self.note.clone()
+        }
+
+        fn dismiss_note(&mut self) {
+            self.dismissals += 1;
+            self.note = None;
+        }
     }
 
     const PLATFORM: ViewPlatform = ViewPlatform {
@@ -1110,10 +1485,16 @@ mod tests {
         keys: HotkeyKeys::Layout,
         hotkeys_supported: true,
         missing_hint: "install the cable",
+        setup: DeviceSetup::VbCable,
+        offer: Offer::Button,
     };
 
     fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
-        WindowView::new(host, Auditions::new(FakeSpawner::default()), PLATFORM)
+        view_on(host, PLATFORM)
+    }
+
+    fn view_on(host: &FakeHost, platform: ViewPlatform) -> WindowView<FakeSpawner> {
+        WindowView::new(host, Auditions::new(FakeSpawner::default()), platform)
     }
 
     fn input(events: Vec<Event>) -> egui::RawInput {
@@ -1183,6 +1564,101 @@ mod tests {
                 .iter()
                 .skip(1)
                 .all(|entry| rows.iter().any(|row| row.name == entry.label))
+        );
+    }
+
+    /// Clicks the "Mic to call" box where the last frame drew it: a press
+    /// frame, then a release frame. Returns whether it was enabled.
+    fn click_mic_box(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+    ) -> bool {
+        let (rect, enabled) = view.last_mic_box.expect("the box was drawn");
+        let pos = rect.center();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            ctx,
+            view,
+            host,
+            vec![Event::PointerMoved(pos), button(true)],
+        );
+        frame(ctx, view, host, vec![button(false)]);
+        enabled
+    }
+
+    /// A view of `text` with the device `presence`, one frame drawn.
+    fn mic_view(
+        text: &str,
+        presence: Presence,
+    ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(text);
+        host.presence = presence;
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        (ctx, view, host)
+    }
+
+    #[test]
+    fn turning_the_mic_on_is_refused_only_while_the_device_is_absent() {
+        for presence in [Presence::Present, Presence::Unknown, Presence::Absent] {
+            let (ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, presence);
+            assert!(!view.model.mic_enabled());
+            let enabled = click_mic_box(&ctx, &mut view, &mut host);
+            if presence == Presence::Absent {
+                assert!(!enabled, "{presence:?}");
+                assert!(host.edits.is_empty(), "{presence:?}");
+            } else {
+                assert!(enabled, "{presence:?}");
+                assert_eq!(
+                    host.edits,
+                    [ConfigEdit::SetMicEnabled(true)],
+                    "{presence:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_ticked_box_can_be_unticked_while_the_device_is_absent() {
+        // `enabled = true` and no device: the box shows ticked (the mic path
+        // keeps waiting) and stays enabled.
+        let (ctx, mut view, mut host) = mic_view("[mic]\nenabled = true\n", Presence::Absent);
+        assert!(view.model.mic_enabled());
+        assert!(click_mic_box(&ctx, &mut view, &mut host));
+        assert_eq!(host.edits, [ConfigEdit::SetMicEnabled(false)]);
+    }
+
+    #[test]
+    fn the_box_is_available_in_the_first_frame_after_the_device_appears() {
+        let (ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
+        assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(false));
+        host.presence = Presence::Present;
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(true));
+        assert!(click_mic_box(&ctx, &mut view, &mut host));
+        assert_eq!(host.edits, [ConfigEdit::SetMicEnabled(true)]);
+        // And unavailable again in the first frame after it goes away.
+        host.presence = Presence::Absent;
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(false));
+    }
+
+    #[test]
+    fn a_refused_edit_shows_on_the_message_line() {
+        let (_ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
+        host.next_edit = Some(Err(crate::presence::MIC_ON_REFUSAL.to_owned()));
+        view.carry_out(Intent::Edit(ConfigEdit::SetMicEnabled(true)), &mut host);
+        assert_eq!(
+            view.message.as_deref(),
+            Some(crate::presence::MIC_ON_REFUSAL)
         );
     }
 
@@ -1487,5 +1963,694 @@ mod tests {
             "done"
         );
         assert_eq!(block_on(async { 7 }), 7);
+    }
+
+    /// Every indicator the chip can show: each live status with the mic on,
+    /// and the mic off.
+    fn every_indicator() -> Vec<Indicator> {
+        let active = |capture| MicStatus::Active {
+            device: "Cable".to_string(),
+            capture,
+        };
+        let mut statuses = vec![
+            MicStatus::Off,
+            MicStatus::Starting,
+            MicStatus::NotFound("Cable".to_string()),
+            MicStatus::Failed("boom".to_string()),
+            active(CaptureStatus::Running("Built-in".to_string())),
+            active(CaptureStatus::Starting),
+            active(CaptureStatus::Disabled),
+        ];
+        for kind in [
+            BuildErrorKind::NoDevice,
+            BuildErrorKind::DeviceNotFound,
+            BuildErrorKind::FeedbackExcluded,
+            BuildErrorKind::UnsupportedFormat,
+            BuildErrorKind::Backend,
+        ] {
+            statuses.push(active(CaptureStatus::Unavailable {
+                kind,
+                error: "boom".to_string(),
+            }));
+        }
+        let mut indicators: Vec<Indicator> = statuses
+            .iter()
+            .map(|status| mic_indicator(true, status))
+            .collect();
+        indicators.push(mic_indicator(false, &MicStatus::Off));
+        indicators
+    }
+
+    #[test]
+    fn every_indicator_state_has_a_chip_text_without_a_glyph_dot() {
+        let indicators = every_indicator();
+        for state in [
+            IndicatorState::Off,
+            IndicatorState::Starting,
+            IndicatorState::On,
+            IndicatorState::Problem,
+        ] {
+            assert!(
+                indicators.iter().any(|indicator| indicator.state == state),
+                "no indicator in {state:?}"
+            );
+        }
+        for indicator in &indicators {
+            let text = chip_text(indicator);
+            assert_eq!(text, indicator.text);
+            assert!(!text.contains('●'), "{text:?} draws the dot as a glyph");
+        }
+    }
+
+    /// Every hotkey label the window can show, in both styles: each key
+    /// `key_label` names specially (and a few plain ones) under every
+    /// modifier.
+    fn every_hotkey_label() -> Vec<String> {
+        use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+        let codes = [
+            Code::Digit1,
+            Code::KeyA,
+            Code::F1,
+            Code::F12,
+            Code::Numpad0,
+            Code::Insert,
+            Code::Minus,
+            Code::Equal,
+            Code::BracketLeft,
+            Code::BracketRight,
+            Code::Backslash,
+            Code::Semicolon,
+            Code::Quote,
+            Code::Backquote,
+            Code::Comma,
+            Code::Period,
+            Code::Slash,
+            Code::Space,
+            Code::ArrowUp,
+            Code::ArrowDown,
+            Code::ArrowLeft,
+            Code::ArrowRight,
+            Code::Enter,
+            Code::Tab,
+            Code::Backspace,
+            Code::Delete,
+            Code::Escape,
+            Code::Home,
+            Code::End,
+            Code::PageUp,
+            Code::PageDown,
+        ];
+        let mods = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT | Modifiers::META;
+        let styles = [
+            HotkeyStyle::Symbols,
+            HotkeyStyle::Text { meta: "Win" },
+            HotkeyStyle::Text { meta: "Super" },
+        ];
+        let mut labels = Vec::new();
+        for style in styles {
+            for code in codes {
+                labels.push(hotkey_label_of(HotKey::new(Some(mods), code), style));
+            }
+            labels.push(hotkey_label("CmdOrCtrl+Shift+1", style));
+        }
+        labels
+    }
+
+    /// Every fixed string the window renders, with the font family it is
+    /// rendered in. Add each new fixed text here.
+    fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
+        let proportional = [
+            TITLE,
+            MIC_BOX_LABEL,
+            MIC_BOX_TOOLTIP,
+            MIC_ON_REFUSAL,
+            CHIP_TOOLTIP,
+            SETTINGS_TOOLTIP,
+            SETTINGS,
+            CHECKING,
+            WAYLAND_NOTICE,
+            BROKEN_TEXT,
+            RELOAD,
+            DISMISS_MARK,
+            DISMISS,
+            ADD_SOUND,
+            ADD_SOUND_TOOLTIP,
+            PLAY,
+            STOP,
+            PLAY_TOOLTIP,
+            REMOVE_MARK,
+            REMOVE_TOOLTIP,
+            REFUSED_TEXT,
+            MINIMIZE_LABEL,
+            MINIMIZE_TOOLTIP,
+            STOP_ALL_LABEL,
+            MASTER_VOLUME_LABEL,
+            GAIN_TOOLTIP,
+            HOTKEY_TOOLTIP,
+            WAITING,
+            PRESS_A_KEY,
+            NO_HOTKEY,
+            INSTALL_BUTTON,
+            DOWNLOAD_LINK_TEXT,
+            NOTE_TEXT,
+        ];
+        let mut strings: Vec<(String, FontFamily)> = proportional
+            .iter()
+            .map(|text| (text.to_string(), FontFamily::Proportional))
+            .collect();
+        for indicator in every_indicator() {
+            strings.push((chip_text(&indicator).to_owned(), FontFamily::Proportional));
+        }
+        for label in every_hotkey_label() {
+            strings.push((label, FontFamily::Proportional));
+        }
+        for state in every_install_state() {
+            for line in device_block::install_lines(&InstallView {
+                state,
+                running: false,
+            })
+            .lines
+            {
+                strings.push((line.text, FontFamily::Proportional));
+            }
+        }
+        strings.push((
+            device_block::enable_failed_text("the config is read-only"),
+            FontFamily::Proportional,
+        ));
+        for block in every_block() {
+            for line in block.lines() {
+                match line {
+                    Line::Text(text) => strings.push((text.clone(), FontFamily::Proportional)),
+                    Line::TextWithLink { text, link, url } => {
+                        for text in [text, link, url] {
+                            strings.push((text.to_string(), FontFamily::Proportional));
+                        }
+                    }
+                }
+            }
+        }
+        strings
+    }
+
+    /// Every state of the install flow (a failure with a sample reason).
+    fn every_install_state() -> Vec<InstallState> {
+        vec![
+            InstallState::Offer {
+                note: OfferNote::None,
+            },
+            InstallState::Offer {
+                note: OfferNote::Failed("VB-CABLE setup exited with code 1".to_owned()),
+            },
+            InstallState::Offer {
+                note: OfferNote::AlreadyRunning,
+            },
+            InstallState::Preparing,
+            InstallState::AwaitingApproval,
+            InstallState::Installing,
+            InstallState::WaitingForDevice {
+                until: Instant::now(),
+            },
+            InstallState::Installed { enable: None },
+            InstallState::RestartNeeded,
+        ]
+    }
+
+    /// Every variant of the missing-device block, with this platform's hint.
+    fn every_block() -> Vec<BlockView> {
+        let default = config::MicConfig::default().target();
+        let explicit = crate::config::DeviceTarget {
+            explicit: true,
+            ..default.clone()
+        };
+        let mut blocks = Vec::new();
+        for (target, setup, offer) in [
+            (&explicit, DeviceSetup::VbCable, Offer::Button),
+            (&default, platform::virtual_device_setup(), Offer::Link),
+            (&default, DeviceSetup::VbCable, Offer::Button),
+            (&default, DeviceSetup::VbCable, Offer::Link),
+        ] {
+            blocks.extend(device_block::block(
+                target,
+                Presence::Absent,
+                setup,
+                offer,
+                InstallActivity::Idle,
+            ));
+        }
+        assert_eq!(blocks.len(), 4);
+        blocks
+    }
+
+    /// The default config with the device `presence`, on `platform`, two
+    /// frames drawn (the first one lays the panels out).
+    fn block_view(
+        text: &str,
+        presence: Presence,
+        platform: ViewPlatform,
+    ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(text);
+        host.presence = presence;
+        let mut view = view_on(&host, platform);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        (ctx, view, host)
+    }
+
+    /// Clicks at `pos` in two frames (press, then release).
+    fn click_at(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+        pos: egui::Pos2,
+    ) {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            ctx,
+            view,
+            host,
+            vec![Event::PointerMoved(pos), button(true)],
+        );
+        frame(ctx, view, host, vec![button(false)]);
+    }
+
+    #[test]
+    fn no_block_while_the_device_is_present_or_unknown() {
+        for presence in [Presence::Present, Presence::Unknown] {
+            let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, presence, PLATFORM);
+            assert_eq!(view.last_block, None, "{presence:?}");
+            assert!(view.last_block_links.is_empty());
+            assert_eq!(view.last_install_button, None);
+        }
+    }
+
+    #[test]
+    fn the_windows_block_with_the_button_is_drawn() {
+        let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, PLATFORM);
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert_eq!(block.offer(), Some(Offer::Button));
+        assert_eq!(
+            view.last_install_button.map(|(_, enabled)| enabled),
+            Some(true)
+        );
+        // The vendor link in the text.
+        assert_eq!(view.last_block_links.len(), 1);
+        assert_eq!(view.last_block_links[0].0, VB_CABLE_URL);
+    }
+
+    #[test]
+    fn the_windows_block_with_the_link_opens_the_vendor_page() {
+        let platform = ViewPlatform {
+            offer: Offer::Link,
+            ..PLATFORM
+        };
+        let (ctx, mut view, mut host) =
+            block_view(config::DEFAULT_CONFIG, Presence::Absent, platform);
+        assert_eq!(
+            view.last_block.as_ref().and_then(BlockView::offer),
+            Some(Offer::Link)
+        );
+        assert_eq!(view.last_install_button, None);
+        // The vendor link in the text, then the download link.
+        assert_eq!(view.last_block_links.len(), 2);
+        for index in 0..2 {
+            let (url, rect) = view.last_block_links[index];
+            click_at(&ctx, &mut view, &mut host, rect.center());
+            assert_eq!(host.urls.last().map(String::as_str), Some(url));
+        }
+        assert_eq!(host.urls, [VB_CABLE_URL, VB_CABLE_URL]);
+        assert!(host.edits.is_empty());
+    }
+
+    #[test]
+    fn the_hint_block_is_drawn_without_an_offer() {
+        let platform = ViewPlatform {
+            setup: DeviceSetup::Hint("install the cable"),
+            offer: Offer::Link,
+            ..PLATFORM
+        };
+        let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, platform);
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert_eq!(block.offer(), None);
+        assert_eq!(
+            block.lines().last(),
+            Some(&Line::Text("Install the cable.".to_string()))
+        );
+        assert!(view.last_block_links.is_empty());
+        assert_eq!(view.last_install_button, None);
+    }
+
+    #[test]
+    fn an_explicit_pattern_draws_the_custom_block() {
+        let text = format!(
+            "{}\n[mic]\nvirtual_device = \"{}\"\n",
+            WITH_MINE,
+            config::MicConfig::default().virtual_device
+        );
+        let (_ctx, view, _host) = block_view(&text, Presence::Absent, PLATFORM);
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert!(matches!(block, BlockView::Custom { .. }));
+        assert!(view.last_block_links.is_empty());
+        assert_eq!(view.last_install_button, None);
+    }
+
+    #[test]
+    fn an_install_started_before_an_explicit_pattern_keeps_its_status() {
+        let text = format!("{WITH_MINE}\n[mic]\nvirtual_device = \"Speakers\"\n");
+        for presence in [Presence::Present, Presence::Unknown, Presence::Absent] {
+            let ctx = egui::Context::default();
+            setup_context(&ctx);
+            let mut host = FakeHost::of(&text);
+            host.presence = presence;
+            host.install = InstallView {
+                state: InstallState::AwaitingApproval,
+                running: true,
+            };
+            let mut view = view_on(&host, PLATFORM);
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            let block = view.last_block.clone().expect("the block was drawn");
+            assert!(matches!(block, BlockView::Custom { .. }), "{presence:?}");
+            // The pattern is named as missing only while it is.
+            assert_eq!(
+                block.lines().is_empty(),
+                presence != Presence::Absent,
+                "{presence:?}"
+            );
+            assert_eq!(
+                view.last_install_lines,
+                [
+                    device_block::AWAITING_APPROVAL,
+                    device_block::DEVICE_SOFTWARE_NOTE
+                ],
+                "{presence:?}"
+            );
+            assert_eq!(view.last_install_button, None);
+        }
+    }
+
+    /// The default config's view with `install` and the device `presence`,
+    /// two frames drawn.
+    fn install_view(
+        install: InstallView,
+        presence: Presence,
+    ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.presence = presence;
+        host.install = install;
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        (ctx, view, host)
+    }
+
+    #[test]
+    fn every_install_state_is_drawn_in_the_block() {
+        for state in every_install_state() {
+            if matches!(state, InstallState::Installed { .. }) {
+                continue;
+            }
+            let running = device_block::activity(&state) == InstallActivity::Running;
+            let install = InstallView {
+                state: state.clone(),
+                running,
+            };
+            // A running install shows the block even before the device's
+            // presence is known.
+            let presence = if running {
+                Presence::Unknown
+            } else {
+                Presence::Absent
+            };
+            let (_ctx, view, _host) = install_view(install.clone(), presence);
+            assert!(view.last_block.is_some(), "{state:?}");
+            let expected: Vec<String> = device_block::install_lines(&install)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect();
+            assert_eq!(view.last_install_lines, expected, "{state:?}");
+            assert_eq!(
+                view.last_install_button.map(|(_, enabled)| enabled),
+                Some(!running),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_install_button_starts_an_install() {
+        let (ctx, mut view, mut host) = install_view(InstallView::default(), Presence::Absent);
+        let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+        assert!(enabled);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.installs, 1);
+        assert!(host.edits.is_empty());
+    }
+
+    #[test]
+    fn the_install_button_is_disabled_while_an_attempt_runs() {
+        let install = InstallView {
+            state: InstallState::Installing,
+            running: true,
+        };
+        let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
+        let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+        assert!(!enabled);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.installs, 0);
+    }
+
+    /// Hiding runs the view's hide steps, which cancel nothing of the
+    /// install (the shell owns it); the reopened window shows the state the
+    /// install reached meanwhile, with the button still disabled.
+    #[test]
+    fn hiding_and_reopening_during_an_install_shows_its_state() {
+        let install = InstallView {
+            state: InstallState::Installing,
+            running: true,
+        };
+        let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
+        assert!(view.last_block.is_some());
+
+        view.stop_audition();
+        assert!(!view.end_capture(CaptureEnd::Cancel));
+        view.drop_drafts();
+        view.forget_async_tags();
+        assert_eq!(host.installs, 0);
+        assert!(host.edits.is_empty());
+
+        // The install moved on while the window was hidden.
+        host.install = InstallView {
+            state: InstallState::WaitingForDevice {
+                until: Instant::now() + Duration::from_secs(30),
+            },
+            running: true,
+        };
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(view.last_block.is_some());
+        let expected: Vec<String> = device_block::install_lines(&host.install)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect();
+        assert_eq!(view.last_install_lines, expected);
+        assert_eq!(
+            view.last_install_button.map(|(_, enabled)| enabled),
+            Some(false)
+        );
+        assert_eq!(host.installs, 0);
+    }
+
+    #[test]
+    fn the_note_is_dismissed_and_gone_in_the_next_frame() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.note = Some(PostInstallNote::default());
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        // The device is there: no block, only the note.
+        assert_eq!(view.last_block, None);
+        let (lines, rect) = view.last_note.clone().expect("the note was drawn");
+        assert_eq!(lines, [NOTE_TEXT]);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.dismissals, 1);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_note, None);
+    }
+
+    #[test]
+    fn a_failed_enable_shows_under_the_note() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.install = InstallView {
+            state: InstallState::Installed {
+                enable: Some(Err("the config is read-only".to_owned())),
+            },
+            running: false,
+        };
+        host.note = Some(PostInstallNote {
+            enable_error: Some("the config is read-only".to_owned()),
+        });
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let (lines, _) = view.last_note.clone().expect("the note was drawn");
+        assert_eq!(
+            lines,
+            [
+                NOTE_TEXT.to_owned(),
+                device_block::enable_failed_text("the config is read-only"),
+            ]
+        );
+        // Apart from the install's own result: no block, no failure line.
+        assert_eq!(view.last_block, None);
+        assert!(view.last_install_lines.is_empty());
+        assert_eq!(view.message, None);
+    }
+
+    #[test]
+    fn the_block_shows_above_the_settings_page_too() {
+        let (ctx, mut view, mut host) =
+            block_view(config::DEFAULT_CONFIG, Presence::Absent, PLATFORM);
+        view.carry_out(Intent::SwitchPage, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.page, Page::Settings);
+        assert!(view.last_block.is_some());
+    }
+
+    /// The fonts `setup_context` leaves installed (the ones the app ships,
+    /// with no font provider, as the painter sets them) cover every
+    /// character of every fixed UI string in the family it is rendered in.
+    #[test]
+    fn the_shipped_fonts_cover_every_fixed_ui_string() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        ctx.set_font_providers(Vec::new());
+        // The fonts exist only after the first pass.
+        ctx.run_ui(input(Vec::new()), |_| {})
+            .drop_without_applying_deltas();
+        let mut missing = Vec::new();
+        for (text, family) in fixed_ui_strings() {
+            let font = FontId::new(14.0, family.clone());
+            let uncovered: String = ctx.fonts_mut(|fonts| {
+                text.chars()
+                    .filter(|c| !c.is_whitespace() && !fonts.has_glyph(&font, *c))
+                    .collect()
+            });
+            if !uncovered.is_empty() {
+                missing.push(format!("{text:?} ({family:?}) lacks {uncovered:?}"));
+            }
+        }
+        assert!(missing.is_empty(), "uncovered:\n{}", missing.join("\n"));
+        // The test really checks: the old glyph dot is not covered.
+        let font = FontId::proportional(14.0);
+        assert!(!ctx.fonts_mut(|fonts| fonts.has_glyph(&font, '●')));
+    }
+
+    /// Every circle in `shape`, flattened.
+    fn circles(shape: &egui::Shape, found: &mut Vec<egui::epaint::CircleShape>) {
+        match shape {
+            egui::Shape::Circle(circle) => found.push(*circle),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    circles(shape, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The chip paints its dot as a filled circle in the indicator's color,
+    /// at the chip's left, for every state.
+    #[test]
+    fn the_chip_paints_its_dot_as_a_circle_in_the_indicator_color() {
+        let cases = [
+            (false, MicStatus::Off, IndicatorState::Off),
+            (true, MicStatus::Starting, IndicatorState::Starting),
+            (
+                true,
+                MicStatus::Active {
+                    device: "Cable".to_string(),
+                    capture: CaptureStatus::Running("Built-in".to_string()),
+                },
+                IndicatorState::On,
+            ),
+            (
+                true,
+                MicStatus::NotFound("Cable".to_string()),
+                IndicatorState::Problem,
+            ),
+        ];
+        for (enabled, status, state) in cases {
+            let text = if enabled {
+                "[mic]\nenabled = true\n"
+            } else {
+                "[mic]\nenabled = false\n"
+            };
+            let ctx = egui::Context::default();
+            setup_context(&ctx);
+            let mut host = FakeHost::of(text);
+            host.status = status;
+            let mut view = view(&host);
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            let mut output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+
+            let chip = view.last_chip.expect("the chip was drawn");
+            let color = indicator_color(&ctx.global_style().visuals, state);
+            let mut found = Vec::new();
+            for clipped in &shapes {
+                circles(&clipped.shape, &mut found);
+            }
+            let dot = found
+                .iter()
+                .find(|circle| circle.fill == color && chip.contains(circle.center))
+                .unwrap_or_else(|| panic!("no {state:?} dot in the chip"));
+            assert!((dot.radius - CHIP_DOT_SIZE / 2.0).abs() < 0.01);
+            assert!(dot.center.x < chip.center().x, "the dot is at the left");
+        }
+    }
+
+    /// The chip is one clickable response that toggles the report panel,
+    /// shown selected while it is open.
+    #[test]
+    fn clicking_the_chip_toggles_the_report() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        for open in [true, false] {
+            let pos = view.last_chip.expect("the chip was drawn").center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(
+                &ctx,
+                &mut view,
+                &mut host,
+                vec![Event::PointerMoved(pos), button(true)],
+            );
+            frame(&ctx, &mut view, &mut host, vec![button(false)]);
+            assert_eq!(view.report.is_open(), open);
+        }
+        assert_eq!(host.probes.len(), 1, "opening asks for one probe");
     }
 }

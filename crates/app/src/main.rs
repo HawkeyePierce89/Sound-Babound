@@ -9,12 +9,14 @@ mod controller;
 mod hotkey_capture;
 mod hotkeys;
 mod icon;
+mod install;
 mod instance;
 mod lifecycle;
 mod logging;
 mod mic_report;
 mod paths;
 mod platform;
+mod presence;
 mod sound_list;
 #[cfg(test)]
 mod test_support;

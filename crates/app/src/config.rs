@@ -441,6 +441,9 @@ pub struct MicConfig {
     /// (missing or blank in the file), `None` for a pattern the user set,
     /// which keeps first-match semantics.
     pub device_prefer: Option<String>,
+    /// Whether the file sets a non-blank `virtual_device`, even one that
+    /// spells the platform default.
+    pub device_explicit: bool,
     /// Clamped to [`crate::hotkeys::MIN_GAIN`, `crate::hotkeys::MAX_GAIN`].
     pub sound_gain: f32,
     /// Clamped to [`crate::hotkeys::MIN_GAIN`, `crate::hotkeys::MAX_GAIN`].
@@ -454,10 +457,36 @@ impl Default for MicConfig {
             enabled: false,
             virtual_device: platform::default_virtual_device().to_string(),
             device_prefer: platform::default_virtual_device_preference().map(str::to_owned),
+            device_explicit: false,
             sound_gain: default_gain(),
             mic_gain: default_gain(),
         }
     }
+}
+
+impl MicConfig {
+    /// The virtual device this table names: what presence, the missing
+    /// device block and the install compare.
+    pub fn target(&self) -> DeviceTarget {
+        DeviceTarget {
+            pattern: self.virtual_device.clone(),
+            prefer: self.device_prefer.clone(),
+            explicit: self.device_explicit,
+        }
+    }
+}
+
+/// The virtual device the `[mic]` table names: the mic sink's pattern and
+/// preference, and whether the file set the pattern itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceTarget {
+    /// The mic sink's device pattern ([`MicConfig::virtual_device`]).
+    pub pattern: String,
+    /// Which of the matching devices to prefer
+    /// ([`MicConfig::device_prefer`]).
+    pub prefer: Option<String>,
+    /// Whether the file sets the pattern ([`MicConfig::device_explicit`]).
+    pub explicit: bool,
 }
 
 /// Edits the config file at `path` in place: reads it, parses it as a typed
@@ -560,21 +589,25 @@ pub fn replace_value(value: &mut Value, new: Value) {
     *value.decor_mut() = decor;
 }
 
+/// Replaces the config at `path` with `text` through [`replace_file`].
+fn write_atomically(path: &Path, text: &str) -> Result<()> {
+    replace_file(path, text).with_context(|| format!("failed to write config {}", path.display()))
+}
+
 /// Replaces `path` with `text` through a temp file and a rename.
 ///
 /// The temp file has a name no other writer uses (see [`create_temp`]), so
 /// even writers that do not share [`update_config`]'s lock each rename a
-/// complete file of their own and the config is never a mix of two.
-fn write_atomically(path: &Path, text: &str) -> Result<()> {
+/// complete file of their own and the file is never a mix of two.
+pub fn replace_file(path: &Path, text: &str) -> Result<()> {
     let name = path
         .file_name()
-        .ok_or_else(|| anyhow!("config path {} has no file name", path.display()))?;
+        .ok_or_else(|| anyhow!("path {} has no file name", path.display()))?;
     let pid = std::process::id();
     let candidates = std::iter::repeat_with(|| TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed))
         .take(TEMP_ATTEMPTS)
         .map(|seq| path.with_file_name(temp_name(name, pid, seq)));
-    let (tmp, mut file) = create_temp(candidates)
-        .with_context(|| format!("failed to write config {}", path.display()))?;
+    let (tmp, mut file) = create_temp(candidates)?;
     let written = (|| -> std::io::Result<()> {
         file.write_all(text.as_bytes())?;
         if let Ok(meta) = fs::metadata(path) {
@@ -586,7 +619,7 @@ fn write_atomically(path: &Path, text: &str) -> Result<()> {
     })();
     if let Err(err) = written {
         let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("failed to write config {}", path.display()));
+        return Err(err.into());
     }
     Ok(())
 }

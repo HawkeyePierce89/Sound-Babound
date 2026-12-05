@@ -12,6 +12,7 @@ use crate::actions::{
     self, ActionMap, MENU_OPEN, MENU_OPEN_CONFIG, MENU_QUIT, MENU_RELOAD, MENU_STOP_ALL,
     MENU_TOGGLE_MIC,
 };
+use crate::presence::MicToggle;
 use crate::virtual_mic::DeviceWait;
 
 /// The text of the item that shows the main window.
@@ -66,15 +67,27 @@ pub struct TrayModel {
 impl TrayModel {
     /// The menu for the board `map`. `mic_status` is the status line's text
     /// (see [`actions::mic_status_label`]); `config_broken` disables the mic
-    /// toggle, since an edit of a file that does not load is refused. A sound
-    /// that cannot play is listed disabled.
-    pub fn new(map: &ActionMap, mic_status: &str, config_broken: bool) -> TrayModel {
+    /// toggle, since an edit of a file that does not load is refused, and so
+    /// does a `toggle` that refuses turning the mic on (the virtual device is
+    /// absent), which also says so in the item's text. A sound that cannot
+    /// play is listed disabled.
+    pub fn new(
+        map: &ActionMap,
+        mic_status: &str,
+        config_broken: bool,
+        toggle: MicToggle,
+    ) -> TrayModel {
+        let toggle_text = if toggle.allowed {
+            actions::mic_toggle_label(map.mic().enabled)
+        } else {
+            actions::MIC_TOGGLE_REFUSED_LABEL
+        };
         let mut entries = vec![
             TrayEntry::Item(TrayItem::info(mic_status)),
             TrayEntry::Item(TrayItem::action(
                 MENU_TOGGLE_MIC,
-                actions::mic_toggle_label(map.mic().enabled),
-                !config_broken,
+                toggle_text,
+                !config_broken && toggle.allowed,
             )),
             TrayEntry::Separator,
             TrayEntry::Item(TrayItem::action(MENU_OPEN, OPEN_LABEL, true)),
@@ -229,6 +242,7 @@ mod tests {
     use super::*;
     use crate::actions::{Action, Soundboard};
     use crate::config;
+    use crate::presence::{Presence, mic_toggle};
 
     fn board(text: &str) -> Soundboard {
         Soundboard::load(&config::parse(text).unwrap(), Path::new("/cfg"))
@@ -261,7 +275,7 @@ mod tests {
              [mic]\nenabled = true\n",
         );
         let map = board.map();
-        let model = TrayModel::new(map, "Virtual mic: starting", false);
+        let model = TrayModel::new(map, "Virtual mic: starting", false, ALLOWED);
         let rows = rows(&model);
 
         assert_eq!(
@@ -309,8 +323,8 @@ mod tests {
     #[test]
     fn a_broken_config_disables_only_the_mic_toggle() {
         let board = board("");
-        let ok = TrayModel::new(board.map(), "Virtual mic: off", false);
-        let broken = TrayModel::new(board.map(), "Virtual mic: off", true);
+        let ok = TrayModel::new(board.map(), "Virtual mic: off", false, ALLOWED);
+        let broken = TrayModel::new(board.map(), "Virtual mic: off", true, ALLOWED);
         let toggle = |model: &TrayModel| item(&model.entries[1]).clone();
         assert_eq!(toggle(&ok).text, "Mic to call: off");
         assert!(toggle(&ok).enabled);
@@ -329,22 +343,22 @@ mod tests {
         let config = config::parse("").unwrap();
         let (resolved, _) = crate::hotkeys::resolve(&config, Path::new("/cfg"));
         let map = ActionMap::new(&resolved, Vec::new());
-        let model = TrayModel::new(&map, "Virtual mic: off", false);
+        let model = TrayModel::new(&map, "Virtual mic: off", false, ALLOWED);
         assert_eq!(rows(&model)[5], (None, NO_SOUNDS_LABEL, false));
     }
 
     #[test]
     fn the_shape_ignores_texts_and_states_but_not_ids() {
         let off = board("");
-        let base = TrayModel::new(off.map(), "Virtual mic: off", false);
+        let base = TrayModel::new(off.map(), "Virtual mic: off", false, ALLOWED);
         // A new status text and a toggled mic keep the shape.
         let on = board_with_mic_on();
-        let changed = TrayModel::new(on.map(), "Virtual mic: starting", true);
+        let changed = TrayModel::new(on.map(), "Virtual mic: starting", true, ALLOWED);
         assert_ne!(base, changed);
         assert!(base.same_shape(&changed));
         // Another sound list does not.
         let more = board("[[sound]]\nname = \"Chime\"\npath = \"builtin:demo\"\n");
-        let longer = TrayModel::new(more.map(), "Virtual mic: off", false);
+        let longer = TrayModel::new(more.map(), "Virtual mic: off", false, ALLOWED);
         assert!(!base.same_shape(&longer));
         // Nor does the same length with other ids, or a separator in place
         // of an item.
@@ -356,6 +370,41 @@ mod tests {
         let mut split = base.clone();
         split.entries[3] = TrayEntry::Separator;
         assert!(!base.same_shape(&split));
+    }
+
+    /// The toggle of a present (or unknown) device: always allowed.
+    const ALLOWED: MicToggle = MicToggle {
+        allowed: true,
+        refusal: None,
+    };
+
+    #[test]
+    fn the_mic_toggle_item_follows_the_rule() {
+        let off = board("");
+        let on = board_with_mic_on();
+        let toggle = |model: &TrayModel| item(&model.entries[1]).clone();
+        for (board, enabled) in [(&off, false), (&on, true)] {
+            for presence in [Presence::Present, Presence::Absent, Presence::Unknown] {
+                for broken in [false, true] {
+                    let rule = mic_toggle(enabled, presence);
+                    let model = TrayModel::new(board.map(), "Virtual mic: off", broken, rule);
+                    let item = toggle(&model);
+                    let refused = !enabled && presence == Presence::Absent;
+                    let text = match (refused, enabled) {
+                        (true, _) => "Mic to call: off (no virtual device)",
+                        (false, true) => "Mic to call: on",
+                        (false, false) => "Mic to call: off",
+                    };
+                    let case = format!("{enabled} {presence:?} broken {broken}");
+                    assert_eq!(item.text, text, "{case}");
+                    assert_eq!(item.id.as_deref(), Some(MENU_TOGGLE_MIC), "{case}");
+                    assert_eq!(item.enabled, !broken && !refused, "{case}");
+                    // The shape stays, so the host updates the item in place.
+                    let base = TrayModel::new(board.map(), "Virtual mic: off", false, ALLOWED);
+                    assert!(base.same_shape(&model), "{case}");
+                }
+            }
+        }
     }
 
     fn board_with_mic_on() -> Soundboard {
