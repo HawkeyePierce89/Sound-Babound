@@ -170,8 +170,10 @@ pub fn run() -> Result<()> {
         probes,
         tray: None,
         mic_label: String::new(),
+        last_mic_status: MicStatus::Off,
         tray_dirty: false,
     };
+    shell.last_mic_status = shell.mic_status();
     shell.mic_label = shell.current_mic_label();
     let view = WindowView::new(&shell.host(None), auditions, ViewPlatform::current());
     let mut app = App {
@@ -319,6 +321,10 @@ struct Shell {
     tray: Option<Box<dyn TrayHost>>,
     /// The text the mic status line shows.
     mic_label: String,
+    /// The mic status last read, which the window's indicator shows. It
+    /// tells apart states the status line does not (a capture starting or
+    /// running), so a change of it repaints the window.
+    last_mic_status: MicStatus,
     /// Whether an edit or reload from the window changed what the tray
     /// shows.
     tray_dirty: bool,
@@ -414,13 +420,19 @@ impl Shell {
     }
 
     /// Updates the status line and the rest of the tray; returns whether
-    /// the status changed. A changed status is logged; one to an active mic
-    /// sink also logs how to use it.
+    /// the status changed (also a change the status line does not show,
+    /// such as a capture that went from starting to running, which the
+    /// window's indicator does). A changed status line is logged; one to an
+    /// active mic sink also logs how to use it.
     fn refresh_mic_status(&mut self) -> bool {
         let status = self.mic_status();
         let label = actions::mic_status_label(&status, platform::virtual_mic_not_found());
-        let changed = label != self.mic_label;
-        if changed {
+        let status_changed = status != self.last_mic_status;
+        if status_changed {
+            self.last_mic_status = status.clone();
+        }
+        let label_changed = label != self.mic_label;
+        if label_changed {
             tracing::info!("{label}");
             if matches!(status, MicStatus::Active { .. }) {
                 tracing::info!("{}", platform::virtual_mic_hint());
@@ -428,7 +440,7 @@ impl Shell {
             self.mic_label = label;
         }
         self.refresh_tray();
-        changed
+        status_changed || label_changed
     }
 
     /// Retries a rejected master gain and refreshes the mic status when
