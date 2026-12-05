@@ -18,6 +18,7 @@ mod platform;
 mod sound_list;
 #[cfg(test)]
 mod test_support;
+mod tray;
 mod tray_app;
 mod virtual_mic;
 #[allow(dead_code)] // wired in task 12

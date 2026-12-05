@@ -40,6 +40,10 @@ pub const MENU_RELOAD: &str = "reload";
 pub const MENU_OPEN_CONFIG: &str = "open-config";
 /// Menu id of the "Quit" item.
 pub const MENU_QUIT: &str = "quit";
+/// Menu id of the "Open Sound-Babound" item. It is not an [`Action`] of
+/// the board: the shell's menu forwarder turns its click into the same
+/// show request as a Dock click or a second launch.
+pub const MENU_OPEN: &str = "open";
 
 /// Menu id of the sound `id`.
 pub fn sound_menu_id(id: SoundId) -> String {
@@ -331,9 +335,10 @@ pub fn mic_status_label(status: &MicStatus, not_found: &str) -> String {
     }
 }
 
-/// A short reason, for the tray's status line, why the capture failed to
-/// build with this kind of error. The full error is in the log.
-fn capture_unavailable_reason(kind: BuildErrorKind) -> &'static str {
+/// A short reason, for the tray's status line and the mic indicator, why
+/// the capture failed to build with this kind of error. The full error is in
+/// the log.
+pub fn capture_unavailable_reason(kind: BuildErrorKind) -> &'static str {
     match kind {
         BuildErrorKind::FeedbackExcluded => "default input is the virtual mic device",
         BuildErrorKind::NoDevice => "no input device",
@@ -646,6 +651,9 @@ mod tests {
         let map = sample_map();
         assert_eq!(map.for_menu_id(MENU_STOP_ALL), Some(Action::StopAll));
         assert_eq!(map.for_menu_id("settings"), None);
+        // "Open Sound-Babound" is the shell's show request, not a board
+        // action.
+        assert_eq!(map.for_menu_id(MENU_OPEN), None);
         assert_eq!(map.for_menu_id(MENU_RELOAD), Some(Action::Reload));
         assert_eq!(
             map.for_menu_id(MENU_OPEN_CONFIG),

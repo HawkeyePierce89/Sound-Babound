@@ -456,7 +456,6 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         }
     }
 
-    #[allow(dead_code)] // wired in task 12
     pub fn config_state(&self) -> &ConfigState {
         &self.state
     }

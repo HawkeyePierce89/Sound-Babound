@@ -18,14 +18,12 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
-use crate::actions::{
-    self, Action, ActionMap, AudioControl, MENU_OPEN_CONFIG, MENU_QUIT, MENU_RELOAD, MENU_STOP_ALL,
-    MENU_TOGGLE_MIC,
-};
-use crate::controller::{Controller, HotkeyGeneration, Hotkeys};
+use crate::actions::{self, Action, AudioControl, MENU_OPEN};
+use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys};
 use crate::instance::{self, Election, Instance};
 use crate::lifecycle::{Shutdown, ShutdownSteps};
-use crate::virtual_mic::{DeviceReply, DeviceWait, DeviceWorker, WithVirtualMic};
+use crate::tray::{TrayEntry, TrayHost, TrayModel, tray_mic_status};
+use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
 use crate::{paths, platform};
 
 /// Tooltip of the tray icon.
@@ -57,6 +55,8 @@ enum UserEvent {
     Show {
         token: Option<String>,
     },
+    /// The tray's "Open Sound-Babound" was clicked.
+    Open,
 }
 
 /// Runs the tray app until "Quit".
@@ -109,7 +109,6 @@ pub fn run() -> Result<()> {
     let mut app = TrayApp {
         controller,
         tray: None,
-        mic_items: None,
         mic_label: String::new(),
         next_mic_poll: None,
         instance: Some(instance),
@@ -142,6 +141,9 @@ pub fn run() -> Result<()> {
                 token = token.is_some(),
                 "another launch asked to show the app; it has no window yet"
             ),
+            Event::UserEvent(UserEvent::Open) => {
+                tracing::info!("\"Open Sound-Babound\" clicked; the app has no window yet");
+            }
             _ => {}
         }
         app.schedule_wake(control_flow);
@@ -160,21 +162,6 @@ fn mic_poll(enabled: bool, next: Option<Instant>, now: Instant) -> (bool, Option
     match next {
         Some(deadline) if deadline > now => (false, Some(deadline)),
         _ => (true, Some(now + MIC_POLL)),
-    }
-}
-
-/// The tray's mic status: the virtual mic's wait state while the mic path
-/// waits for its device, otherwise the engine's status (asked only then).
-/// Pure.
-///
-/// A device being created (or a stopped mic stream that has yet to end)
-/// shows as starting; a failed create shows as not found for its pattern,
-/// which makes the mic poll retry it.
-fn tray_mic_status(wait: Option<DeviceWait<'_>>, engine: impl FnOnce() -> MicStatus) -> MicStatus {
-    match wait {
-        Some(DeviceWait::Pending) => MicStatus::Starting,
-        Some(DeviceWait::Unavailable(pattern)) => MicStatus::NotFound(pattern.to_string()),
-        None => engine(),
     }
 }
 
@@ -197,6 +184,17 @@ fn control_flow_for(next: Option<Instant>) -> ControlFlow {
     next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
 }
 
+/// The loop event of a menu click. Pure. "Open Sound-Babound" is the show
+/// request [`UserEvent::Open`]; every other item goes to the board's
+/// [`ActionMap`](actions::ActionMap).
+fn menu_event(id: MenuId) -> UserEvent {
+    if id.as_ref() == MENU_OPEN {
+        UserEvent::Open
+    } else {
+        UserEvent::Menu(id)
+    }
+}
+
 /// Sends menu clicks and hotkey presses into the event loop. Each press is
 /// stamped with the suspension generation of the moment, so the loop can
 /// drop a press made before a suspension.
@@ -205,7 +203,7 @@ fn forward_events(proxy: EventLoopProxy<UserEvent>, generation: HotkeyGeneration
     let menu_proxy = Mutex::new(proxy.clone());
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if let Ok(proxy) = menu_proxy.lock() {
-            let _ = proxy.send_event(UserEvent::Menu(event.id));
+            let _ = proxy.send_event(menu_event(event.id));
         }
     }));
     let hotkey_proxy = Mutex::new(proxy);
@@ -221,62 +219,96 @@ fn forward_events(proxy: EventLoopProxy<UserEvent>, generation: HotkeyGeneration
     }));
 }
 
-/// The menu items whose text follows the mic state.
-struct MicItems {
-    /// The disabled status line.
-    status: MenuItem,
-    /// "Mic to call: on/off".
-    toggle: MenuItem,
+/// The tao tray icon, showing a [`TrayModel`].
+struct TaoTray {
+    icon: TrayIcon,
+    /// The model the menu shows.
+    model: TrayModel,
+    /// The menu's items, one per entry of `model` (`None` for a separator).
+    items: Vec<Option<MenuItem>>,
 }
 
-/// Builds the tray menu: the sounds, the mic status and toggle, then the
-/// fixed items. `mic_label` is the status line's text.
-fn build_menu(map: &ActionMap, mic_label: &str) -> Result<(Menu, MicItems)> {
-    let menu = Menu::new();
-    if map.sound_items().is_empty() {
-        menu.append(&MenuItem::new("No sounds configured", false, None))?;
-    }
-    for (id, label, enabled) in sound_entries(map) {
-        menu.append(&MenuItem::with_id(id, label, enabled, None))?;
-    }
-    menu.append(&PredefinedMenuItem::separator())?;
-    let mic = MicItems {
-        status: MenuItem::new(mic_label, false, None),
-        toggle: MenuItem::with_id(
-            MENU_TOGGLE_MIC,
-            actions::mic_toggle_label(map.mic().enabled),
-            true,
-            None,
-        ),
-    };
-    menu.append(&mic.status)?;
-    menu.append(&mic.toggle)?;
-    menu.append(&PredefinedMenuItem::separator())?;
-    for (id, label) in [
-        (MENU_STOP_ALL, "Stop all"),
-        (MENU_RELOAD, "Reload config"),
-        (MENU_OPEN_CONFIG, "Open config folder"),
-    ] {
-        menu.append(&MenuItem::with_id(id, label, true, None))?;
-    }
-    menu.append(&PredefinedMenuItem::separator())?;
-    menu.append(&MenuItem::with_id(MENU_QUIT, "Quit", true, None))?;
-    Ok((menu, mic))
-}
-
-/// The sound items of the menu, in display order: `(menu id, label,
-/// enabled)`. A sound that cannot play is listed disabled. Pure.
-fn sound_entries(map: &ActionMap) -> Vec<(&str, &str, bool)> {
-    map.sound_items()
-        .iter()
-        .map(|item| {
-            (
-                item.menu_id.as_str(),
-                item.label.as_str(),
-                item.unplayable.is_none(),
-            )
+impl TaoTray {
+    /// Creates the tray icon with the menu of `model`.
+    fn create(model: &TrayModel) -> Result<TaoTray> {
+        let (menu, items) = build_menu(model)?;
+        let builder = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip(TOOLTIP);
+        let icon = platform::with_tray_icon(builder)?
+            .build()
+            .context("failed to create the tray icon")?;
+        Ok(TaoTray {
+            icon,
+            model: model.clone(),
+            items,
         })
-        .collect()
+    }
+}
+
+impl TrayHost for TaoTray {
+    /// Updates texts and enabled states in place while the entries keep
+    /// their ids and order (a mic status change, the mic toggle), so an open
+    /// menu is not replaced; otherwise builds a new menu.
+    fn set_model(&mut self, model: &TrayModel) {
+        if *model == self.model {
+            return;
+        }
+        if self.model.same_shape(model) {
+            for ((old, new), item) in self
+                .model
+                .entries
+                .iter()
+                .zip(&model.entries)
+                .zip(&self.items)
+            {
+                if let (TrayEntry::Item(old), TrayEntry::Item(new), Some(item)) = (old, new, item) {
+                    if old.text != new.text {
+                        item.set_text(&new.text);
+                    }
+                    if old.enabled != new.enabled {
+                        item.set_enabled(new.enabled);
+                    }
+                }
+            }
+        } else {
+            match build_menu(model) {
+                Ok((menu, items)) => {
+                    self.icon.set_menu(Some(Box::new(menu)));
+                    self.items = items;
+                }
+                Err(err) => {
+                    tracing::error!("{err:#}; the tray menu was not updated");
+                    return;
+                }
+            }
+        }
+        self.model = model.clone();
+    }
+}
+
+/// Builds the tray menu of `model`, with its items in entry order (`None`
+/// for a separator).
+fn build_menu(model: &TrayModel) -> Result<(Menu, Vec<Option<MenuItem>>)> {
+    let menu = Menu::new();
+    let mut items = Vec::with_capacity(model.entries.len());
+    for entry in &model.entries {
+        match entry {
+            TrayEntry::Separator => {
+                menu.append(&PredefinedMenuItem::separator())?;
+                items.push(None);
+            }
+            TrayEntry::Item(entry) => {
+                let item = match &entry.id {
+                    Some(id) => MenuItem::with_id(id.as_str(), &entry.text, entry.enabled, None),
+                    None => MenuItem::new(&entry.text, entry.enabled, None),
+                };
+                menu.append(&item)?;
+                items.push(Some(item));
+            }
+        }
+    }
+    Ok((menu, items))
 }
 
 /// Everything the event loop owns.
@@ -284,9 +316,7 @@ struct TrayApp {
     /// The committed config, the audio (taken on quit) and the hotkeys.
     controller: Controller<TrayAudio>,
     /// Kept alive for as long as the icon should be shown.
-    tray: Option<TrayIcon>,
-    /// The current menu's mic items; `None` until the tray exists.
-    mic_items: Option<MicItems>,
+    tray: Option<TaoTray>,
     /// The text the mic status line shows.
     mic_label: String,
     /// When the mic status line is refreshed next; `None` with the mic off.
@@ -301,15 +331,7 @@ impl TrayApp {
     /// Creates the tray icon and registers the hotkeys. Runs once the event
     /// loop has started, as the tray requires on macOS.
     fn init(&mut self) -> Result<()> {
-        let (menu, mic_items) = build_menu(self.controller.map(), &self.mic_label)?;
-        self.mic_items = Some(mic_items);
-        let builder = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip(TOOLTIP);
-        let tray = platform::with_tray_icon(builder)?
-            .build()
-            .context("failed to create the tray icon")?;
-        self.tray = Some(tray);
+        self.tray = Some(TaoTray::create(&self.tray_model())?);
         self.controller.install_hotkeys(Hotkeys::start());
         tracing::info!(
             sounds = self.controller.map().sound_items().len(),
@@ -351,37 +373,33 @@ impl TrayApp {
                     master_gain = map.master_gain(),
                     "config reloaded"
                 );
-                self.rebuild_menu();
-                self.refresh_mic_status();
             }
             Err(err) => tracing::error!("{err:#}; keeping the previous config"),
         }
+        // Also after a failure: a file that no longer loads disables the
+        // mic toggle.
+        self.refresh_mic_status();
     }
 
-    /// Replaces the tray menu with one built from the current board.
-    fn rebuild_menu(&mut self) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
-        match build_menu(self.controller.map(), &self.mic_label) {
-            Ok((menu, mic_items)) => {
-                tray.set_menu(Some(Box::new(menu)));
-                self.mic_items = Some(mic_items);
-            }
-            Err(err) => tracing::error!("{err:#}; the tray menu was not updated"),
+    /// The tray menu for the committed board and the current status line.
+    fn tray_model(&self) -> TrayModel {
+        let broken = matches!(self.controller.config_state(), ConfigState::Broken { .. });
+        TrayModel::new(self.controller.map(), &self.mic_label, broken)
+    }
+
+    /// Shows the current [`TrayModel`] in the tray (unchanged entries stay).
+    fn refresh_tray(&mut self) {
+        let model = self.tray_model();
+        if let Some(tray) = &mut self.tray {
+            tray.set_model(&model);
         }
     }
 
-    /// Flips the mic, saves it and applies it, then updates both mic items.
-    /// A failed save changes nothing.
+    /// Flips the mic, saves it and applies it, then updates the tray. A
+    /// failed save changes nothing.
     fn toggle_mic(&mut self) {
-        match self.controller.toggle_mic() {
-            Ok(enabled) => {
-                if let Some(items) = &self.mic_items {
-                    items.toggle.set_text(actions::mic_toggle_label(enabled));
-                }
-            }
-            Err(err) => tracing::error!("{err:#}; the mic setting is unchanged"),
+        if let Err(err) = self.controller.toggle_mic() {
+            tracing::error!("{err:#}; the mic setting is unchanged");
         }
         self.refresh_mic_status();
     }
@@ -411,22 +429,19 @@ impl TrayApp {
         actions::mic_status_label(&self.mic_status(), platform::virtual_mic_not_found())
     }
 
-    /// Updates the status line, only if its text changed. A change is
-    /// logged; one to an active mic sink also logs how to use it.
+    /// Updates the status line and the rest of the tray. A changed status
+    /// is logged; one to an active mic sink also logs how to use it.
     fn refresh_mic_status(&mut self) {
         let status = self.mic_status();
         let label = actions::mic_status_label(&status, platform::virtual_mic_not_found());
-        if label == self.mic_label {
-            return;
+        if label != self.mic_label {
+            tracing::info!("{label}");
+            if matches!(status, MicStatus::Active { .. }) {
+                tracing::info!("{}", platform::virtual_mic_hint());
+            }
+            self.mic_label = label;
         }
-        tracing::info!("{label}");
-        if matches!(status, MicStatus::Active { .. }) {
-            tracing::info!("{}", platform::virtual_mic_hint());
-        }
-        if let Some(items) = &self.mic_items {
-            items.status.set_text(&label);
-        }
-        self.mic_label = label;
+        self.refresh_tray();
     }
 
     /// Retries a rejected master gain, refreshes the mic status when due
@@ -497,7 +512,7 @@ impl TrayApp {
 /// capture, so those steps only do the tray's part.
 struct TrayShutdown<'a> {
     controller: &'a mut Controller<TrayAudio>,
-    tray: &'a mut Option<TrayIcon>,
+    tray: &'a mut Option<TaoTray>,
     instance: &'a mut Option<Instance<File>>,
     control_flow: &'a mut ControlFlow,
     code: i32,
@@ -563,13 +578,7 @@ fn open_config_folder() {
 
 #[cfg(test)]
 mod tests {
-    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-
     use super::*;
-
-    fn key(code: Code) -> HotKey {
-        HotKey::new(Some(Modifiers::SHIFT), code)
-    }
 
     #[test]
     fn mic_poll_waits_with_the_mic_off() {
@@ -632,61 +641,16 @@ mod tests {
     }
 
     #[test]
-    fn tray_mic_status_maps_the_device_wait() {
-        // A device being created shows as starting, without asking the engine.
-        let unasked = || -> MicStatus { panic!("the engine is not asked while waiting") };
-        assert_eq!(
-            tray_mic_status(Some(DeviceWait::Pending), unasked),
-            MicStatus::Starting
-        );
-        // A failed create shows as not found for its pattern.
-        assert_eq!(
-            tray_mic_status(Some(DeviceWait::Unavailable("Sound-Babound")), unasked),
-            MicStatus::NotFound("Sound-Babound".to_string())
-        );
-        // Without a wait, the engine's status stands.
-        for engine in [
-            MicStatus::Off,
-            MicStatus::Starting,
-            MicStatus::NotFound("BlackHole".to_string()),
-        ] {
-            let expected = engine.clone();
-            assert_eq!(tray_mic_status(None, move || engine), expected);
+    fn the_open_item_posts_a_show_request_and_the_rest_go_to_the_board() {
+        assert!(matches!(
+            menu_event(MenuId::new(MENU_OPEN)),
+            UserEvent::Open
+        ));
+        for id in [actions::MENU_QUIT, actions::MENU_TOGGLE_MIC, "sound-3"] {
+            match menu_event(MenuId::new(id)) {
+                UserEvent::Menu(menu) => assert_eq!(menu.as_ref(), id),
+                other => panic!("{id}: {other:?}"),
+            }
         }
-    }
-
-    #[test]
-    fn the_menu_lists_the_sound_list_by_id_with_unplayable_sounds_disabled() {
-        let raw = crate::config::parse(
-            "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n\
-             [[sound]]\nname = \"Bell\"\npath = \"builtin:bell\"\nhotkey = \"Shift+1\"\n\
-             [[sound]]\nname = \"Chime\"\npath = \"builtin:demo\"\n",
-        )
-        .unwrap();
-        let board = crate::actions::Soundboard::load(&raw, std::path::Path::new("/cfg"));
-        let map = board.map();
-        let entries = sound_entries(map);
-        let labels: Vec<&str> = entries.iter().map(|(_, label, _)| *label).collect();
-        let mut expected: Vec<&str> = crate::config::listed_builtins()
-            .iter()
-            .map(|builtin| builtin.label)
-            .collect();
-        expected.extend(["Gone", "Chime"]);
-        assert_eq!(labels, expected);
-        for ((id, _, enabled), item) in entries.iter().zip(map.sound_items()) {
-            assert_eq!(*id, format!("sound-{}", item.id));
-            assert_eq!(map.for_menu_id(id), Some(Action::Play(item.id)));
-            assert_eq!(*enabled, item.label != "Gone", "{}", item.label);
-        }
-        // The canonical Bell row holds the entry's hotkey.
-        let bell = map
-            .sound_items()
-            .iter()
-            .find(|item| item.label == "Bell")
-            .unwrap();
-        assert_eq!(
-            map.for_hotkey(key(Code::Digit1).id()),
-            Some(Action::Play(bell.id))
-        );
     }
 }

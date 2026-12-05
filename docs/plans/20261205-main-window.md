@@ -293,30 +293,30 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Modify: `crates/app/src/actions.rs`, `crates/app/src/mic_report.rs`, `crates/app/src/main.rs` (declare the module)
 - Adapt (old tray): `crates/app/src/tray_app.rs`: the tao tray implements `TrayHost` and builds its menu from `TrayModel` (replacing the menu code adapted in task 3). Its "Open Sound-Babound" click posts `UserEvent::Open`, which the old tray logs at info until task 12.
 
-- [ ] Pure `TrayModel`:
+- [x] Pure `TrayModel`:
   - the disabled mic status line;
   - "Mic to call: on/off", disabled while the config is broken;
   - "Open Sound-Babound" (replacing "Settings…");
   - every sound in display order, unplayable ones disabled;
   - Stop all, Reload config, Open config folder and Quit.
   - `TrayHost` trait with `set_model`.
-- [ ] Pure `mic_indicator(enabled, &MicStatus) -> Indicator { state: Off | Starting | On | Problem, text }`:
+- [x] Pure `mic_indicator(enabled, &MicStatus) -> Indicator { state: Off | Starting | On | Problem, text }`:
   - `MicStatus` comes from the existing `tray_mic_status`, fed by the live state;
   - Starting: a pending device, sink or capture;
   - On: sink and capture running;
   - Problem: sink missing or failed, capture denied or unavailable;
   - a running sink without capture says that sounds still reach the call.
-- [ ] Pure `ReportRefresher` for the on-demand full report:
+- [x] Pure `ReportRefresher` for the on-demand full report:
   - requests a probe only while the report is shown, nothing is in flight and the 1 s interval has passed;
   - tags results with a generation;
   - at most one probe is ever in flight, also across hide and reopen.
   - A single long-lived probe worker thread runs `mic_report::status_check` off the UI thread.
-- [ ] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): `mic_indicator`, `Indicator`, `IndicatorState`, `ReportRefresher` and the probe worker (only the window shows them).
-- [ ] Tests:
+- [x] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): `mic_indicator`, `Indicator`, `IndicatorState`, `ReportRefresher` and the probe worker (only the window shows them). In the code: the probe worker is `mic_report::ProbeWorker`; added by the implementer: `mic_report::ProbeResult` and `mic_report::REPORT_INTERVAL`. The allow on `Controller::config_state` is gone, since the tray model reads it (the broken-config toggle).
+- [x] Tests:
   - the indicator mapping from every live state;
   - the tray model order and disabled entries, and the broken-config toggle;
   - the refresher never starts a second probe while one is blocked, and stops while hidden.
-- [ ] Run the project test suite. It must pass before task 10.
+- [x] Run the project test suite. It must pass before task 10.
 
 ### Task 10: Window model and layout logic
 
