@@ -240,22 +240,22 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 - Modify: `crates/app/src/window/device_block.rs`
 - Modify: `crates/app/src/window/view.rs`
 
-- [ ] `RESTART_NEEDED` becomes "Setup finished, but Sound-Babound hasn't detected VB-CABLE. Restart Windows. If the device is still missing, use the VB-Audio download page."
+- [x] `RESTART_NEEDED` becomes "Setup finished, but Sound-Babound hasn't detected VB-CABLE. Restart Windows. If the device is still missing, use the VB-Audio download page."
   - The block's existing clickable vendor link line stays.
   - The retry button behaves as today.
   - "Installed" appears only in the note, which shows for the matching device observed as `Present`.
-- [ ] Add `SETUP_SLOW`: "Setup is taking unusually long. It is still running; wait for it to finish." `SetupSlow` renders it.
-- [ ] `Exited { code }` and `OfferNote::Exited(code)` render the numeric failure as a problem line: `failed_text("VB-CABLE setup exited with code N")`.
-- [ ] `activity()` maps `Exited` and `SetupSlow` to `Running`.
-- [ ] `ALREADY_RUNNING` becomes "An installation is already running, or another user may hold the installation guard. Wait for it to finish, then try again." The classification of access-denied and already-exists as busy is unchanged.
-- [ ] Add the new fixed texts to the view's font-coverage table.
-- [ ] `device_block` tests: the lines for `Exited`, `SetupSlow`, the new restart text and the new busy text.
-- [ ] Headless view tests with the fake host:
+- [x] Add `SETUP_SLOW`: "Setup is taking unusually long. It is still running; wait for it to finish." `SetupSlow` renders it.
+- [x] `Exited { code }` and `OfferNote::Exited(code)` render the numeric failure as a problem line: `failed_text("VB-CABLE setup exited with code N")`.
+- [x] `activity()` maps `Exited` and `SetupSlow` to `Running`.
+- [x] `ALREADY_RUNNING` becomes "An installation is already running, or another user may hold the installation guard. Wait for it to finish, then try again." The classification of access-denied and already-exists as busy is unchanged.
+- [x] Add the new fixed texts to the view's font-coverage table.
+- [x] `device_block` tests: the lines for `Exited`, `SetupSlow`, the new restart text and the new busy text.
+- [x] Headless view tests with the fake host:
   - **Restart text and link.** The restart text and the vendor link show in the same frame. Clicking the link calls `open_url(VB_CABLE_URL)`, and the button is enabled.
   - **Busy text.** The busy message renders.
   - **Warning.** Driven by a fake-clock `InstallFlow` behind the fake host: just before the warning the frame shows `INSTALLING`, and at the warning `SETUP_SLOW` with the button disabled. The warning survives the hide steps and a reopen, and clears on the exit.
   - **Preparation.** Hiding and reopening during `Preparing` keeps the attempt and its line.
-- [ ] Run `cargo test -p sound-babound`. It must pass before Task 7.
+- [x] Run `cargo test -p sound-babound`. It must pass before Task 7.
 
 ### Task 7: The UAC prompt belongs to the live window
 
