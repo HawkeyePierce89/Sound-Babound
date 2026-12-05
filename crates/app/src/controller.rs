@@ -1,0 +1,1421 @@
+//! The controller: the committed config and applying it.
+//!
+//! [`Controller`] owns, on the event loop thread, the config path, whether
+//! the file is usable ([`ConfigState`]), the board of the committed config
+//! (with its decode cache), the audio, the registered global hotkeys and the
+//! master gain still waiting for the engine. Every edit, from the tray or
+//! the window, goes through [`Controller::edit`]: it is saved first, and
+//! only a committed file is applied, as a diff that decodes only new sources
+//! and never touches the voices that are playing.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use global_hotkey::GlobalHotKeyManager;
+use global_hotkey::hotkey::HotKey;
+
+use crate::actions::{self, ActionMap, AudioControl, CaptureGate, Soundboard};
+use crate::config::{self, RawConfig};
+use crate::config_edit::{ConfigEdit, EntryTarget, edit_config};
+use crate::platform::{self, MicrophoneAccess};
+use crate::sound_list::{ListChange, SoundId};
+
+/// One committed version of the config file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Revision {
+    /// Grows with every successful edit and reload.
+    pub number: u64,
+    /// The committed config, as the file holds it.
+    pub raw: RawConfig,
+}
+
+/// Whether the config file can be edited.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigState {
+    /// The board is the file's committed config (the built-in default
+    /// config when the file location is unknown).
+    Ok(Revision),
+    /// The file did not load (it does not parse, or cannot be read). The
+    /// board is the one in use before (the built-in default config at
+    /// startup) and edits are refused until a reload succeeds.
+    Broken { error: String, path: PathBuf },
+}
+
+/// Why the controller refused an edit or a reload without trying it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The config file did not load; it must be fixed and reloaded first.
+    Broken,
+    /// The config file location is unknown.
+    NoConfigFile,
+    /// The app is quitting.
+    ShuttingDown,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Refusal::Broken => {
+                "the config file has an error; fix it and reload the config before editing"
+            }
+            Refusal::NoConfigFile => "the config file location is unknown",
+            Refusal::ShuttingDown => "the app is quitting",
+        })
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// What a successful reload invalidated: every sound has a fresh id, so
+/// name drafts, an audition and a hotkey capture aimed at an old id are
+/// stale and must be dropped.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Invalidated;
+
+/// The latest committed master gain until the engine accepts it. A full
+/// command queue rejects a change; the value is then kept and retried on
+/// every loop tick until it is accepted or a newer value replaces it.
+#[derive(Debug, Default)]
+pub struct GainRetry {
+    pending: Option<f32>,
+}
+
+impl GainRetry {
+    /// Sends `gain`, replacing any value still pending, and keeps it for a
+    /// retry if the engine rejects it.
+    pub fn set(&mut self, gain: f32, control: &impl AudioControl) {
+        self.pending = Some(gain);
+        if self.retry(control) {
+            tracing::warn!(
+                master_gain = gain,
+                "engine command queue is full; the master gain will be retried"
+            );
+        }
+    }
+
+    /// Sends the pending value again, if there is one. Returns whether a
+    /// value is still pending.
+    pub fn retry(&mut self, control: &impl AudioControl) -> bool {
+        if let Some(gain) = self.pending
+            && control.set_master_gain(gain)
+        {
+            tracing::debug!(master_gain = gain, "master gain applied");
+            self.pending = None;
+        }
+        self.pending.is_some()
+    }
+
+    /// The value waiting for the engine.
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<f32> {
+        self.pending
+    }
+
+    /// Forgets the pending value (on shutdown).
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+
+/// The board change an edit makes, which decides the ids of a rebuild.
+/// Pure.
+pub fn list_change(edit: &ConfigEdit) -> ListChange {
+    match edit {
+        ConfigEdit::AddSound { .. } => ListChange::Added,
+        ConfigEdit::RemoveSound {
+            target: EntryTarget::Entry { index, .. },
+        }
+        | ConfigEdit::RemoveSound {
+            target:
+                EntryTarget::Canonical {
+                    expected: Some((index, _)),
+                    ..
+                },
+        } => ListChange::Removed(*index),
+        // A built-in row with no entry cannot be removed: the edit is
+        // refused before the change is used.
+        ConfigEdit::RemoveSound { .. }
+        | ConfigEdit::SetName { .. }
+        | ConfigEdit::SetHotkey { .. }
+        | ConfigEdit::SetStopAllHotkey(_)
+        | ConfigEdit::SetMasterGain(_)
+        | ConfigEdit::SetMinimizeToTray(_)
+        | ConfigEdit::SetMicEnabled(_) => ListChange::Metadata,
+    }
+}
+
+/// What [`Hotkeys`] needs from the OS hotkey manager. A recording fake
+/// stands in for it in tests.
+pub trait HotkeyBackend {
+    fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()>;
+    fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()>;
+}
+
+impl HotkeyBackend for GlobalHotKeyManager {
+    fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
+        GlobalHotKeyManager::register(self, hotkey)
+    }
+
+    fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
+        GlobalHotKeyManager::unregister(self, hotkey)
+    }
+}
+
+/// The registered global hotkeys.
+pub struct Hotkeys<M = GlobalHotKeyManager> {
+    /// `None` when global hotkeys are unavailable (Wayland, or the manager
+    /// failed to start).
+    manager: Option<M>,
+    registered: Vec<HotKey>,
+}
+
+impl<M> Hotkeys<M> {
+    pub fn disabled() -> Hotkeys<M> {
+        Hotkeys::with_manager(None)
+    }
+
+    pub fn with_manager(manager: Option<M>) -> Hotkeys<M> {
+        Hotkeys {
+            manager,
+            registered: Vec::new(),
+        }
+    }
+
+    /// How many hotkeys are registered.
+    pub fn len(&self) -> usize {
+        self.registered.len()
+    }
+}
+
+impl Hotkeys {
+    /// Starts the hotkey manager if the platform supports global hotkeys.
+    pub fn start() -> Hotkeys {
+        if !platform::global_hotkeys_supported() {
+            tracing::warn!(
+                "global hotkeys are not supported in a Wayland session; \
+                 sounds can still be played from the tray menu"
+            );
+            return Hotkeys::disabled();
+        }
+        match GlobalHotKeyManager::new() {
+            Ok(manager) => Hotkeys::with_manager(Some(manager)),
+            Err(err) => {
+                tracing::warn!("cannot start global hotkeys: {err}; use the tray menu");
+                Hotkeys::disabled()
+            }
+        }
+    }
+}
+
+impl<M: HotkeyBackend> Hotkeys<M> {
+    /// Registers each hotkey. A refusal is logged and that hotkey skipped;
+    /// returns the ids the OS refused. Without a manager nothing is tried
+    /// and nothing is refused.
+    pub fn register(&mut self, hotkeys: &[HotKey]) -> Vec<u32> {
+        let Some(manager) = &self.manager else {
+            return Vec::new();
+        };
+        let mut refused = Vec::new();
+        for &hotkey in hotkeys {
+            match manager.register(hotkey) {
+                Ok(()) => {
+                    tracing::debug!(%hotkey, "hotkey registered");
+                    self.registered.push(hotkey);
+                }
+                Err(err) => {
+                    tracing::warn!(%hotkey, "cannot register hotkey: {err}; skipped");
+                    refused.push(hotkey.id());
+                }
+            }
+        }
+        refused
+    }
+
+    pub fn unregister_all(&mut self) {
+        let Some(manager) = &self.manager else {
+            return;
+        };
+        for hotkey in self.registered.drain(..) {
+            if let Err(err) = manager.unregister(hotkey) {
+                tracing::debug!(%hotkey, "cannot unregister hotkey: {err}");
+            }
+        }
+    }
+
+    /// Swaps the registered set for `hotkeys`. Everything old is unregistered
+    /// first, so a hotkey kept across a reload registers cleanly. Returns
+    /// the ids the OS refused.
+    pub fn replace(&mut self, hotkeys: &[HotKey]) -> Vec<u32> {
+        self.unregister_all();
+        self.register(hotkeys)
+    }
+
+    /// Brings the registered set to `wanted`, touching only what changed:
+    /// unregisters the hotkeys no longer wanted and registers the new ones,
+    /// except those in `skip` (the OS refused them before). A hotkey kept by
+    /// the edit stays registered throughout. Returns the newly refused ids.
+    pub fn update(&mut self, wanted: &[HotKey], skip: &HashSet<u32>) -> Vec<u32> {
+        let Some(manager) = &self.manager else {
+            return Vec::new();
+        };
+        self.registered.retain(|&hotkey| {
+            if wanted.contains(&hotkey) {
+                return true;
+            }
+            if let Err(err) = manager.unregister(hotkey) {
+                tracing::debug!(%hotkey, "cannot unregister hotkey: {err}");
+            }
+            false
+        });
+        let new: Vec<HotKey> = wanted
+            .iter()
+            .copied()
+            .filter(|hotkey| !self.registered.contains(hotkey) && !skip.contains(&hotkey.id()))
+            .collect();
+        self.register(&new)
+    }
+}
+
+/// The committed config and everything applied from it. See the module
+/// docs.
+pub struct Controller<A, H = GlobalHotKeyManager> {
+    /// `None` if the config file location is unknown; edits and reloads
+    /// are then refused.
+    path: Option<PathBuf>,
+    state: ConfigState,
+    /// The number the next revision gets.
+    next_revision: u64,
+    board: Soundboard,
+    /// `None` once taken for the shutdown.
+    audio: Option<A>,
+    hotkeys: Hotkeys<H>,
+    /// Ids of the committed hotkeys the OS refused to register.
+    refused: HashSet<u32>,
+    gain: GainRetry,
+    /// Turns the microphone permission into the mic path's capture flag.
+    capture_gate: CaptureGate,
+    /// Reads the microphone permission (the platform's, or a fake).
+    access: fn() -> MicrophoneAccess,
+    shutting_down: bool,
+}
+
+impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
+    /// Loads the config at `path` and applies its master gain and mic
+    /// settings to `audio`. A file that does not load gives the built-in
+    /// default config's board with [`ConfigState::Broken`] (logged), so the
+    /// app always starts; the path is kept, so the fixed file can be
+    /// reloaded. Without a path the built-in default config is used and
+    /// nothing can be saved. Hotkeys are registered later, by
+    /// [`Controller::install_hotkeys`]. `access` reads the microphone
+    /// permission.
+    pub fn start(
+        path: Option<PathBuf>,
+        audio: A,
+        access: fn() -> MicrophoneAccess,
+    ) -> Result<Controller<A, H>> {
+        let (board, state) = initial_board(path.as_deref())?;
+        let mut controller = Controller {
+            path,
+            state,
+            next_revision: 1,
+            board,
+            audio: Some(audio),
+            hotkeys: Hotkeys::disabled(),
+            refused: HashSet::new(),
+            gain: GainRetry::default(),
+            capture_gate: CaptureGate::default(),
+            access,
+            shutting_down: false,
+        };
+        controller.apply_gain();
+        controller.apply_mic();
+        Ok(controller)
+    }
+
+    /// Takes over `hotkeys` and registers the board's hotkeys with it.
+    pub fn install_hotkeys(&mut self, hotkeys: Hotkeys<H>) {
+        self.hotkeys = hotkeys;
+        self.refused = self
+            .hotkeys
+            .replace(self.board.map().hotkeys())
+            .into_iter()
+            .collect();
+    }
+
+    /// The board of the committed config.
+    pub fn map(&self) -> &ActionMap {
+        self.board.map()
+    }
+
+    #[cfg(test)]
+    pub fn board(&self) -> &Soundboard {
+        &self.board
+    }
+
+    pub fn audio(&self) -> Option<&A> {
+        self.audio.as_ref()
+    }
+
+    pub fn audio_mut(&mut self) -> Option<&mut A> {
+        self.audio.as_mut()
+    }
+
+    /// How many hotkeys are registered.
+    pub fn hotkey_count(&self) -> usize {
+        self.hotkeys.len()
+    }
+
+    /// The current committed revision; `None` while the file is broken.
+    #[allow(dead_code)] // wired in task 12
+    pub fn revision(&self) -> Option<&Revision> {
+        match &self.state {
+            ConfigState::Ok(revision) => Some(revision),
+            ConfigState::Broken { .. } => None,
+        }
+    }
+
+    #[allow(dead_code)] // wired in task 12
+    pub fn config_state(&self) -> &ConfigState {
+        &self.state
+    }
+
+    /// Whether closing the main window hides it (true) or quits the app:
+    /// the committed value, true for a missing key and for the fallback
+    /// board.
+    #[allow(dead_code)] // wired in task 12
+    pub fn minimize_to_tray(&self) -> bool {
+        self.board.map().minimize_to_tray()
+    }
+
+    /// Plays sound `id` (see [`Soundboard::play`]). Nothing after shutdown.
+    pub fn play(&self, id: SoundId) {
+        if let Some(audio) = &self.audio {
+            self.board.play(id, audio);
+        }
+    }
+
+    /// Saves `edit` to the config file and applies the committed result.
+    ///
+    /// Refused (with a [`Refusal`]) while the file is broken, without a
+    /// config file and once shutting down. A failed save changes nothing at
+    /// runtime and returns its error (an `EditError` for a refused target).
+    /// On success the revision grows and only the diff is applied: changed
+    /// hotkeys, a changed master gain and a changed `[mic]` table. Sounds
+    /// already decoded are reused, and playing voices continue.
+    pub fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+        let path = self.editable_path()?;
+        let change = list_change(&edit);
+        let committed = edit_config(&path, edit)?;
+        self.commit(&path, committed.raw, change);
+        Ok(())
+    }
+
+    /// The tray's "Mic to call" toggle: flips `[mic] enabled` through
+    /// [`Controller::edit`]. A save that fails applies nothing. Returns
+    /// whether the mic is now enabled.
+    pub fn toggle_mic(&mut self) -> Result<bool> {
+        let enabled = !self.board.map().mic().enabled;
+        self.edit(ConfigEdit::SetMicEnabled(enabled))?;
+        let enabled = self.board.map().mic().enabled;
+        tracing::info!(enabled, "virtual mic toggled");
+        Ok(enabled)
+    }
+
+    /// Re-reads the config file and applies it in full: a new board with
+    /// fresh ids and every sound decoded again, every hotkey registered
+    /// again, the master gain and the mic settings sent again (the engine
+    /// restarts the mic path only if its device changed).
+    ///
+    /// A file that does not load keeps the current board and makes the
+    /// state [`ConfigState::Broken`]; its error is returned. A successful
+    /// reload makes the state `Ok` again and reports what it invalidated.
+    pub fn reload(&mut self) -> Result<Invalidated> {
+        if self.shutting_down {
+            return Err(Refusal::ShuttingDown.into());
+        }
+        let Some(path) = self.path.clone() else {
+            return Err(Refusal::NoConfigFile.into());
+        };
+        let raw = match config::load(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                self.state = ConfigState::Broken {
+                    error: format!("{err:#}"),
+                    path,
+                };
+                return Err(err);
+            }
+        };
+        // The old sounds are released here; voices still playing them hold
+        // their own handles, freed through the garbage queue.
+        self.board = self.board.reloaded(&raw, actions::config_dir_of(&path));
+        self.refused = self
+            .hotkeys
+            .replace(self.board.map().hotkeys())
+            .into_iter()
+            .collect();
+        self.apply_gain();
+        self.apply_mic();
+        self.state = ConfigState::Ok(self.next_revision(raw));
+        Ok(Invalidated)
+    }
+
+    /// Re-applies the mic path if the microphone permission changed the
+    /// capture flag since it was last decided (see
+    /// [`actions::recheck_capture`]).
+    pub fn recheck_capture(&mut self) -> bool {
+        let Some(audio) = &mut self.audio else {
+            return false;
+        };
+        actions::recheck_capture(
+            audio,
+            self.board.map().mic(),
+            &mut self.capture_gate,
+            (self.access)(),
+        )
+    }
+
+    /// Retries a master gain the engine rejected. Returns whether one is
+    /// still pending, so the loop wakes again for it.
+    pub fn retry_gain(&mut self) -> bool {
+        match &self.audio {
+            Some(audio) => self.gain.retry(audio),
+            None => false,
+        }
+    }
+
+    /// Starts the shutdown: from now on edits and reloads are refused, a
+    /// pending master gain is dropped and every hotkey is unregistered.
+    pub fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+        self.gain.clear();
+        self.hotkeys.unregister_all();
+    }
+
+    /// Hands the audio over for its shutdown; `None` if already taken.
+    pub fn take_audio(&mut self) -> Option<A> {
+        self.audio.take()
+    }
+
+    /// The config path, if edits are allowed now.
+    fn editable_path(&self) -> Result<PathBuf, Refusal> {
+        if self.shutting_down {
+            return Err(Refusal::ShuttingDown);
+        }
+        if let ConfigState::Broken { .. } = self.state {
+            return Err(Refusal::Broken);
+        }
+        self.path.clone().ok_or(Refusal::NoConfigFile)
+    }
+
+    /// Applies the committed `raw` of an edit that changed the entries by
+    /// `change`.
+    fn commit(&mut self, path: &Path, raw: RawConfig, change: ListChange) {
+        let old_gain = self.board.map().master_gain();
+        let mic_changed = match &self.state {
+            ConfigState::Ok(revision) => revision.raw.mic != raw.mic,
+            ConfigState::Broken { .. } => true,
+        };
+        self.board
+            .rebuild(&raw, actions::config_dir_of(path), change);
+        self.update_hotkeys();
+        if self.board.map().master_gain() != old_gain {
+            self.apply_gain();
+        }
+        if mic_changed {
+            self.apply_mic();
+        }
+        self.state = ConfigState::Ok(self.next_revision(raw));
+    }
+
+    /// Registers only the hotkeys the board changed; a hotkey refused
+    /// before is not tried again while the config keeps it.
+    fn update_hotkeys(&mut self) {
+        let wanted = self.board.map().hotkeys();
+        let ids: HashSet<u32> = wanted.iter().map(HotKey::id).collect();
+        self.refused.retain(|id| ids.contains(id));
+        let refused = self.hotkeys.update(wanted, &self.refused);
+        self.refused.extend(refused);
+    }
+
+    /// Sends the board's master gain through the retry.
+    fn apply_gain(&mut self) {
+        if let Some(audio) = &self.audio {
+            self.gain.set(self.board.map().master_gain(), audio);
+        }
+    }
+
+    /// Sends the board's mic settings, deciding the capture from the
+    /// microphone permission.
+    fn apply_mic(&mut self) {
+        let Some(audio) = &mut self.audio else {
+            return;
+        };
+        let mic = self.board.map().mic();
+        let capture = self.capture_gate.capture((self.access)(), mic);
+        actions::apply_mic(audio, mic, capture);
+    }
+
+    fn next_revision(&mut self, raw: RawConfig) -> Revision {
+        let number = self.next_revision;
+        self.next_revision += 1;
+        Revision { number, raw }
+    }
+}
+
+/// The board and state to start with, see [`Controller::start`].
+fn initial_board(path: Option<&Path>) -> Result<(Soundboard, ConfigState)> {
+    let Some(path) = path else {
+        tracing::warn!("no config file; using the built-in default config");
+        let raw = actions::fallback_config()?;
+        let board = Soundboard::load(&raw, Path::new("."));
+        return Ok((board, ConfigState::Ok(Revision { number: 0, raw })));
+    };
+    match config::load(path) {
+        Ok(raw) => {
+            let board = Soundboard::load(&raw, actions::config_dir_of(path));
+            Ok((board, ConfigState::Ok(Revision { number: 0, raw })))
+        }
+        Err(err) => {
+            tracing::error!(
+                "{err:#}; using the built-in default config until the file is fixed and reloaded"
+            );
+            let state = ConfigState::Broken {
+                error: format!("{err:#}"),
+                path: path.to_owned(),
+            };
+            Ok((actions::fallback_board()?, state))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::fs;
+
+    use babound_engine::{MicSettings, Sound};
+    use global_hotkey::hotkey::{Code, Modifiers};
+
+    use super::*;
+    use crate::actions::mic_settings;
+    use crate::config::{DEFAULT_CONFIG, RawSound, builtin};
+    use crate::config_edit::EditError;
+    use crate::test_support::TempDir;
+
+    /// Records every call; `accept_gain` decides whether the engine takes a
+    /// master gain.
+    struct FakeAudio {
+        plays: RefCell<Vec<String>>,
+        /// Every master gain sent, accepted or not.
+        gains: RefCell<Vec<f32>>,
+        accept_gain: Cell<bool>,
+        mics: Vec<Option<MicSettings>>,
+    }
+
+    impl FakeAudio {
+        fn new() -> FakeAudio {
+            FakeAudio {
+                plays: RefCell::new(Vec::new()),
+                gains: RefCell::new(Vec::new()),
+                accept_gain: Cell::new(true),
+                mics: Vec::new(),
+            }
+        }
+    }
+
+    impl AudioControl for FakeAudio {
+        fn play(&self, sound: &Sound, _gain: f32) -> bool {
+            self.plays.borrow_mut().push(sound.label().to_string());
+            true
+        }
+
+        fn set_master_gain(&self, gain: f32) -> bool {
+            self.gains.borrow_mut().push(gain);
+            self.accept_gain.get()
+        }
+
+        fn set_mic(&mut self, settings: Option<MicSettings>) -> Result<()> {
+            self.mics.push(settings);
+            Ok(())
+        }
+    }
+
+    /// Tracks what the OS would have registered, and rejects like it does.
+    #[derive(Default)]
+    struct FakeBackend {
+        live: RefCell<HashSet<HotKey>>,
+        /// Every successful registration, in order.
+        registrations: RefCell<Vec<HotKey>>,
+        /// Hotkeys the "OS" refuses (taken by another app).
+        taken: HashSet<HotKey>,
+    }
+
+    impl HotkeyBackend for FakeBackend {
+        fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
+            if self.taken.contains(&hotkey) {
+                return Err(global_hotkey::Error::FailedToRegister(hotkey.to_string()));
+            }
+            if !self.live.borrow_mut().insert(hotkey) {
+                return Err(global_hotkey::Error::AlreadyRegistered(hotkey));
+            }
+            self.registrations.borrow_mut().push(hotkey);
+            Ok(())
+        }
+
+        fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
+            if self.live.borrow_mut().remove(&hotkey) {
+                Ok(())
+            } else {
+                Err(global_hotkey::Error::FailedToUnRegister(hotkey))
+            }
+        }
+    }
+
+    type TestController = Controller<FakeAudio, FakeBackend>;
+
+    fn key(code: Code) -> HotKey {
+        HotKey::new(Some(Modifiers::SHIFT), code)
+    }
+
+    fn ctrl_shift(code: Code) -> HotKey {
+        HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), code)
+    }
+
+    fn with_backend(backend: FakeBackend) -> Hotkeys<FakeBackend> {
+        Hotkeys::with_manager(Some(backend))
+    }
+
+    fn live(hotkeys: &Hotkeys<FakeBackend>) -> HashSet<HotKey> {
+        hotkeys.manager.as_ref().unwrap().live.borrow().clone()
+    }
+
+    fn registrations(hotkeys: &Hotkeys<FakeBackend>) -> Vec<HotKey> {
+        hotkeys
+            .manager
+            .as_ref()
+            .unwrap()
+            .registrations
+            .borrow()
+            .clone()
+    }
+
+    fn granted() -> MicrophoneAccess {
+        MicrophoneAccess::Granted
+    }
+
+    fn denied() -> MicrophoneAccess {
+        MicrophoneAccess::Denied
+    }
+
+    fn write_config(dir: &TempDir, text: &str) -> PathBuf {
+        let path = dir.path().join("config.toml");
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// A controller on the config file `text`, with a fake hotkey manager.
+    fn started(dir: &TempDir, text: &str) -> (TestController, PathBuf) {
+        let path = write_config(dir, text);
+        let mut controller =
+            TestController::start(Some(path.clone()), FakeAudio::new(), granted).unwrap();
+        controller.install_hotkeys(with_backend(FakeBackend::default()));
+        (controller, path)
+    }
+
+    fn audio(controller: &TestController) -> &FakeAudio {
+        controller.audio().unwrap()
+    }
+
+    fn labels(controller: &TestController) -> Vec<String> {
+        controller
+            .map()
+            .sound_items()
+            .iter()
+            .map(|item| item.label.clone())
+            .collect()
+    }
+
+    fn ids_by_label(controller: &TestController) -> HashMap<String, SoundId> {
+        controller
+            .map()
+            .sound_items()
+            .iter()
+            .map(|item| (item.label.clone(), item.id))
+            .collect()
+    }
+
+    /// The labels of the built-in sounds except the demo, in registry order.
+    fn template_labels() -> Vec<String> {
+        config::listed_builtins()
+            .iter()
+            .map(|entry| entry.label.to_owned())
+            .collect()
+    }
+
+    fn revision_number(controller: &TestController) -> Option<u64> {
+        controller.revision().map(|revision| revision.number)
+    }
+
+    fn refusal(err: &anyhow::Error) -> Option<Refusal> {
+        err.downcast_ref::<Refusal>().copied()
+    }
+
+    const MIC_CONFIG: &str = "# my comment\nmaster_gain = 0.5\n\n\
+                              [mic]\nenabled = false # keep me\nvirtual_device = \"Cable\"\n";
+
+    /// Stop all, one built-in with a hotkey and one user entry.
+    const EDITABLE: &str = "stop_all_hotkey = \"Ctrl+Shift+0\"\n\
+                            [[sound]]\nname = \"Rim\"\npath = \"builtin:rimshot\"\nhotkey = \"Ctrl+Shift+1\"\n\
+                            [[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\nhotkey = \"Ctrl+Shift+2\"\n";
+
+    fn mine() -> RawSound {
+        RawSound {
+            name: "Mine".into(),
+            path: "builtin:demo".into(),
+            hotkey: Some("Ctrl+Shift+2".into()),
+            gain: 1.0,
+        }
+    }
+
+    // --- Hotkeys -----------------------------------------------------------
+
+    #[test]
+    fn replace_keeps_a_hotkey_shared_by_old_and_new_config() {
+        let (a, b, c) = (key(Code::Digit1), key(Code::Digit2), key(Code::Digit3));
+        let mut hotkeys = with_backend(FakeBackend::default());
+        assert!(hotkeys.register(&[a, b]).is_empty());
+        assert!(hotkeys.replace(&[b, c]).is_empty());
+        assert_eq!(hotkeys.registered, vec![b, c]);
+        assert_eq!(live(&hotkeys), HashSet::from([b, c]));
+    }
+
+    #[test]
+    fn failed_registration_is_skipped_and_reported() {
+        let (a, c) = (key(Code::Digit1), key(Code::Digit3));
+        let mut hotkeys = with_backend(FakeBackend {
+            taken: HashSet::from([c]),
+            ..FakeBackend::default()
+        });
+        assert_eq!(hotkeys.register(&[a, c]), [c.id()]);
+        assert_eq!(hotkeys.registered, vec![a]);
+        assert_eq!(live(&hotkeys), HashSet::from([a]));
+        // Quitting later unregisters only what was registered, cleanly.
+        hotkeys.unregister_all();
+        assert!(hotkeys.registered.is_empty());
+        assert!(live(&hotkeys).is_empty());
+    }
+
+    #[test]
+    fn unregister_all_leaves_nothing_registered() {
+        let mut hotkeys = with_backend(FakeBackend::default());
+        hotkeys.register(&[key(Code::Digit1), key(Code::Digit2)]);
+        hotkeys.unregister_all();
+        assert!(hotkeys.registered.is_empty());
+        assert!(live(&hotkeys).is_empty());
+    }
+
+    #[test]
+    fn disabled_hotkeys_register_nothing_and_refuse_nothing() {
+        let mut hotkeys = Hotkeys::<FakeBackend>::disabled();
+        assert!(hotkeys.register(&[key(Code::Digit1)]).is_empty());
+        assert!(hotkeys.registered.is_empty());
+        assert!(hotkeys.replace(&[key(Code::Digit2)]).is_empty());
+        assert!(
+            hotkeys
+                .update(&[key(Code::Digit3)], &HashSet::new())
+                .is_empty()
+        );
+        assert_eq!(hotkeys.len(), 0);
+    }
+
+    #[test]
+    fn update_touches_only_the_changed_hotkeys() {
+        let (a, b, c, d) = (
+            key(Code::Digit1),
+            key(Code::Digit2),
+            key(Code::Digit3),
+            key(Code::Digit4),
+        );
+        let mut hotkeys = with_backend(FakeBackend {
+            taken: HashSet::from([d]),
+            ..FakeBackend::default()
+        });
+        hotkeys.register(&[a, b]);
+        assert_eq!(hotkeys.update(&[b, c, d], &HashSet::new()), [d.id()]);
+        assert_eq!(live(&hotkeys), HashSet::from([b, c]));
+        // `b` was registered once, never again.
+        assert_eq!(registrations(&hotkeys), [a, b, c]);
+        // A refused hotkey in `skip` is not tried again.
+        assert!(
+            hotkeys
+                .update(&[b, c, d], &HashSet::from([d.id()]))
+                .is_empty()
+        );
+        assert_eq!(registrations(&hotkeys), [a, b, c]);
+    }
+
+    // --- The diff of an edit -------------------------------------------
+
+    #[test]
+    fn only_adds_and_removals_change_the_list() {
+        let rimshot = builtin("rimshot").unwrap();
+        let canonical = |expected| EntryTarget::Canonical {
+            builtin: rimshot,
+            expected,
+        };
+        let entry = EntryTarget::Entry {
+            index: 3,
+            expected: mine(),
+        };
+        let add = ConfigEdit::AddSound {
+            name: "x".into(),
+            path: "x.wav".into(),
+        };
+        assert_eq!(list_change(&add), ListChange::Added);
+        assert_eq!(
+            list_change(&ConfigEdit::RemoveSound {
+                target: entry.clone()
+            }),
+            ListChange::Removed(3)
+        );
+        assert_eq!(
+            list_change(&ConfigEdit::RemoveSound {
+                target: canonical(Some((1, mine())))
+            }),
+            ListChange::Removed(1)
+        );
+        for edit in [
+            ConfigEdit::RemoveSound {
+                target: canonical(None),
+            },
+            ConfigEdit::SetName {
+                target: entry.clone(),
+                name: "y".into(),
+            },
+            ConfigEdit::SetHotkey {
+                target: canonical(None),
+                hotkey: Some("Shift+1".into()),
+            },
+            ConfigEdit::SetStopAllHotkey(None),
+            ConfigEdit::SetMasterGain(0.5),
+            ConfigEdit::SetMinimizeToTray(false),
+            ConfigEdit::SetMicEnabled(true),
+        ] {
+            assert_eq!(list_change(&edit), ListChange::Metadata, "{edit:?}");
+        }
+    }
+
+    // --- Startup -----------------------------------------------------------
+
+    #[test]
+    fn startup_applies_the_config_master_gain_and_mic() {
+        let dir = TempDir::new("controller-startup");
+        let (controller, _) = started(
+            &dir,
+            "master_gain = 0.5\nminimize_to_tray = false\n\
+             [mic]\nenabled = true\nvirtual_device = \"Cable\"\n",
+        );
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+        assert_eq!(
+            audio(&controller).mics,
+            [mic_settings(controller.map().mic(), true)]
+        );
+        assert_eq!(revision_number(&controller), Some(0));
+        assert!(!controller.minimize_to_tray());
+    }
+
+    #[test]
+    fn startup_registers_the_hotkeys_once_installed() {
+        let dir = TempDir::new("controller-startup-hotkeys");
+        let path = write_config(&dir, EDITABLE);
+        let mut controller = TestController::start(Some(path), FakeAudio::new(), granted).unwrap();
+        assert_eq!(controller.hotkey_count(), 0);
+        controller.install_hotkeys(with_backend(FakeBackend {
+            taken: HashSet::from([ctrl_shift(Code::Digit2)]),
+            ..FakeBackend::default()
+        }));
+        assert_eq!(controller.hotkey_count(), 2);
+        assert_eq!(
+            controller.refused,
+            HashSet::from([ctrl_shift(Code::Digit2).id()])
+        );
+    }
+
+    #[test]
+    fn startup_without_a_config_file_uses_the_template_and_saves_nothing() {
+        let mut controller = TestController::start(None, FakeAudio::new(), granted).unwrap();
+        assert_eq!(labels(&controller), template_labels());
+        assert!(controller.minimize_to_tray());
+        assert_eq!(
+            controller.revision().map(|revision| &revision.raw),
+            Some(&config::parse(DEFAULT_CONFIG).unwrap())
+        );
+        let err = controller.toggle_mic().unwrap_err();
+        assert_eq!(refusal(&err), Some(Refusal::NoConfigFile));
+        let err = controller.reload().unwrap_err();
+        assert_eq!(refusal(&err), Some(Refusal::NoConfigFile));
+        // Only the startup's mic off was sent.
+        assert_eq!(audio(&controller).mics, [None]);
+    }
+
+    #[test]
+    fn a_broken_file_at_start_gives_the_fallback_board_and_refuses_edits() {
+        let dir = TempDir::new("controller-broken-start");
+        for (text, tag) in [
+            ("master_gain = [\n", "malformed"),
+            (
+                "master_gain = \"loud\"\n[mic]\nenabled = false\n",
+                "wrong type",
+            ),
+        ] {
+            let (mut controller, path) = started(&dir, text);
+            assert_eq!(labels(&controller), template_labels(), "{tag}");
+            assert_eq!(*audio(&controller).gains.borrow(), [1.0], "{tag}");
+            assert!(controller.minimize_to_tray(), "{tag}");
+            assert_eq!(controller.revision(), None, "{tag}");
+            match controller.config_state() {
+                ConfigState::Broken { error, path: at } => {
+                    assert!(error.contains("config.toml"), "{tag}: {error}");
+                    assert_eq!(at, &path, "{tag}");
+                }
+                state => panic!("{tag}: {state:?}"),
+            }
+            // The mic toggle saves nothing and applies nothing.
+            let err = controller.toggle_mic().unwrap_err();
+            assert_eq!(refusal(&err), Some(Refusal::Broken), "{tag}");
+            assert!(!controller.map().mic().enabled, "{tag}");
+            assert_eq!(audio(&controller).mics.len(), 1, "{tag}");
+            let err = controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap_err();
+            assert_eq!(refusal(&err), Some(Refusal::Broken), "{tag}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{tag}");
+        }
+    }
+
+    // --- Edits -------------------------------------------------------------
+
+    #[test]
+    fn toggle_mic_persists_and_applies() {
+        let dir = TempDir::new("controller-toggle");
+        let (mut controller, path) = started(&dir, MIC_CONFIG);
+        assert_eq!(audio(&controller).mics, [None]);
+
+        assert!(controller.toggle_mic().unwrap());
+        assert!(controller.map().mic().enabled);
+        assert_eq!(
+            audio(&controller).mics[1],
+            mic_settings(controller.map().mic(), true)
+        );
+        assert_eq!(
+            audio(&controller).mics[1].as_ref().unwrap().device_match,
+            "Cable"
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("enabled = true # keep me"), "{text}");
+        assert!(text.contains("# my comment"), "{text}");
+        assert!(config::load(&path).unwrap().mic.enabled);
+        assert_eq!(revision_number(&controller), Some(1));
+
+        assert!(!controller.toggle_mic().unwrap());
+        assert_eq!(audio(&controller).mics.last(), Some(&None));
+        assert!(!config::load(&path).unwrap().mic.enabled);
+        assert_eq!(revision_number(&controller), Some(2));
+        // Only the mic changed: no gain or play was sent after startup.
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+        assert!(audio(&controller).plays.borrow().is_empty());
+    }
+
+    #[test]
+    fn toggle_mic_takes_the_mic_table_from_the_committed_file() {
+        let dir = TempDir::new("controller-toggle-committed");
+        let (mut controller, path) = started(&dir, MIC_CONFIG);
+        // The file's device changed by hand since it was loaded.
+        fs::write(&path, MIC_CONFIG.replace("\"Cable\"", "\"Other cable\"")).unwrap();
+        assert!(controller.toggle_mic().unwrap());
+        assert_eq!(controller.map().mic().virtual_device, "Other cable");
+        assert_eq!(
+            audio(&controller).mics[1].as_ref().unwrap().device_match,
+            "Other cable"
+        );
+    }
+
+    #[test]
+    fn toggle_mic_decides_the_capture_from_the_permission() {
+        let dir = TempDir::new("controller-toggle-capture");
+        let path = write_config(&dir, MIC_CONFIG);
+        let mut controller = TestController::start(Some(path), FakeAudio::new(), denied).unwrap();
+        controller.toggle_mic().unwrap();
+        assert!(!audio(&controller).mics[1].as_ref().unwrap().capture);
+    }
+
+    #[test]
+    fn a_mic_toggle_that_fails_to_save_applies_nothing() {
+        let dir = TempDir::new("controller-toggle-fails");
+        let (mut controller, path) = started(&dir, MIC_CONFIG);
+        // The file broke after startup.
+        fs::write(&path, "master_gain = \"loud\"\n").unwrap();
+        assert!(controller.toggle_mic().is_err());
+        assert!(!controller.map().mic().enabled);
+        assert_eq!(audio(&controller).mics, [None]);
+        assert_eq!(revision_number(&controller), Some(0));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "master_gain = \"loud\"\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_leaves_the_runtime_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("controller-write-fails");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let ids = ids_by_label(&controller);
+        let live_before = live(&controller.hotkeys);
+        // A first edit creates the lock file; then no temp file can be made.
+        controller
+            .edit(ConfigEdit::SetMinimizeToTray(true))
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let results = [
+            controller.edit(ConfigEdit::SetMasterGain(0.25)),
+            controller.toggle_mic().map(|_| ()),
+            controller.edit(ConfigEdit::SetStopAllHotkey(None)),
+        ];
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        for result in results {
+            let err = result.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("failed to write config"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(audio(&controller).mics, [None]);
+        assert_eq!(controller.map().master_gain(), 1.0);
+        assert!(!controller.map().mic().enabled);
+        assert_eq!(ids_by_label(&controller), ids);
+        assert_eq!(live(&controller.hotkeys), live_before);
+        assert_eq!(revision_number(&controller), Some(1));
+    }
+
+    #[test]
+    fn a_changed_target_is_refused_and_changes_nothing() {
+        let dir = TempDir::new("controller-target-changed");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let stale = RawSound {
+            name: "Theirs".into(),
+            ..mine()
+        };
+        let err = controller
+            .edit(ConfigEdit::SetName {
+                target: EntryTarget::Entry {
+                    index: 1,
+                    expected: stale,
+                },
+                name: "Ours".into(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<EditError>(),
+            Some(&EditError::TargetChanged)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), EDITABLE);
+        assert!(labels(&controller).contains(&"Mine".to_string()));
+        assert_eq!(revision_number(&controller), Some(0));
+    }
+
+    #[test]
+    fn a_name_edit_keeps_the_ids_and_decodes_nothing() {
+        let dir = TempDir::new("controller-rename");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let ids = ids_by_label(&controller);
+        let decodes = controller.board().decodes();
+        let registered = registrations(&controller.hotkeys);
+
+        controller
+            .edit(ConfigEdit::SetName {
+                target: EntryTarget::Entry {
+                    index: 1,
+                    expected: mine(),
+                },
+                name: "Ours".into(),
+            })
+            .unwrap();
+        assert_eq!(controller.board().decodes(), decodes);
+        let after = ids_by_label(&controller);
+        assert_eq!(after["Ours"], ids["Mine"]);
+        assert_eq!(after["Rimshot"], ids["Rimshot"]);
+        assert!(fs::read_to_string(&path).unwrap().contains("\"Ours\""));
+        // Nothing else was applied: no hotkey, gain or mic.
+        assert_eq!(registrations(&controller.hotkeys), registered);
+        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(audio(&controller).mics, [None]);
+        assert_eq!(revision_number(&controller), Some(1));
+    }
+
+    #[test]
+    fn a_hotkey_edit_registers_only_the_changed_hotkey() {
+        let dir = TempDir::new("controller-hotkey-edit");
+        let (mut controller, _) = started(&dir, EDITABLE);
+        let mine_id = ids_by_label(&controller)["Mine"];
+        controller
+            .edit(ConfigEdit::SetHotkey {
+                target: EntryTarget::Entry {
+                    index: 1,
+                    expected: mine(),
+                },
+                hotkey: Some("Ctrl+Shift+3".into()),
+            })
+            .unwrap();
+        let (one, two, three, zero) = (
+            ctrl_shift(Code::Digit1),
+            ctrl_shift(Code::Digit2),
+            ctrl_shift(Code::Digit3),
+            ctrl_shift(Code::Digit0),
+        );
+        assert_eq!(live(&controller.hotkeys), HashSet::from([one, three, zero]));
+        // The startup's three, then only the new one.
+        let registered = registrations(&controller.hotkeys);
+        assert_eq!(registered.len(), 4);
+        assert_eq!(registered[3], three);
+        assert!(!live(&controller.hotkeys).contains(&two));
+        assert_eq!(
+            controller.map().for_hotkey(three.id()),
+            Some(actions::Action::Play(mine_id))
+        );
+    }
+
+    #[test]
+    fn a_refused_hotkey_is_tried_again_only_once_the_config_drops_it() {
+        let dir = TempDir::new("controller-refused");
+        let path = write_config(&dir, EDITABLE);
+        let mut controller = TestController::start(Some(path), FakeAudio::new(), granted).unwrap();
+        let two = ctrl_shift(Code::Digit2);
+        controller.install_hotkeys(with_backend(FakeBackend {
+            taken: HashSet::from([two]),
+            ..FakeBackend::default()
+        }));
+        assert_eq!(controller.refused, HashSet::from([two.id()]));
+        // An unrelated edit keeps the refusal without trying again.
+        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+        assert_eq!(controller.refused, HashSet::from([two.id()]));
+        // Dropping the hotkey forgets the refusal.
+        let target = || EntryTarget::Entry {
+            index: 1,
+            expected: mine(),
+        };
+        controller
+            .edit(ConfigEdit::SetHotkey {
+                target: target(),
+                hotkey: None,
+            })
+            .unwrap();
+        assert!(controller.refused.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_master_gain_is_retried_and_superseded() {
+        let dir = TempDir::new("controller-gain-retry");
+        let (mut controller, _) = started(&dir, EDITABLE);
+        assert!(!controller.retry_gain());
+        audio(&controller).accept_gain.set(false);
+
+        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+        assert_eq!(controller.gain.pending(), Some(0.5));
+        assert!(controller.retry_gain());
+        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5, 0.5]);
+
+        // A newer revision replaces the pending value.
+        controller.edit(ConfigEdit::SetMasterGain(0.25)).unwrap();
+        assert_eq!(controller.gain.pending(), Some(0.25));
+        // An edit that keeps the gain leaves the pending value alone.
+        controller
+            .edit(ConfigEdit::SetMinimizeToTray(false))
+            .unwrap();
+        assert_eq!(controller.gain.pending(), Some(0.25));
+
+        audio(&controller).accept_gain.set(true);
+        assert!(!controller.retry_gain());
+        assert_eq!(controller.gain.pending(), None);
+        assert_eq!(audio(&controller).gains.borrow().last(), Some(&0.25));
+        // Nothing left to send.
+        let sent = audio(&controller).gains.borrow().len();
+        assert!(!controller.retry_gain());
+        assert_eq!(audio(&controller).gains.borrow().len(), sent);
+    }
+
+    #[test]
+    fn edits_and_reloads_are_refused_during_shutdown() {
+        let dir = TempDir::new("controller-shutdown");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        audio(&controller).accept_gain.set(false);
+        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+
+        controller.begin_shutdown();
+        assert!(live(&controller.hotkeys).is_empty());
+        assert_eq!(controller.gain.pending(), None);
+        for err in [
+            controller
+                .edit(ConfigEdit::SetMasterGain(0.25))
+                .unwrap_err(),
+            controller.toggle_mic().unwrap_err(),
+            controller.reload().map(|_| ()).unwrap_err(),
+        ] {
+            assert_eq!(refusal(&err), Some(Refusal::ShuttingDown));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert!(!controller.retry_gain());
+
+        let audio = controller.take_audio().unwrap();
+        assert_eq!(*audio.gains.borrow(), [1.0, 0.5]);
+        assert!(controller.take_audio().is_none());
+        // Without the audio nothing plays.
+        controller.play(SoundId(0));
+    }
+
+    // --- Reloads -----------------------------------------------------------
+
+    #[test]
+    fn a_failed_reload_keeps_the_board_and_breaks_the_state_until_a_good_one() {
+        let dir = TempDir::new("controller-reload-broken");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let ids = ids_by_label(&controller);
+
+        fs::write(&path, "master_gain = [\n").unwrap();
+        let err = controller.reload().unwrap_err();
+        assert!(format!("{err:#}").contains("config"), "{err:#}");
+        assert_eq!(ids_by_label(&controller), ids);
+        assert!(matches!(
+            controller.config_state(),
+            ConfigState::Broken { .. }
+        ));
+        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(audio(&controller).mics, [None]);
+        // Editing waits for the fix.
+        let err = controller.toggle_mic().unwrap_err();
+        assert_eq!(refusal(&err), Some(Refusal::Broken));
+
+        // A missing file is a failed reload too.
+        fs::remove_file(&path).unwrap();
+        assert!(controller.reload().is_err());
+        assert_eq!(ids_by_label(&controller), ids);
+
+        // The fixed file restores editing, under fresh ids.
+        fs::write(&path, EDITABLE.replace("Mine", "Fixed")).unwrap();
+        let _ = controller.reload().unwrap();
+        assert_eq!(revision_number(&controller), Some(1));
+        let after = ids_by_label(&controller);
+        assert!(after.contains_key("Fixed"));
+        assert!(after.values().all(|id| !ids.values().any(|old| old == id)));
+        assert!(controller.toggle_mic().unwrap());
+        assert_eq!(revision_number(&controller), Some(2));
+    }
+
+    #[test]
+    fn a_reload_after_a_broken_start_installs_the_fixed_file() {
+        let dir = TempDir::new("controller-broken-fixed");
+        let (mut controller, path) = started(&dir, "master_gain = [\n");
+        fs::write(
+            &path,
+            "master_gain = 0.5\n[[sound]]\nname = \"fixed\"\npath = \"builtin:demo\"\n",
+        )
+        .unwrap();
+        let _ = controller.reload().unwrap();
+        let labels = labels(&controller);
+        assert_eq!(labels.len(), 13);
+        assert_eq!(labels.last().map(String::as_str), Some("fixed"));
+        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5]);
+        assert!(matches!(controller.config_state(), ConfigState::Ok(_)));
+        controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
+    }
+
+    #[test]
+    fn a_reload_applies_the_mic_table_with_the_capture_permission() {
+        let dir = TempDir::new("controller-reload-mic");
+        let path = write_config(&dir, "master_gain = 1.0\n");
+        let mut controller =
+            TestController::start(Some(path.clone()), FakeAudio::new(), denied).unwrap();
+
+        fs::write(
+            &path,
+            "[mic]\nenabled = true\nvirtual_device = \"Cable\"\nmic_gain = 0.25\n",
+        )
+        .unwrap();
+        let _ = controller.reload().unwrap();
+        assert!(controller.map().mic().enabled);
+        let mics = &audio(&controller).mics;
+        assert_eq!(mics.len(), 2);
+        let sent = mics[1].as_ref().unwrap();
+        assert_eq!(sent.device_match, "Cable");
+        assert_eq!(sent.mic_gain, 0.25);
+        assert!(!sent.capture);
+
+        // Turning it off again in the file turns the mic path off.
+        fs::write(&path, "[mic]\nenabled = false\n").unwrap();
+        let _ = controller.reload().unwrap();
+        assert_eq!(audio(&controller).mics.last(), Some(&None));
+    }
+
+    #[test]
+    fn a_reload_with_a_changed_mic_table_keeps_hotkeys_and_sounds_under_fresh_ids() {
+        let dir = TempDir::new("controller-reload-mic-only");
+        let mic = |gain| format!("{EDITABLE}[mic]\nenabled = true\nmic_gain = {gain}\n");
+        let (mut controller, path) = started(&dir, &mic("1.0"));
+        let before = controller.map().clone();
+
+        fs::write(&path, mic("0.5")).unwrap();
+        let _ = controller.reload().unwrap();
+        let after = controller.map();
+        assert_eq!(after.hotkeys(), before.hotkeys());
+        let same = |items: &[actions::SoundItem]| -> Vec<(String, Option<HotKey>)> {
+            items
+                .iter()
+                .map(|item| (item.label.clone(), item.hotkey))
+                .collect()
+        };
+        assert_eq!(same(after.sound_items()), same(before.sound_items()));
+        let before_ids: Vec<SoundId> = before.sound_items().iter().map(|i| i.id).collect();
+        assert!(
+            after
+                .sound_items()
+                .iter()
+                .all(|item| !before_ids.contains(&item.id))
+        );
+        let mics = &audio(&controller).mics;
+        assert_eq!(mics.len(), 2);
+        assert_eq!(mics[0].as_ref().unwrap().mic_gain, 1.0);
+        assert_eq!(mics[1].as_ref().unwrap().mic_gain, 0.5);
+        // The master gain is re-sent unchanged.
+        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 1.0]);
+        assert_eq!(live(&controller.hotkeys).len(), 3);
+    }
+
+    #[test]
+    fn a_rechecked_permission_reapplies_the_mic_path() {
+        let dir = TempDir::new("controller-recheck");
+        let path = write_config(&dir, "[mic]\nenabled = true\nvirtual_device = \"Cable\"\n");
+        let mut controller = TestController::start(Some(path), FakeAudio::new(), granted).unwrap();
+        assert!(!controller.recheck_capture());
+        controller.access = denied;
+        assert!(controller.recheck_capture());
+        assert!(!audio(&controller).mics[1].as_ref().unwrap().capture);
+    }
+
+    #[test]
+    fn play_reaches_the_audio() {
+        let dir = TempDir::new("controller-play");
+        let (controller, _) = started(&dir, EDITABLE);
+        let id = ids_by_label(&controller)["Rimshot"];
+        controller.play(id);
+        assert_eq!(audio(&controller).plays.borrow().len(), 1);
+    }
+}

@@ -163,28 +163,28 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Modify: `crates/app/src/actions.rs`, `crates/app/src/main.rs` (declare the module)
 - Adapt (old tray): `crates/app/src/tray_app.rs`: `Hotkeys` and the `HotkeyBackend` trait (with its fake) move from `tray_app.rs` into `controller.rs`. The tray holds the `Controller`; its reload and mic toggle go through it, and its `ControlFlow::WaitUntil` also wakes for a pending `GainRetry`. Its existing tests move with `Hotkeys` or are adapted.
 
-- [ ] `Controller<A: AudioControl, H: HotkeyBackend>` owns:
+- [x] `Controller<A: AudioControl, H: HotkeyBackend>` owns:
   - the config path;
   - `ConfigState::{Ok(revision), Broken { error, path }}`;
   - the board, the decode cache and the `minimize_to_tray` value;
   - a `refused` hotkey set (ids the OS rejected);
   - a `shutting_down` flag.
-- [ ] Every edit from the window or the tray goes through `Controller::edit`, in order on the loop thread:
+- [x] Every edit from the window or the tray goes through `Controller::edit`, in order on the loop thread:
   - refused while broken, without a path, or shutting down;
   - on success, bump the revision and apply the diff;
   - on failure, change nothing and return the error for the window.
   - The tray's mic toggle no longer applies a value it failed to save.
-- [ ] Apply a diff without re-decoding or touching voices:
+- [x] Apply a diff without re-decoding or touching voices:
   - re-register only changed hotkeys, or defer them while suspended (task 6);
   - set the master gain through `GainRetry`, which keeps the latest committed value pending until `set_master_gain` accepts it, is retried on every loop tick, and is superseded by a newer revision;
   - apply mic settings only when `[mic]` changed;
-  - rebuild the `TrayModel` (task 9).
-- [ ] Reload and broken configs:
+  - rebuild the `TrayModel` (task 9). (Until task 9 the old tray rebuilds its menu after a reload and updates the mic toggle text after a toggle.)
+- [x] Reload and broken configs:
   - At start, a file that does not parse gives the fallback board with `Broken`.
   - A failed reload keeps the current board and sets `Broken`.
   - A successful reload restores `Ok`, re-decodes, allocates fresh ids, and reports that drafts, auditions and captures are invalidated.
-- [ ] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): `Controller::revision` and `Controller::config_state` (the window's readers), and the invalidation report a reload returns, if the tray does not read it.
-- [ ] Tests (a fake `AudioControl` and the fake `HotkeyBackend`):
+- [x] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): `Controller::revision` and `Controller::config_state` (the window's readers), and the invalidation report a reload returns, if the tray does not read it. In the code: `Controller::revision`, `Controller::config_state` and `Controller::minimize_to_tray` (the close decision's reader). The invalidation report (`Invalidated`, a unit struct) needs no allow: the tray's reload receives it. Task 3's allows on `ListChange`, `SoundList::recompose` and `Soundboard::rebuild` are gone, since `Controller::edit` now calls the rebuild.
+- [x] Tests (a fake `AudioControl` and the fake `HotkeyBackend`):
   - a failed write leaves the runtime unchanged;
   - a mic toggle that fails to save applies nothing;
   - a rejected master gain is retried and superseded by a newer value;
@@ -192,7 +192,7 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
   - a broken file at start and after a reload, then a successful reload restoring editing;
   - edits refused during shutdown;
   - the moved `Hotkeys` tests.
-- [ ] Run the project test suite. It must pass before task 6.
+- [x] Run the project test suite. It must pass before task 6.
 
 ### Task 6: Hotkey capture, suspension and display
 

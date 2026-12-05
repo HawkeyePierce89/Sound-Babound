@@ -657,19 +657,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::actions::{ActionMap, apply_config, load_board, mic_settings, toggle_mic};
-    use crate::config::{MicConfig, ResolvedConfig};
+    use crate::actions::mic_settings;
+    use crate::config::MicConfig;
+    use crate::controller::Controller;
+    use crate::platform::MicrophoneAccess;
     use crate::test_support::TempDir;
-
-    fn sample_config() -> ResolvedConfig {
-        ResolvedConfig {
-            master_gain: 0.75,
-            stop_all_hotkey: None,
-            sounds: Vec::new(),
-            mic: MicConfig::default(),
-            minimize_to_tray: true,
-        }
-    }
 
     fn mic_on(device: &str) -> MicConfig {
         MicConfig {
@@ -1355,14 +1347,16 @@ mod tests {
 
     #[test]
     fn startup_with_the_mic_enabled_creates_the_device_before_applying() {
+        let dir = TempDir::new("virtual-mic-startup");
+        let path = write_config(
+            &dir,
+            "master_gain = 0.75\n[mic]\nenabled = true\nvirtual_device = \"Cable\"\n",
+        );
         let log = Log::default();
-        let (mut audio, mut host) = with_device(&log, false);
-        let config = ResolvedConfig {
-            mic: mic_on("Cable"),
-            ..sample_config()
-        };
-        apply_config(&mut audio, &ActionMap::new(&config, Vec::new()), true);
-        run(&mut audio, &mut host);
+        let (audio, mut host) = with_device(&log, false);
+        let mut controller: Controller<_> =
+            Controller::start(Some(path), audio, || MicrophoneAccess::Granted).unwrap();
+        run(controller.audio_mut().unwrap(), &mut host);
         assert_eq!(*log.borrow(), ["gain", "device created", "mic on"]);
     }
 
@@ -1370,15 +1364,18 @@ mod tests {
     fn toggling_through_the_wrapper_creates_and_drops_the_device() {
         let dir = TempDir::new("virtual-mic-toggle-device");
         let path = write_config(&dir, MIC_CONFIG);
-        let mut board = load_board(&path).unwrap();
         let log = Log::default();
-        let (mut audio, mut host) = with_device(&log, false);
-        toggle_mic(&mut audio, &mut board, Some(&path), |_| true);
-        run(&mut audio, &mut host);
-        assert!(audio.has_device());
-        toggle_mic(&mut audio, &mut board, Some(&path), |_| true);
-        run(&mut audio, &mut host);
-        assert!(!audio.has_device());
+        let (audio, mut host) = with_device(&log, false);
+        let mut controller: Controller<_> =
+            Controller::start(Some(path), audio, || MicrophoneAccess::Granted).unwrap();
+        // Startup applied the gain and the mic off.
+        log.borrow_mut().clear();
+        assert!(controller.toggle_mic().unwrap());
+        run(controller.audio_mut().unwrap(), &mut host);
+        assert!(controller.audio().unwrap().has_device());
+        assert!(!controller.toggle_mic().unwrap());
+        run(controller.audio_mut().unwrap(), &mut host);
+        assert!(!controller.audio().unwrap().has_device());
         assert_eq!(
             *log.borrow(),
             ["device created", "mic on", "mic off", "device dropped"]

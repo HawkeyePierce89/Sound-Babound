@@ -49,7 +49,6 @@ impl IdCounter {
 /// How the `[[sound]]` entries changed between the list a rebuild starts
 /// from and the config it rebuilds for. It decides which rows keep their
 /// ids.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListChange {
     /// No entry was added or removed (a name, hotkey, gain or mic edit, or
@@ -144,7 +143,6 @@ impl SoundList {
     /// Composes the list of `resolved`, which differs from the config of
     /// `self` by `change`, keeping the id of every row that is still there
     /// and giving a new row a fresh id from `ids`.
-    #[allow(dead_code)] // wired in task 12
     pub fn recompose(
         &self,
         resolved: &ResolvedConfig,

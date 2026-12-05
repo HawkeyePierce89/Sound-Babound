@@ -4,25 +4,24 @@
 //! All UI objects live on the main thread inside the tao event loop. Menu
 //! and hotkey events, and the virtual mic worker's replies, are forwarded
 //! into the loop as user events through an [`EventLoopProxy`]; what they do
-//! is decided by [`actions`] and [`WithVirtualMic`].
+//! is decided by [`actions`], the [`Controller`] and [`WithVirtualMic`].
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use babound_engine::{Engine, MicStatus};
-use global_hotkey::hotkey::HotKey;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use crate::actions::{
-    self, Action, ActionMap, AudioControl, CaptureGate, MENU_OPEN_CONFIG, MENU_QUIT, MENU_RELOAD,
-    MENU_STOP_ALL, MENU_TOGGLE_MIC, Soundboard,
+    self, Action, ActionMap, AudioControl, MENU_OPEN_CONFIG, MENU_QUIT, MENU_RELOAD, MENU_STOP_ALL,
+    MENU_TOGGLE_MIC,
 };
+use crate::controller::{Controller, Hotkeys};
 use crate::virtual_mic::{DeviceReply, DeviceWait, DeviceWorker, WithVirtualMic};
 use crate::{paths, platform};
 
@@ -31,6 +30,9 @@ const TOOLTIP: &str = "Sound-Babound";
 
 /// How often the mic status line is refreshed while the mic is enabled.
 const MIC_POLL: Duration = Duration::from_secs(1);
+
+/// How often a master gain the engine rejected is sent again.
+const GAIN_RETRY: Duration = Duration::from_millis(100);
 
 /// The engine, with the virtual device the app creates itself on Linux,
 /// which a worker thread creates and unloads.
@@ -47,13 +49,14 @@ enum UserEvent {
 
 /// Runs the tray app until "Quit".
 ///
-/// Startup: create the default config if missing, load it (the built-in
-/// default config is used if the file is unreadable or malformed), start the
-/// engine, apply the config's master gain and mic settings (creating the
-/// Linux virtual device first when the mic is enabled), then run the event
-/// loop. The tray and the hotkeys are created once the loop has started. The
-/// config path is kept even after a fallback, so "Reload config" and "Open
-/// config folder" work and a fixed file can be reloaded.
+/// Startup: create the default config if missing, start the engine, then
+/// start the [`Controller`], which loads the config (the built-in default
+/// config is used if the file is unreadable or malformed) and applies its
+/// master gain and mic settings (creating the Linux virtual device first
+/// when the mic is enabled), then run the event loop. The tray and the
+/// hotkeys are created once the loop has started. The config path is kept
+/// even after a fallback, so "Reload config" works and a fixed file can be
+/// reloaded.
 pub fn run() -> Result<()> {
     let config_path = match paths::ensure_default_config() {
         Ok(path) => Some(path),
@@ -62,7 +65,6 @@ pub fn run() -> Result<()> {
             None
         }
     };
-    let board = actions::startup_board(config_path.as_deref())?;
     let engine = Engine::start().context("failed to start the audio engine")?;
 
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -74,21 +76,15 @@ pub fn run() -> Result<()> {
     let worker = DeviceWorker::spawn(platform::create_virtual_mic, move |reply| {
         let _ = reply_proxy.send_event(UserEvent::Device(reply));
     })?;
-    let mut audio: TrayAudio = WithVirtualMic::new(engine, worker);
-    let mut capture_gate = CaptureGate::default();
-    let capture = capture_gate.capture(platform::microphone_access(), board.map().mic());
-    actions::apply_config(&mut audio, board.map(), capture);
+    let audio: TrayAudio = WithVirtualMic::new(engine, worker);
+    let controller = Controller::start(config_path, audio, platform::microphone_access)?;
 
     let mut app = TrayApp {
-        audio: Some(audio),
-        board,
-        config_path,
-        hotkeys: Hotkeys::disabled(),
+        controller,
         tray: None,
         mic_items: None,
         mic_label: String::new(),
         next_mic_poll: None,
-        capture_gate,
     };
     app.mic_label = app.current_mic_label();
     event_loop.run(move |event, _target, control_flow| {
@@ -101,19 +97,19 @@ pub fn run() -> Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::Menu(id)) => {
-                if let Some(action) = app.board.map().for_menu_id(id.as_ref()) {
+                if let Some(action) = app.controller.map().for_menu_id(id.as_ref()) {
                     app.dispatch(action, control_flow);
                 }
             }
             Event::UserEvent(UserEvent::HotKey(id)) => {
-                if let Some(action) = app.board.map().for_hotkey(id) {
+                if let Some(action) = app.controller.map().for_hotkey(id) {
                     app.dispatch(action, control_flow);
                 }
             }
             Event::UserEvent(UserEvent::Device(reply)) => app.on_device_reply(reply),
             _ => {}
         }
-        app.schedule_mic_poll(control_flow);
+        app.schedule_wake(control_flow);
     })
 }
 
@@ -147,7 +143,21 @@ fn tray_mic_status(wait: Option<DeviceWait<'_>>, engine: impl FnOnce() -> MicSta
     }
 }
 
-/// The event loop's control flow for a mic poll deadline.
+/// When a master gain the engine rejected is retried next: `None` with
+/// nothing pending. Pure.
+fn gain_retry_deadline(pending: bool, now: Instant) -> Option<Instant> {
+    pending.then(|| now + GAIN_RETRY)
+}
+
+/// The earlier of two optional deadlines. Pure.
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The event loop's control flow for the next wake-up deadline.
 fn control_flow_for(next: Option<Instant>) -> ControlFlow {
     next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
 }
@@ -229,110 +239,10 @@ fn sound_entries(map: &ActionMap) -> Vec<(&str, &str, bool)> {
         .collect()
 }
 
-/// What [`Hotkeys`] needs from the OS hotkey manager. A recording fake
-/// stands in for it in tests.
-trait HotkeyBackend {
-    fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()>;
-    fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()>;
-}
-
-impl HotkeyBackend for GlobalHotKeyManager {
-    fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
-        GlobalHotKeyManager::register(self, hotkey)
-    }
-
-    fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
-        GlobalHotKeyManager::unregister(self, hotkey)
-    }
-}
-
-/// The registered global hotkeys.
-struct Hotkeys<M = GlobalHotKeyManager> {
-    /// `None` when global hotkeys are unavailable (Wayland, or the manager
-    /// failed to start).
-    manager: Option<M>,
-    registered: Vec<HotKey>,
-}
-
-impl<M> Hotkeys<M> {
-    fn disabled() -> Hotkeys<M> {
-        Hotkeys::with_manager(None)
-    }
-
-    fn with_manager(manager: Option<M>) -> Hotkeys<M> {
-        Hotkeys {
-            manager,
-            registered: Vec::new(),
-        }
-    }
-}
-
-impl Hotkeys {
-    /// Starts the hotkey manager if the platform supports global hotkeys.
-    fn start() -> Hotkeys {
-        if !platform::global_hotkeys_supported() {
-            tracing::warn!(
-                "global hotkeys are not supported in a Wayland session; \
-                 sounds can still be played from the tray menu"
-            );
-            return Hotkeys::disabled();
-        }
-        match GlobalHotKeyManager::new() {
-            Ok(manager) => Hotkeys::with_manager(Some(manager)),
-            Err(err) => {
-                tracing::warn!("cannot start global hotkeys: {err}; use the tray menu");
-                Hotkeys::disabled()
-            }
-        }
-    }
-}
-
-impl<M: HotkeyBackend> Hotkeys<M> {
-    /// Registers each hotkey; a failure is logged and that hotkey skipped.
-    fn register(&mut self, hotkeys: &[HotKey]) {
-        let Some(manager) = &self.manager else {
-            return;
-        };
-        for &hotkey in hotkeys {
-            match manager.register(hotkey) {
-                Ok(()) => {
-                    tracing::debug!(%hotkey, "hotkey registered");
-                    self.registered.push(hotkey);
-                }
-                Err(err) => tracing::warn!(%hotkey, "cannot register hotkey: {err}; skipped"),
-            }
-        }
-    }
-
-    fn unregister_all(&mut self) {
-        let Some(manager) = &self.manager else {
-            return;
-        };
-        for hotkey in self.registered.drain(..) {
-            if let Err(err) = manager.unregister(hotkey) {
-                tracing::debug!(%hotkey, "cannot unregister hotkey: {err}");
-            }
-        }
-    }
-
-    /// Swaps the registered set for `hotkeys`. Everything old is unregistered
-    /// first, so a hotkey kept across a reload registers cleanly.
-    fn replace(&mut self, hotkeys: &[HotKey]) {
-        self.unregister_all();
-        self.register(hotkeys);
-    }
-}
-
 /// Everything the event loop owns.
 struct TrayApp {
-    /// `None` once the app has quit.
-    audio: Option<TrayAudio>,
-    board: Soundboard,
-    /// `None` if the config file location is unknown; reload is then
-    /// unavailable. Kept when startup fell back to the built-in config
-    /// because the file was malformed, so the fixed file can be reloaded.
-    config_path: Option<PathBuf>,
-    hotkeys: Hotkeys,
+    /// The committed config, the audio (taken on quit) and the hotkeys.
+    controller: Controller<TrayAudio>,
     /// Kept alive for as long as the icon should be shown.
     tray: Option<TrayIcon>,
     /// The current menu's mic items; `None` until the tray exists.
@@ -341,15 +251,13 @@ struct TrayApp {
     mic_label: String,
     /// When the mic status line is refreshed next; `None` with the mic off.
     next_mic_poll: Option<Instant>,
-    /// Turns the microphone permission into the mic path's capture flag.
-    capture_gate: CaptureGate,
 }
 
 impl TrayApp {
     /// Creates the tray icon and registers the hotkeys. Runs once the event
     /// loop has started, as the tray requires on macOS.
     fn init(&mut self) -> Result<()> {
-        let (menu, mic_items) = build_menu(self.board.map(), &self.mic_label)?;
+        let (menu, mic_items) = build_menu(self.controller.map(), &self.mic_label)?;
         self.mic_items = Some(mic_items);
         let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -358,11 +266,10 @@ impl TrayApp {
             .build()
             .context("failed to create the tray icon")?;
         self.tray = Some(tray);
-        self.hotkeys = Hotkeys::start();
-        self.hotkeys.register(self.board.map().hotkeys());
+        self.controller.install_hotkeys(Hotkeys::start());
         tracing::info!(
-            sounds = self.board.map().sound_items().len(),
-            hotkeys = self.hotkeys.registered.len(),
+            sounds = self.controller.map().sound_items().len(),
+            hotkeys = self.controller.hotkey_count(),
             "tray ready"
         );
         Ok(())
@@ -371,13 +278,9 @@ impl TrayApp {
     fn dispatch(&mut self, action: Action, control_flow: &mut ControlFlow) {
         tracing::debug!(?action, "action");
         match action {
-            Action::Play(id) => {
-                if let Some(audio) = &self.audio {
-                    self.board.play(id, audio);
-                }
-            }
+            Action::Play(id) => self.controller.play(id),
             Action::StopAll => {
-                if let Some(audio) = &self.audio
+                if let Some(audio) = self.controller.audio()
                     && !audio.control().stop_all()
                 {
                     tracing::warn!("engine command queue is full; stop all dropped");
@@ -393,76 +296,48 @@ impl TrayApp {
     /// Re-reads the config and swaps hotkeys, menu and sounds. On any error
     /// the previous config stays in effect. Playing voices continue.
     fn reload(&mut self) {
-        let Some(path) = self.config_path.clone() else {
-            tracing::warn!("the config file location is unknown; nothing to reload");
-            return;
-        };
-        let Some(audio) = &mut self.audio else {
-            return;
-        };
-        let hotkeys = &mut self.hotkeys;
-        let tray = &self.tray;
-        let mic_label = &self.mic_label;
-        let mut new_mic_items = None;
-        let capture_gate = &mut self.capture_gate;
-        let capture = |mic: &_| capture_gate.capture(platform::microphone_access(), mic);
-        // `apply_config` inside `reload` diffs the mic settings: the monitor
-        // keeps playing, and the mic path restarts only if its device changed.
-        let result = actions::reload(audio, &self.board, &path, capture, |board| {
-            let (menu, mic_items) = build_menu(board.map(), mic_label)?;
-            hotkeys.replace(board.map().hotkeys());
-            if let Some(tray) = tray {
-                tray.set_menu(Some(Box::new(menu)));
-                new_mic_items = Some(mic_items);
-            }
-            Ok(())
-        });
-        match result {
-            Ok(board) => {
+        match self.controller.reload() {
+            Ok(_invalidated) => {
+                let map = self.controller.map();
                 tracing::info!(
-                    sounds = board.map().sound_items().len(),
-                    hotkeys = self.hotkeys.registered.len(),
-                    master_gain = board.map().master_gain(),
+                    sounds = map.sound_items().len(),
+                    hotkeys = self.controller.hotkey_count(),
+                    master_gain = map.master_gain(),
                     "config reloaded"
                 );
-                // The old sounds are released here; voices still playing
-                // them hold their own handles, freed via the garbage queue.
-                self.board = board;
-                if new_mic_items.is_some() {
-                    self.mic_items = new_mic_items;
-                }
+                self.rebuild_menu();
                 self.refresh_mic_status();
             }
             Err(err) => tracing::error!("{err:#}; keeping the previous config"),
         }
     }
 
-    /// Flips the mic, saves it, applies it and updates both mic items.
-    fn toggle_mic(&mut self) {
-        let Some(audio) = &mut self.audio else {
+    /// Replaces the tray menu with one built from the current board.
+    fn rebuild_menu(&mut self) {
+        let Some(tray) = &self.tray else {
             return;
         };
-        let capture_gate = &mut self.capture_gate;
-        let capture = |mic: &_| capture_gate.capture(platform::microphone_access(), mic);
-        let enabled =
-            actions::toggle_mic(audio, &mut self.board, self.config_path.as_deref(), capture);
-        if let Some(items) = &self.mic_items {
-            items.toggle.set_text(actions::mic_toggle_label(enabled));
+        match build_menu(self.controller.map(), &self.mic_label) {
+            Ok((menu, mic_items)) => {
+                tray.set_menu(Some(Box::new(menu)));
+                self.mic_items = Some(mic_items);
+            }
+            Err(err) => tracing::error!("{err:#}; the tray menu was not updated"),
         }
-        self.refresh_mic_status();
     }
 
-    /// Re-applies the mic path if the microphone permission changed the
-    /// capture flag since it was last decided.
-    fn recheck_capture(&mut self) {
-        if let Some(audio) = &mut self.audio {
-            actions::recheck_capture(
-                audio,
-                self.board.map().mic(),
-                &mut self.capture_gate,
-                platform::microphone_access(),
-            );
+    /// Flips the mic, saves it and applies it, then updates both mic items.
+    /// A failed save changes nothing.
+    fn toggle_mic(&mut self) {
+        match self.controller.toggle_mic() {
+            Ok(enabled) => {
+                if let Some(items) = &self.mic_items {
+                    items.toggle.set_text(actions::mic_toggle_label(enabled));
+                }
+            }
+            Err(err) => tracing::error!("{err:#}; the mic setting is unchanged"),
         }
+        self.refresh_mic_status();
     }
 
     /// Creates the app's own virtual device again if the mic sink cannot
@@ -472,7 +347,7 @@ impl TrayApp {
         if !matches!(self.mic_status(), MicStatus::NotFound(_)) {
             return;
         }
-        if let Some(audio) = &mut self.audio {
+        if let Some(audio) = self.controller.audio_mut() {
             audio.restore_device(Instant::now());
         }
     }
@@ -480,7 +355,7 @@ impl TrayApp {
     /// The engine's current mic status, or not found while the mic path
     /// waits for the virtual device to be created.
     fn mic_status(&self) -> MicStatus {
-        self.audio.as_ref().map_or(MicStatus::Off, |audio| {
+        self.controller.audio().map_or(MicStatus::Off, |audio| {
             tray_mic_status(audio.waiting_for_device(), || audio.control().mic_status())
         })
     }
@@ -508,53 +383,57 @@ impl TrayApp {
         self.mic_label = label;
     }
 
-    /// Refreshes the mic status when due and sets the event loop to wake
-    /// for the next refresh while the mic is enabled, or while a retired
-    /// virtual device waits for a mic stream that did not stop in time.
-    /// Leaves an exit alone.
-    fn schedule_mic_poll(&mut self, control_flow: &mut ControlFlow) {
+    /// Retries a rejected master gain, refreshes the mic status when due
+    /// and sets the event loop to wake for the next of both: the gain retry
+    /// while one is pending, and the mic refresh while the mic is enabled or
+    /// while a retired virtual device waits for a mic stream that did not
+    /// stop in time. Leaves an exit alone.
+    fn schedule_wake(&mut self, control_flow: &mut ControlFlow) {
         if matches!(control_flow, ControlFlow::ExitWithCode(_)) {
             return;
         }
-        let Some(audio) = &self.audio else {
+        let Some(audio) = self.controller.audio() else {
             return;
         };
+        let now = Instant::now();
         let (refresh, next) = mic_poll(
-            self.board.map().mic().enabled || audio.has_retired_device(),
+            self.controller.map().mic().enabled || audio.has_retired_device(),
             self.next_mic_poll,
-            Instant::now(),
+            now,
         );
         if refresh {
-            if let Some(audio) = &mut self.audio {
+            if let Some(audio) = self.controller.audio_mut() {
                 audio.release_retired();
                 if let Err(err) = audio.resume_mic() {
                     tracing::error!("{err:#}; the mic path did not start");
                 }
             }
-            self.recheck_capture();
+            self.controller.recheck_capture();
             self.restore_virtual_mic();
             self.refresh_mic_status();
         }
         self.next_mic_poll = next;
-        *control_flow = control_flow_for(next);
+        let gain = gain_retry_deadline(self.controller.retry_gain(), now);
+        *control_flow = control_flow_for(earliest(next, gain));
     }
 
     /// Hands a virtual mic worker reply to the audio, which starts the mic
     /// path once its device exists, and refreshes the status line. A reply
     /// after quit is dropped.
     fn on_device_reply(&mut self, reply: DeviceReply) {
-        if let Some(audio) = &mut self.audio {
+        if let Some(audio) = self.controller.audio_mut() {
             audio.on_reply(reply);
             self.refresh_mic_status();
         }
     }
 
-    /// Unregisters the hotkeys, shuts the engine down and then drops the
-    /// virtual device (or leaves it loaded if a mic stream did not stop in
-    /// time), removes the icon and leaves the event loop with `code`.
+    /// Stops accepting edits, unregisters the hotkeys, shuts the engine
+    /// down and then drops the virtual device (or leaves it loaded if a mic
+    /// stream did not stop in time), removes the icon and leaves the event
+    /// loop with `code`.
     fn quit(&mut self, control_flow: &mut ControlFlow, code: i32) {
-        self.hotkeys.unregister_all();
-        if let Some(audio) = self.audio.take() {
+        self.controller.begin_shutdown();
+        if let Some(audio) = self.controller.take_audio() {
             audio.shutdown(Engine::shutdown);
         }
         self.tray = None;
@@ -576,86 +455,12 @@ fn open_config_folder() {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::HashSet;
-
-    use global_hotkey::hotkey::{Code, Modifiers};
+    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
     use super::*;
 
-    /// Tracks what the OS would have registered, and rejects like it does.
-    #[derive(Default)]
-    struct FakeBackend {
-        live: RefCell<HashSet<HotKey>>,
-        /// Hotkeys the "OS" refuses (taken by another app).
-        taken: HashSet<HotKey>,
-    }
-
-    impl HotkeyBackend for FakeBackend {
-        fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
-            if self.taken.contains(&hotkey) {
-                return Err(global_hotkey::Error::FailedToRegister(hotkey.to_string()));
-            }
-            if !self.live.borrow_mut().insert(hotkey) {
-                return Err(global_hotkey::Error::AlreadyRegistered(hotkey));
-            }
-            Ok(())
-        }
-
-        fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
-            if self.live.borrow_mut().remove(&hotkey) {
-                Ok(())
-            } else {
-                Err(global_hotkey::Error::FailedToUnRegister(hotkey))
-            }
-        }
-    }
-
     fn key(code: Code) -> HotKey {
         HotKey::new(Some(Modifiers::SHIFT), code)
-    }
-
-    fn with_backend(backend: FakeBackend) -> Hotkeys<FakeBackend> {
-        Hotkeys::with_manager(Some(backend))
-    }
-
-    fn live(hotkeys: &Hotkeys<FakeBackend>) -> HashSet<HotKey> {
-        hotkeys.manager.as_ref().unwrap().live.borrow().clone()
-    }
-
-    #[test]
-    fn replace_keeps_a_hotkey_shared_by_old_and_new_config() {
-        let (a, b, c) = (key(Code::Digit1), key(Code::Digit2), key(Code::Digit3));
-        let mut hotkeys = with_backend(FakeBackend::default());
-        hotkeys.register(&[a, b]);
-        hotkeys.replace(&[b, c]);
-        assert_eq!(hotkeys.registered, vec![b, c]);
-        assert_eq!(live(&hotkeys), HashSet::from([b, c]));
-    }
-
-    #[test]
-    fn failed_registration_is_skipped_and_not_counted() {
-        let (a, c) = (key(Code::Digit1), key(Code::Digit3));
-        let mut hotkeys = with_backend(FakeBackend {
-            taken: HashSet::from([c]),
-            ..FakeBackend::default()
-        });
-        hotkeys.register(&[a, c]);
-        assert_eq!(hotkeys.registered, vec![a]);
-        assert_eq!(live(&hotkeys), HashSet::from([a]));
-        // Quitting later unregisters only what was registered, cleanly.
-        hotkeys.unregister_all();
-        assert!(hotkeys.registered.is_empty());
-        assert!(live(&hotkeys).is_empty());
-    }
-
-    #[test]
-    fn unregister_all_leaves_nothing_registered() {
-        let mut hotkeys = with_backend(FakeBackend::default());
-        hotkeys.register(&[key(Code::Digit1), key(Code::Digit2)]);
-        hotkeys.unregister_all();
-        assert!(hotkeys.registered.is_empty());
-        assert!(live(&hotkeys).is_empty());
     }
 
     #[test]
@@ -696,6 +501,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_gain_wakes_the_loop_for_a_retry() {
+        let now = Instant::now();
+        assert_eq!(gain_retry_deadline(false, now), None);
+        assert_eq!(gain_retry_deadline(true, now), Some(now + GAIN_RETRY));
+    }
+
+    #[test]
+    fn the_loop_wakes_for_the_earliest_deadline() {
+        let now = Instant::now();
+        let soon = now + GAIN_RETRY;
+        let later = now + MIC_POLL;
+        assert_eq!(earliest(None, None), None);
+        assert_eq!(earliest(Some(later), None), Some(later));
+        assert_eq!(earliest(None, Some(soon)), Some(soon));
+        assert_eq!(earliest(Some(later), Some(soon)), Some(soon));
+        assert_eq!(earliest(Some(soon), Some(later)), Some(soon));
+        assert_eq!(
+            control_flow_for(earliest(Some(later), Some(soon))),
+            ControlFlow::WaitUntil(soon)
+        );
+    }
+
+    #[test]
     fn tray_mic_status_maps_the_device_wait() {
         // A device being created shows as starting, without asking the engine.
         let unasked = || -> MicStatus { panic!("the engine is not asked while waiting") };
@@ -720,15 +548,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_hotkeys_register_nothing() {
-        let mut hotkeys = Hotkeys::<FakeBackend>::disabled();
-        hotkeys.register(&[key(Code::Digit1)]);
-        assert!(hotkeys.registered.is_empty());
-        hotkeys.replace(&[key(Code::Digit2)]);
-        assert!(hotkeys.registered.is_empty());
-    }
-
-    #[test]
     fn the_menu_lists_the_sound_list_by_id_with_unplayable_sounds_disabled() {
         let raw = crate::config::parse(
             "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n\
@@ -736,7 +555,7 @@ mod tests {
              [[sound]]\nname = \"Chime\"\npath = \"builtin:demo\"\n",
         )
         .unwrap();
-        let board = Soundboard::load(&raw, std::path::Path::new("/cfg"));
+        let board = crate::actions::Soundboard::load(&raw, std::path::Path::new("/cfg"));
         let map = board.map();
         let entries = sound_entries(map);
         let labels: Vec<&str> = entries.iter().map(|(_, label, _)| *label).collect();

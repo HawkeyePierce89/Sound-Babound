@@ -1,11 +1,11 @@
 //! What the tray menu and the global hotkeys do.
 //!
 //! This module is UI-free: it maps menu item ids and hotkey ids to
-//! [`Action`]s, owns the decoded sounds, and applies a config to anything
-//! implementing [`AudioControl`]. The tray only wires events to it.
+//! [`Action`]s, owns the decoded sounds, and turns a config's mic table into
+//! the settings of anything implementing [`AudioControl`]. The controller
+//! applies configs with it; the tray only wires events to it.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -13,7 +13,6 @@ use babound_engine::{BuildErrorKind, CaptureStatus, Engine, MicSettings, MicStat
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{self, DEFAULT_CONFIG, MicConfig, RawConfig, ResolvedConfig};
-use crate::config_edit::{ConfigEdit, edit_config};
 use crate::platform::MicrophoneAccess;
 use crate::sound_list::{self, DecodeCache, IdCounter, SoundId, SoundList};
 use crate::{hotkeys, platform};
@@ -87,6 +86,7 @@ pub struct ActionMap {
     hotkey_list: Vec<HotKey>,
     master_gain: f32,
     mic: MicConfig,
+    minimize_to_tray: bool,
 }
 
 impl ActionMap {
@@ -127,6 +127,7 @@ impl ActionMap {
             hotkey_list,
             master_gain: config.master_gain,
             mic: config.mic.clone(),
+            minimize_to_tray: config.minimize_to_tray,
         }
     }
 
@@ -158,6 +159,11 @@ impl ActionMap {
     /// The validated `[mic]` table.
     pub fn mic(&self) -> &MicConfig {
         &self.mic
+    }
+
+    /// Whether closing the main window hides it (true) or quits the app.
+    pub fn minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray
     }
 }
 
@@ -282,66 +288,12 @@ pub fn recheck_capture(
     true
 }
 
-/// Applies the engine-wide parts of a config: the master gain and the mic
-/// path (see [`mic_settings`] for `capture`). Called at startup and after
-/// every successful reload. A mic path that fails to start is logged, and
-/// the app runs without it.
-pub fn apply_config(control: &mut impl AudioControl, map: &ActionMap, capture: bool) {
-    if !control.set_master_gain(map.master_gain()) {
-        tracing::warn!(
-            master_gain = map.master_gain(),
-            "engine command queue is full; master gain not applied"
-        );
-    }
-    apply_mic(control, map.mic(), capture);
-}
-
 /// Turns the mic path on, off or changes it to match `mic`. A failure is
 /// logged; the mic path is then off.
-fn apply_mic(control: &mut impl AudioControl, mic: &MicConfig, capture: bool) {
+pub fn apply_mic(control: &mut impl AudioControl, mic: &MicConfig, capture: bool) {
     if let Err(err) = control.set_mic(mic_settings(mic, capture)) {
         tracing::error!("{err:#}; running without the mic path");
     }
-}
-
-/// The tray's "Mic to call" toggle.
-///
-/// Flips `[mic] enabled` on `board`, saves it to the config file at `path`
-/// through [`edit_config`] and applies the mic path. A successful save takes
-/// the whole `[mic]` table from the committed file. A save that fails (or no
-/// known config file) is logged, and the flip still applies until the app
-/// quits. `capture` decides the capture flag from the new `[mic]` config.
-/// Returns whether the mic is now enabled.
-pub fn toggle_mic(
-    control: &mut impl AudioControl,
-    board: &mut Soundboard,
-    path: Option<&Path>,
-    capture: impl FnOnce(&MicConfig) -> bool,
-) -> bool {
-    let enabled = !board.map.mic.enabled;
-    board.map.mic.enabled = enabled;
-    match path {
-        Some(path) => match edit_config(path, ConfigEdit::SetMicEnabled(enabled)) {
-            Ok(committed) => {
-                let mut warnings = Vec::new();
-                board.map.mic = hotkeys::resolve_mic(&committed.raw.mic, &mut warnings);
-                for warning in &warnings {
-                    tracing::warn!("{warning}");
-                }
-            }
-            Err(err) => {
-                tracing::warn!("{err:#}; the mic setting applies until the app quits");
-            }
-        },
-        None => tracing::warn!(
-            "the config file location is unknown; the mic setting applies until the app quits"
-        ),
-    }
-    let mic = board.map().mic();
-    let capture = capture(mic);
-    apply_mic(control, mic, capture);
-    tracing::info!(enabled, "virtual mic toggled");
-    enabled
 }
 
 /// The text of the tray's "Mic to call" item.
@@ -478,7 +430,6 @@ impl Soundboard {
     /// Rebuilds the board for `raw` after an edit that changed the entries
     /// by `change`: every row still there keeps its id, and only sources
     /// this board has not decoded are decoded.
-    #[allow(dead_code)] // wired in task 12
     pub fn rebuild(&mut self, raw: &RawConfig, config_dir: &Path, change: sound_list::ListChange) {
         let resolved = resolve_logged(raw, config_dir);
         let mut ids = std::mem::take(&mut self.ids);
@@ -489,6 +440,12 @@ impl Soundboard {
 
     pub fn map(&self) -> &ActionMap {
         &self.map
+    }
+
+    /// How many decodes the board's cache ran.
+    #[cfg(test)]
+    pub fn decodes(&self) -> usize {
+        self.cache.decodes()
     }
 
     /// Plays sound `id` at its gain. An unknown id or an unplayable sound is
@@ -524,12 +481,8 @@ fn resolve_logged(raw: &RawConfig, config_dir: &Path) -> ResolvedConfig {
     resolved
 }
 
-/// Parses `text` and builds its board, see [`board_from_raw`].
-fn board_from_text(text: &str, config_dir: &Path) -> Result<Soundboard> {
-    Ok(Soundboard::load(&config::parse(text)?, config_dir))
-}
-
-fn config_dir_of(path: &Path) -> &Path {
+/// The folder relative sound paths of the config at `path` resolve against.
+pub fn config_dir_of(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new("."))
 }
 
@@ -540,63 +493,14 @@ pub fn load_board(path: &Path) -> Result<Soundboard> {
     Ok(Soundboard::load(&raw, config_dir_of(path)))
 }
 
-/// The board of the built-in default config (the built-in sound set).
+/// The built-in default config (the built-in sound set).
+pub fn fallback_config() -> Result<RawConfig> {
+    config::parse(DEFAULT_CONFIG).context("built-in default config is invalid")
+}
+
+/// The board of the built-in default config.
 pub fn fallback_board() -> Result<Soundboard> {
-    board_from_text(DEFAULT_CONFIG, Path::new(".")).context("built-in default config is invalid")
-}
-
-/// The board to start with. Falls back to the built-in default config if
-/// the config file is unknown, unreadable or malformed, so the tray always
-/// starts. A malformed file is logged at error level with its path; the
-/// caller keeps the path, so the fixed file can be loaded with a reload.
-pub fn startup_board(path: Option<&Path>) -> Result<Soundboard> {
-    let Some(path) = path else {
-        tracing::warn!("no config file; using the built-in default config");
-        return fallback_board();
-    };
-    match fs::read_to_string(path) {
-        Ok(text) => match board_from_text(&text, config_dir_of(path)) {
-            Ok(board) => Ok(board),
-            Err(err) => {
-                tracing::error!(
-                    path = %path.display(),
-                    "failed to parse config: {err:#}; using the built-in default config \
-                     until the file is fixed and reloaded"
-                );
-                fallback_board()
-            }
-        },
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                "cannot read config ({err}); using the built-in default config"
-            );
-            fallback_board()
-        }
-    }
-}
-
-/// Reloads the config at `path` in place of `current`.
-///
-/// The new board has fresh ids and decodes every sound again. On success
-/// `install` receives the new board (to swap hotkeys and the
-/// menu), then [`apply_config`] sends the new master gain and mic settings to
-/// `control`, and the board is returned for the caller to keep. `capture`
-/// decides the capture flag from the new `[mic]` config. If loading or
-/// `install` fails, `control` is not touched and the error is returned.
-pub fn reload(
-    control: &mut impl AudioControl,
-    current: &Soundboard,
-    path: &Path,
-    capture: impl FnOnce(&MicConfig) -> bool,
-    install: impl FnOnce(&Soundboard) -> Result<()>,
-) -> Result<Soundboard> {
-    let raw = config::load(path)?;
-    let board = current.reloaded(&raw, config_dir_of(path));
-    install(&board)?;
-    let capture = capture(board.map().mic());
-    apply_config(control, board.map(), capture);
-    Ok(board)
+    Ok(Soundboard::load(&fallback_config()?, Path::new(".")))
 }
 
 #[cfg(test)]
@@ -605,6 +509,8 @@ mod tests {
     use std::path::PathBuf;
 
     use global_hotkey::hotkey::{Code, Modifiers};
+
+    use std::fs;
 
     use super::*;
     use crate::config::DEMO;
@@ -682,11 +588,6 @@ mod tests {
 
     fn sample_map() -> ActionMap {
         ActionMap::new(&sample_config(), sample_items())
-    }
-
-    /// The board a reload replaces, when the test does not care which.
-    fn empty_board() -> Soundboard {
-        Soundboard::load(&RawConfig::default(), Path::new("."))
     }
 
     fn map_of(config: &ResolvedConfig) -> ActionMap {
@@ -781,34 +682,6 @@ mod tests {
         assert_eq!(map_of(&resolved).master_gain(), hotkeys::MAX_GAIN);
     }
 
-    #[test]
-    fn apply_config_sets_master_gain() {
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, &sample_map(), true);
-        assert_eq!(*fake.gains.borrow(), [0.75]);
-        assert!(fake.plays.borrow().is_empty());
-    }
-
-    #[test]
-    fn apply_config_survives_a_full_queue() {
-        let mut fake = FakeAudio {
-            accept: false,
-            ..FakeAudio::new()
-        };
-        apply_config(&mut fake, &sample_map(), true);
-        assert_eq!(*fake.gains.borrow(), [0.75]);
-    }
-
-    #[test]
-    fn startup_applies_the_config_master_gain() {
-        let dir = TempDir::new("actions-startup");
-        let path = write_config(&dir, "master_gain = 0.5\n");
-        let board = startup_board(Some(&path)).unwrap();
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, board.map(), true);
-        assert_eq!(*fake.gains.borrow(), [0.5]);
-    }
-
     fn item_labels(board: &Soundboard) -> Vec<String> {
         board
             .map()
@@ -849,150 +722,6 @@ mod tests {
             actions.contains(&Some(Action::Play(rimshot))),
             "{actions:?}"
         );
-    }
-
-    #[test]
-    fn startup_falls_back_to_the_default_template_when_unreadable() {
-        let dir = TempDir::new("actions-unreadable");
-        let missing = dir.path().join("missing.toml");
-        for board in [
-            startup_board(Some(&missing)).unwrap(),
-            startup_board(None).unwrap(),
-        ] {
-            assert_eq!(item_labels(&board), template_labels());
-            assert_eq!(board.map().master_gain(), 1.0);
-        }
-    }
-
-    #[test]
-    fn startup_falls_back_on_malformed_config() {
-        let dir = TempDir::new("actions-malformed");
-        let path = write_config(&dir, "master_gain = [\n");
-        let board = startup_board(Some(&path)).unwrap();
-        assert_eq!(item_labels(&board), template_labels());
-        assert_eq!(board.map().master_gain(), 1.0);
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, board.map(), true);
-        assert_eq!(*fake.gains.borrow(), [1.0]);
-    }
-
-    #[test]
-    fn reload_after_a_malformed_startup_installs_the_fixed_file() {
-        let dir = TempDir::new("actions-malformed-fixed");
-        let path = write_config(&dir, "master_gain = [\n");
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, startup_board(Some(&path)).unwrap().map(), true);
-
-        fs::write(
-            &path,
-            "master_gain = 0.5\n[[sound]]\nname = \"fixed\"\npath = \"builtin:demo\"\n",
-        )
-        .unwrap();
-        let mut installed = Vec::new();
-        let board = reload(
-            &mut fake,
-            &empty_board(),
-            &path,
-            |_| true,
-            |board| {
-                installed.extend(board.map().sound_items().iter().map(|i| i.label.clone()));
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(installed.len(), 13);
-        assert_eq!(installed.last().map(String::as_str), Some("fixed"));
-        assert_eq!(board.map().master_gain(), 0.5);
-        assert_eq!(*fake.gains.borrow(), [1.0, 0.5]);
-    }
-
-    #[test]
-    fn successful_reload_installs_and_applies_the_new_gain() {
-        let dir = TempDir::new("actions-reload");
-        let path = write_config(&dir, "master_gain = 1.0\n");
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, startup_board(Some(&path)).unwrap().map(), true);
-
-        fs::write(
-            &path,
-            "master_gain = 2.5\n[[sound]]\nname = \"demo\"\npath = \"builtin:demo\"\n",
-        )
-        .unwrap();
-        let mut installed = Vec::new();
-        let board = reload(
-            &mut fake,
-            &empty_board(),
-            &path,
-            |_| true,
-            |board| {
-                installed.push(board.map().sound_items().len());
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(installed, [13]);
-        assert_eq!(board.map().master_gain(), 2.5);
-        assert_eq!(*fake.gains.borrow(), [1.0, 2.5]);
-    }
-
-    #[test]
-    fn failed_reload_leaves_the_engine_untouched() {
-        let dir = TempDir::new("actions-reload-bad");
-        let path = write_config(&dir, "master_gain = [\n");
-        let mut fake = FakeAudio::new();
-        let mut installed = false;
-        let err = reload(
-            &mut fake,
-            &empty_board(),
-            &path,
-            |_| true,
-            |_| {
-                installed = true;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("config"), "{err:#}");
-        assert!(!installed);
-        assert!(fake.gains.borrow().is_empty());
-        assert!(fake.plays.borrow().is_empty());
-
-        // A missing file is a failed reload too.
-        fs::remove_file(&path).unwrap();
-        assert!(
-            reload(
-                &mut fake,
-                &empty_board(),
-                &path,
-                |_| true,
-                |_| {
-                    installed = true;
-                    Ok(())
-                }
-            )
-            .is_err()
-        );
-        assert!(!installed);
-        assert!(fake.gains.borrow().is_empty());
-        assert!(fake.mics.is_empty());
-    }
-
-    #[test]
-    fn failed_install_does_not_apply_the_config() {
-        let dir = TempDir::new("actions-install-bad");
-        let path = write_config(&dir, "master_gain = 0.25\n");
-        let mut fake = FakeAudio::new();
-        let err = reload(
-            &mut fake,
-            &empty_board(),
-            &path,
-            |_| true,
-            |_| anyhow::bail!("menu failed"),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("menu failed"));
-        assert!(fake.gains.borrow().is_empty());
-        assert!(fake.mics.is_empty());
     }
 
     fn ids_by_label(board: &Soundboard) -> HashMap<String, SoundId> {
@@ -1181,13 +910,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_config_turns_the_mic_off_when_disabled() {
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, &sample_map(), true);
-        assert_eq!(fake.mics, [None]);
-    }
-
-    #[test]
     fn mic_settings_follow_the_config_and_the_platform_exclusions() {
         assert_eq!(mic_settings(&MicConfig::default(), true), None);
         for capture in [true, false] {
@@ -1215,64 +937,6 @@ mod tests {
         assert_eq!(settings.device_match, "BlackHole");
         assert_eq!(settings.device_prefer.as_deref(), Some("2ch"));
         assert_eq!(settings_for(&mic_on("BlackHole"), true).device_prefer, None);
-    }
-
-    #[test]
-    fn apply_config_sends_the_mic_settings() {
-        let config = ResolvedConfig {
-            mic: mic_on("My Cable"),
-            ..sample_config()
-        };
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, &map_of(&config), false);
-        assert_eq!(*fake.gains.borrow(), [0.75]);
-        assert_eq!(fake.mics, [mic_settings(&config.mic, false)]);
-        let sent = fake.mics[0].as_ref().unwrap();
-        assert!(!sent.capture);
-        assert_eq!(sent.device_match, "My Cable");
-    }
-
-    #[test]
-    fn apply_config_survives_a_mic_that_fails_to_start() {
-        let config = ResolvedConfig {
-            mic: mic_on("My Cable"),
-            ..sample_config()
-        };
-        let mut fake = FakeAudio {
-            fail_mic: true,
-            ..FakeAudio::new()
-        };
-        apply_config(&mut fake, &map_of(&config), true);
-        assert_eq!(*fake.gains.borrow(), [0.75]);
-        assert_eq!(fake.mics.len(), 1);
-    }
-
-    #[test]
-    fn reload_applies_the_mic_table() {
-        let dir = TempDir::new("actions-reload-mic");
-        let path = write_config(&dir, "master_gain = 1.0\n");
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, startup_board(Some(&path)).unwrap().map(), true);
-
-        fs::write(
-            &path,
-            "[mic]\nenabled = true\nvirtual_device = \"Cable\"\nmic_gain = 0.25\n",
-        )
-        .unwrap();
-        let board = reload(&mut fake, &empty_board(), &path, |_| true, |_| Ok(())).unwrap();
-        assert!(board.map().mic().enabled);
-        assert_eq!(fake.mics.len(), 2);
-        assert_eq!(fake.mics[0], None);
-        let sent = fake.mics[1].as_ref().unwrap();
-        assert_eq!(sent.device_match, "Cable");
-        assert_eq!(sent.mic_gain, 0.25);
-        assert_eq!(sent.sound_gain, 1.0);
-        assert!(sent.capture);
-
-        // Turning it off again in the file turns the mic path off.
-        fs::write(&path, "[mic]\nenabled = false\n").unwrap();
-        reload(&mut fake, &empty_board(), &path, |_| true, |_| Ok(())).unwrap();
-        assert_eq!(fake.mics.last(), Some(&None));
     }
 
     #[test]
@@ -1366,29 +1030,6 @@ mod tests {
     }
 
     #[test]
-    fn reload_decides_the_capture_from_the_new_mic_config() {
-        let dir = TempDir::new("actions-reload-capture");
-        let path = write_config(&dir, "[mic]\nenabled = true\nvirtual_device = \"Cable\"\n");
-        let mut fake = FakeAudio::new();
-        let mut seen = None;
-        reload(
-            &mut fake,
-            &empty_board(),
-            &path,
-            |mic| {
-                seen = Some(mic.clone());
-                false
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        let seen = seen.unwrap();
-        assert!(seen.enabled);
-        assert_eq!(seen.virtual_device, "Cable");
-        assert!(!fake.mics[0].as_ref().unwrap().capture);
-    }
-
-    #[test]
     fn the_mic_toggle_maps_to_its_action() {
         let map = sample_map();
         assert_eq!(map.for_menu_id(MENU_TOGGLE_MIC), Some(Action::ToggleMic));
@@ -1470,152 +1111,5 @@ mod tests {
             ),
             "Virtual mic: could not create it, see log"
         );
-    }
-
-    const MIC_CONFIG: &str = "# my comment\nmaster_gain = 0.5\n\n\
-                              [mic]\nenabled = false # keep me\nvirtual_device = \"Cable\"\n";
-
-    #[test]
-    fn toggle_mic_persists_and_applies() {
-        let dir = TempDir::new("actions-toggle");
-        let path = write_config(&dir, MIC_CONFIG);
-        let mut board = load_board(&path).unwrap();
-        let mut fake = FakeAudio::new();
-
-        assert!(toggle_mic(&mut fake, &mut board, Some(&path), |_| true));
-        assert!(board.map().mic().enabled);
-        assert_eq!(fake.mics, [mic_settings(board.map().mic(), true)]);
-        assert_eq!(fake.mics[0].as_ref().unwrap().device_match, "Cable");
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("enabled = true # keep me"), "{text}");
-        assert!(text.contains("# my comment"), "{text}");
-        assert!(load_board(&path).unwrap().map().mic().enabled);
-
-        assert!(!toggle_mic(&mut fake, &mut board, Some(&path), |_| true));
-        assert!(!board.map().mic().enabled);
-        assert_eq!(fake.mics.last(), Some(&None));
-        assert!(!load_board(&path).unwrap().map().mic().enabled);
-        // Only the mic changed: no gain or play was sent.
-        assert!(fake.gains.borrow().is_empty());
-        assert!(fake.plays.borrow().is_empty());
-    }
-
-    #[test]
-    fn toggle_mic_applies_even_when_saving_fails() {
-        let dir = TempDir::new("actions-toggle-bad");
-        // Startup fell back to the built-in config: the file is malformed.
-        let path = write_config(&dir, "master_gain = [\n");
-        let mut board = startup_board(Some(&path)).unwrap();
-        let mut fake = FakeAudio::new();
-
-        assert!(toggle_mic(&mut fake, &mut board, Some(&path), |_| true));
-        assert!(board.map().mic().enabled);
-        assert_eq!(fake.mics.len(), 1);
-        assert!(fake.mics[0].is_some());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "master_gain = [\n");
-
-        // No config file at all: applied too.
-        let mut board = fallback_board().unwrap();
-        assert!(toggle_mic(&mut fake, &mut board, None, |_| true));
-        assert_eq!(fake.mics.len(), 2);
-        assert!(fake.mics[1].is_some());
-    }
-
-    #[test]
-    fn toggle_mic_takes_the_mic_table_from_the_committed_file() {
-        let dir = TempDir::new("actions-toggle-committed");
-        let path = write_config(&dir, MIC_CONFIG);
-        let mut board = load_board(&path).unwrap();
-        // The file's device changed by hand since the board was loaded.
-        fs::write(&path, MIC_CONFIG.replace("\"Cable\"", "\"Other cable\"")).unwrap();
-        let mut fake = FakeAudio::new();
-
-        assert!(toggle_mic(&mut fake, &mut board, Some(&path), |_| true));
-        assert!(board.map().mic().enabled);
-        assert_eq!(board.map().mic().virtual_device, "Other cable");
-        assert_eq!(fake.mics[0].as_ref().unwrap().device_match, "Other cable");
-    }
-
-    #[test]
-    fn toggle_mic_refuses_to_save_a_file_with_a_wrong_field_type() {
-        let dir = TempDir::new("actions-toggle-wrong-type");
-        let text = "master_gain = \"loud\"\n[mic]\nenabled = false\n";
-        let path = write_config(&dir, text);
-        let mut board = startup_board(Some(&path)).unwrap();
-        let mut fake = FakeAudio::new();
-
-        // Refused, bytes unchanged; the flip still applies until the app quits.
-        assert!(toggle_mic(&mut fake, &mut board, Some(&path), |_| true));
-        assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        assert!(board.map().mic().enabled);
-        assert!(fake.mics[0].is_some());
-    }
-
-    #[test]
-    fn toggle_mic_decides_the_capture_from_the_flipped_config() {
-        let dir = TempDir::new("actions-toggle-capture");
-        let path = write_config(&dir, MIC_CONFIG);
-        let mut board = load_board(&path).unwrap();
-        let mut fake = FakeAudio::new();
-        let mut seen = None;
-        toggle_mic(&mut fake, &mut board, Some(&path), |mic| {
-            seen = Some(mic.enabled);
-            false
-        });
-        assert_eq!(seen, Some(true));
-        assert!(!fake.mics[0].as_ref().unwrap().capture);
-    }
-
-    #[test]
-    fn reload_with_a_changed_mic_table_keeps_hotkeys_and_sounds() {
-        let dir = TempDir::new("actions-reload-mic-only");
-        let sounds = "stop_all_hotkey = \"Ctrl+Shift+0\"\n\
-                      [[sound]]\nname = \"demo\"\npath = \"builtin:demo\"\nhotkey = \"Ctrl+Shift+1\"\n";
-        let path = write_config(
-            &dir,
-            &format!("{sounds}[mic]\nenabled = true\nmic_gain = 1.0\n"),
-        );
-        let before = load_board(&path).unwrap();
-        let mut fake = FakeAudio::new();
-        apply_config(&mut fake, before.map(), true);
-
-        fs::write(
-            &path,
-            format!("{sounds}[mic]\nenabled = true\nmic_gain = 0.5\n"),
-        )
-        .unwrap();
-        let mut installed = None;
-        let after = reload(
-            &mut fake,
-            &before,
-            &path,
-            |_| true,
-            |board| {
-                installed = Some((
-                    board.map().hotkeys().to_vec(),
-                    board.map().sound_items().to_vec(),
-                ));
-                Ok(())
-            },
-        )
-        .unwrap();
-        let (hotkeys, sounds) = installed.unwrap();
-        assert_eq!(hotkeys, before.map().hotkeys());
-        // The same sounds, under fresh ids.
-        let same = |items: &[SoundItem]| -> Vec<(String, Option<HotKey>, bool)> {
-            items
-                .iter()
-                .map(|item| (item.label.clone(), item.hotkey, item.unplayable.is_none()))
-                .collect()
-        };
-        assert_eq!(same(&sounds), same(before.map().sound_items()));
-        let before_ids: Vec<SoundId> = before.map().sound_items().iter().map(|i| i.id).collect();
-        assert!(sounds.iter().all(|item| !before_ids.contains(&item.id)));
-        assert_eq!(fake.mics.len(), 2);
-        assert_eq!(fake.mics[0].as_ref().unwrap().mic_gain, 1.0);
-        assert_eq!(fake.mics[1].as_ref().unwrap().mic_gain, 0.5);
-        assert_eq!(fake.mics[1], mic_settings(after.map().mic(), true));
-        // The master gain is re-sent unchanged.
-        assert_eq!(*fake.gains.borrow(), [1.0, 1.0]);
     }
 }

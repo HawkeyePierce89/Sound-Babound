@@ -4,6 +4,7 @@ mod actions;
 mod cli;
 mod config;
 mod config_edit;
+mod controller;
 mod hotkeys;
 mod icon;
 mod logging;
