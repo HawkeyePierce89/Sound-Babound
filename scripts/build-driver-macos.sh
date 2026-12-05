@@ -94,7 +94,11 @@ sep=$'\x1f'
 encoded="${CARGO_ENCODED_RUSTFLAGS:-}"
 if [[ -z "$encoded" && -n "${RUSTFLAGS:-}" ]]; then
     read -r -a given_flags <<<"$RUSTFLAGS"
-    encoded="$(IFS="$sep" && printf '%s' "${given_flags[*]}")"
+    # A blank RUSTFLAGS gives no flags (and an empty array, which bash 3.2
+    # under set -u calls unbound).
+    if ((${#given_flags[@]})); then
+        encoded="$(IFS="$sep" && printf '%s' "${given_flags[*]}")"
+    fi
 fi
 for flag in "${remaps[@]}"; do
     encoded="${encoded:+$encoded$sep}$flag"

@@ -242,7 +242,7 @@ Upgrading from a version that used BlackHole: the macOS default for `virtual_dev
    scripts/build-driver-macos.sh
    ```
 
-   This builds `target/release/SoundBaboundMic.driver` and `target/release/sound-babound-mic-list`, a tool the scripts use to see whether the device is there. Without a signing identity both are signed ad hoc, which is only meant for testing on the machine that built them; macOS may refuse to load an ad hoc signed driver, in which case use the notarized DMG. When both Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin` are installed (`rustup target add` the missing one; the script's note names it), the build is universal; otherwise it is for this Mac's architecture only, with a note.
+   This builds `target/release/SoundBaboundMic.driver` and `target/release/sound-babound-mic-list`, a tool the scripts use to see whether the device is there. Without a signing identity both are signed ad hoc, which is only meant for testing on the machine that built them; macOS may refuse to load an ad hoc signed driver, in which case use the notarized DMG. When both Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin` are installed (`rustup target add` the missing one; the script's note names it), the build is universal; otherwise it is for this Mac's architecture only, with a note. The binaries carry no path from the build machine: the script remaps the home directory, the checkout and `CARGO_HOME`/`RUSTUP_HOME` (keeping flags from `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`, but not `build.rustflags` from a Cargo config file), and fails, naming the file and the path, if one is still in the driver or the tool.
 2. Install it:
 
    ```sh

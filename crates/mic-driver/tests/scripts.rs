@@ -1,6 +1,6 @@
 #![cfg(target_os = "macos")]
 //! The helpers of `scripts/driver-common.sh`, sourced by bash with fake tools
-//! in a temp dir: `find_artifact_dir`, `device_listed`, `listing_within` and
+//! in a temp dir: `find_artifact_dir`, `listing_within` and
 //! `restart_and_confirm` (with a fake clock that a stubbed `sleep` advances,
 //! fake `audio_server_pid` and `process_alive` timelines and fake restart
 //! commands), `macos_at_least` (with `sw_vers` stubbed) and the signature
@@ -150,26 +150,6 @@ fn find_artifact_dir_takes_a_directory_or_a_bundle_path_with_or_without_a_slash(
     );
 }
 
-#[test]
-fn device_listed_counts_only_a_successful_listing() {
-    let tmp = TempDir::new();
-    let uid = device_uid();
-    let present = fake_tool(&tmp.0, "present", &format!("Other\\tA\\n{uid}\\tMic\\n"), 0);
-    let absent = fake_tool(
-        &tmp.0,
-        "absent",
-        &format!("Other\\t{uid}\\n{uid}2\\tNot it\\n"),
-        0,
-    );
-    let empty = fake_tool(&tmp.0, "empty", "", 0);
-    let failing = fake_tool(&tmp.0, "failing", &format!("{uid}\\tMic\\n"), 1);
-    let listed = "device_listed \"$1\"";
-    assert_eq!(run(listed, &[text(&present)]).0, 0);
-    assert_eq!(run(listed, &[text(&absent)]).0, 1);
-    assert_eq!(run(listed, &[text(&empty)]).0, 1);
-    assert_eq!(run(listed, &[text(&failing)]).0, 2);
-}
-
 /// The fakes `restart_and_confirm` runs against, defined in bash before the
 /// call. They keep their state in files under `$fake` (the first argument),
 /// since some are called in command substitutions:
@@ -184,7 +164,7 @@ fn device_listed_counts_only_a_successful_listing() {
 ///   `process_alive` succeeds for it only;
 /// - `killall` and `launchctl` append their names to `$fake/calls` and exit
 ///   with `$fake/killall` and `$fake/launchctl` (0 when missing);
-///   `macos_at_least` says 14.4 or later.
+///   `macos_at_least` says 14.4 or later unless `$fake/older` exists.
 const FAKES: &str = r#"
 fake="$1"
 DEVICE_WAIT_SECONDS=5
@@ -207,7 +187,7 @@ audio_server_pid() { local pid; pid="$(current_pid)"; [[ -n "$pid" ]] || return 
 process_alive() { [[ "$1" == "$(current_pid)" ]]; }
 killall() { echo killall >> "$fake/calls"; return "$(cat "$fake/killall" 2>/dev/null || echo 0)"; }
 launchctl() { echo launchctl >> "$fake/calls"; return "$(cat "$fake/launchctl" 2>/dev/null || echo 0)"; }
-macos_at_least() { return 0; }
+macos_at_least() { [[ ! -e "$fake/older" ]]; }
 "#;
 
 /// What one `restart_and_confirm` call did.
@@ -338,6 +318,36 @@ fn both_restart_commands_failing_is_a_failed_restart() {
 }
 
 #[test]
+fn before_macos_14_4_launchctl_comes_first_with_killall_as_the_fallback() {
+    let tmp = TempDir::new();
+    let uid = device_uid();
+    let tool = fake_tool(&tmp.0, "present", &format!("{uid}\\tMic\\n"), 0);
+    let older = |name: &str| {
+        let fake = tmp.0.join(name);
+        fs::create_dir_all(&fake).unwrap();
+        fs::write(fake.join("older"), "").unwrap();
+        fake
+    };
+
+    let result = confirm(&older("clean"), &["100", "", "200"], "present", text(&tool));
+    assert_eq!(result.status, CONFIRMED, "{result:?}");
+    assert_eq!(result.calls, ["launchctl"]);
+
+    let fake = older("fallback");
+    fs::write(fake.join("launchctl"), "1").unwrap();
+    let result = confirm(&fake, &["100", "", "200"], "present", text(&tool));
+    assert_eq!(result.status, CONFIRMED, "{result:?}");
+    assert_eq!(result.calls, ["launchctl", "killall"]);
+
+    let fake = older("failed");
+    fs::write(fake.join("launchctl"), "1").unwrap();
+    fs::write(fake.join("killall"), "1").unwrap();
+    let result = confirm(&fake, &["100", "", "200"], "present", text(&tool));
+    assert_eq!(result.status, RESTART_FAILED, "{result:?}");
+    assert_eq!(result.calls, ["launchctl", "killall"]);
+}
+
+#[test]
 fn failed_listings_until_the_deadline_leave_the_device_unconfirmed() {
     let tmp = TempDir::new();
     let uid = device_uid();
@@ -449,6 +459,7 @@ fn listing_within_reports_listed_not_listed_and_unavailable() {
     for (name, listing, tool_status, want) in [
         ("listed", format!("Other\\tA\\n{uid}\\tMic\\n"), 0, 0),
         ("not-listed", format!("Other\\t{uid}\\n{uid}2\\tX\\n"), 0, 1),
+        ("empty", String::new(), 0, 1),
         ("failed", format!("{uid}\\tMic\\n"), 1, 2),
     ] {
         let tool = fake_tool(&tmp.0, name, &listing, tool_status);

@@ -87,29 +87,12 @@ restart_audio_server() {
     return 0
 }
 
-# Succeeds when the listing on stdin has a line whose first field is exactly
-# the device UID.
-listing_has_device() {
-    awk -F'\t' -v uid="$DEVICE_UID" '$1 == uid { found = 1 } END { exit !found }'
-}
-
-# Looks for the device in one listing by <tool>. Returns 0 when the listing
-# exited 0 and has a line whose first field is exactly the device UID, 1 when
-# it exited 0 without one, and 2 when the listing failed (which never counts
-# as present or absent).
-device_listed() {
-    local tool="$1" listing
-    listing="$("$tool" 2>/dev/null)" || return 2
-    if listing_has_device <<<"$listing"; then
-        return 0
-    fi
-    return 1
-}
-
-# Like device_listed, but bounded: runs <tool> in the background and polls it
-# until <deadline> (in now_seconds), killing a listing still running then.
-# Returns 0 for "listed", 1 for "not listed" and 2 for "unavailable" (the
-# listing failed or timed out), which never counts as present or absent.
+# Runs <tool> in the background and polls it until <deadline> (in
+# now_seconds), killing a listing still running then. Returns 0 for "listed"
+# (the listing exited 0 and has a line whose first field is exactly the
+# device UID), 1 for "not listed" (it exited 0 without one) and 2 for
+# "unavailable" (the listing failed or timed out), which never counts as
+# present or absent.
 listing_within() {
     local deadline="$1" tool="$2" out pid status
     (($(now_seconds) < deadline)) || return 2
@@ -134,7 +117,7 @@ listing_within() {
         return 2
     fi
     status=1
-    if listing_has_device <"$out"; then
+    if awk -F'\t' -v uid="$DEVICE_UID" '$1 == uid { found = 1 } END { exit !found }' "$out"; then
         status=0
     fi
     rm -f "$out"

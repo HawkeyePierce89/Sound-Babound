@@ -283,7 +283,7 @@ impl InstallFlow {
     /// [`tick`](Self::tick) has run, so only a presence processed strictly
     /// before a non-zero exit's window ends is credited to the attempt.
     pub fn presence(&mut self, presence: Presence, now: Instant) -> Vec<Effect> {
-        self.expire(now);
+        self.tick(now);
         self.presence = presence;
         match (&self.state, presence) {
             (
@@ -315,7 +315,21 @@ impl InstallFlow {
     /// refreshes the tray; an expiry has no effects (a zero exit armed the
     /// note already).
     pub fn tick(&mut self, now: Instant) -> bool {
-        self.expire(now)
+        match self.state {
+            InstallState::Installing { slow_at } if now >= slow_at => {
+                self.state = InstallState::SetupSlow;
+                true
+            }
+            InstallState::WaitingForDevice { until } if now >= until => {
+                self.state = InstallState::RestartNeeded;
+                true
+            }
+            InstallState::Exited { code, until } if now >= until => {
+                self.offer(OfferNote::Exited(code));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The loop's deadline for [`tick`](Self::tick).
@@ -329,7 +343,8 @@ impl InstallFlow {
     }
 
     /// Whether the presence tracker should poll fast: while the setup runs
-    /// (slow or not) and while the flow waits for the device.
+    /// (slow or not), while the flow waits for the device after a zero exit
+    /// and during a non-zero exit's observation window.
     pub fn fast_presence(&self) -> bool {
         matches!(
             self.state,
@@ -343,8 +358,8 @@ impl InstallFlow {
     /// The committed `[mic]` target and `enabled` (after every edit, tray
     /// toggle and reload). A target change, or the mic turned off, withdraws
     /// the intent. A target change also stops tracking the attempt's result
-    /// and clears a shown exit code: the presence the flow is told from then
-    /// on is another device's.
+    /// and clears a shown exit code, failure or busy note: the block shown
+    /// from then on is another device's.
     pub fn config_changed(&mut self, target: DeviceTarget, enabled: bool) {
         let was_enabled = self.config.as_ref().is_some_and(|(_, on)| *on);
         let target_moved = self.intent.as_ref().is_some_and(|i| i.target != target);
@@ -361,7 +376,7 @@ impl InstallFlow {
             | InstallState::Exited { .. }
             | InstallState::RestartNeeded => tracking_lost,
             InstallState::Offer {
-                note: OfferNote::Exited(_),
+                note: OfferNote::Exited(_) | OfferNote::Failed(_) | OfferNote::AlreadyRunning,
             } => tracking_lost || committed_moved,
             _ => false,
         };
@@ -390,25 +405,6 @@ impl InstallFlow {
     fn offer(&mut self, note: OfferNote) {
         self.state = InstallState::Offer { note };
         self.intent = None;
-    }
-
-    /// See [`tick`](Self::tick).
-    fn expire(&mut self, now: Instant) -> bool {
-        match self.state {
-            InstallState::Installing { slow_at } if now >= slow_at => {
-                self.state = InstallState::SetupSlow;
-                true
-            }
-            InstallState::WaitingForDevice { until } if now >= until => {
-                self.state = InstallState::RestartNeeded;
-                true
-            }
-            InstallState::Exited { code, until } if now >= until => {
-                self.offer(OfferNote::Exited(code));
-                true
-            }
-            _ => false,
-        }
     }
 
     /// [`Effect::ArmNote`] for the tracked attempt, once per attempt.
@@ -1088,6 +1084,38 @@ mod tests {
         assert!(rig.presence(Presence::Present).is_empty());
         assert_eq!(rig.flow.state(), &offer(OfferNote::None));
         assert!(!rig.flow.tick(rig.now + DEVICE_WAIT));
+    }
+
+    #[test]
+    fn a_target_change_clears_a_failure_or_busy_note() {
+        let now = Instant::now();
+        let failed = |step: Step| {
+            let mut flow = installing(now);
+            flow.event(event(1, step), now);
+            flow
+        };
+        for (step, note) in [
+            (
+                Step::Failed("no".to_owned()),
+                OfferNote::Failed("no".to_owned()),
+            ),
+            (Step::Busy, OfferNote::AlreadyRunning),
+        ] {
+            // An unrelated config change keeps it.
+            let mut flow = failed(step.clone());
+            flow.config_changed(cable(), true);
+            assert_eq!(flow.state(), &offer(note.clone()));
+            // A target change clears it.
+            let mut flow = failed(step);
+            flow.config_changed(target("Other Cable"), false);
+            assert_eq!(flow.state(), &offer(OfferNote::None), "{note:?}");
+        }
+        // The startup cleanup's busy note too.
+        let mut flow = InstallFlow::new();
+        flow.config_changed(cable(), false);
+        flow.event(event(CLEANUP_ATTEMPT, Step::Busy), now);
+        flow.config_changed(target("Other Cable"), false);
+        assert_eq!(flow.state(), &offer(OfferNote::None));
     }
 
     #[test]

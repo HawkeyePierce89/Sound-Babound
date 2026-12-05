@@ -2637,6 +2637,11 @@ mod tests {
             );
             if code == 0 {
                 assert_eq!(view.last_install_lines, [device_block::FINISHING]);
+            } else {
+                assert_eq!(
+                    view.last_install_lines,
+                    ["The installation failed: VB-CABLE setup exited with code 2"]
+                );
             }
         }
     }
