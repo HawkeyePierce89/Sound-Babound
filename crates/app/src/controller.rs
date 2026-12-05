@@ -562,11 +562,23 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         }
     }
 
-    /// Starts the shutdown: from now on edits and reloads are refused, a
-    /// pending master gain is dropped and every hotkey is unregistered.
+    /// Starts the shutdown (step 1 of [`lifecycle::Shutdown`]): from now on
+    /// edits and reloads are refused, and a resume registers nothing.
+    ///
+    /// [`lifecycle::Shutdown`]: crate::lifecycle::Shutdown
     pub fn begin_shutdown(&mut self) {
         self.shutting_down = true;
+    }
+
+    /// Settles the accepted writes (step 2 of the shutdown). They are
+    /// synchronous, so they are on disk already; only a pending master gain
+    /// retry is dropped.
+    pub fn settle_writes(&mut self) {
         self.gain.clear();
+    }
+
+    /// Unregisters every hotkey for good (step 3 of the shutdown).
+    pub fn unregister_hotkeys(&mut self) {
         self.hotkeys.unregister_all();
     }
 
@@ -1355,8 +1367,13 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
 
         controller.begin_shutdown();
-        assert!(live(&controller.hotkeys).is_empty());
+        // Each step does only its own part.
+        assert_eq!(controller.gain.pending(), Some(0.5));
+        controller.settle_writes();
         assert_eq!(controller.gain.pending(), None);
+        assert!(!live(&controller.hotkeys).is_empty());
+        controller.unregister_hotkeys();
+        assert!(live(&controller.hotkeys).is_empty());
         for err in [
             controller
                 .edit(ConfigEdit::SetMasterGain(0.25))
@@ -1508,6 +1525,7 @@ mod tests {
 
         let _ = controller.suspend();
         controller.begin_shutdown();
+        controller.unregister_hotkeys();
         controller.resume();
         assert!(live(&controller.hotkeys).is_empty());
         assert_eq!(registrations(&controller.hotkeys).len(), 3);

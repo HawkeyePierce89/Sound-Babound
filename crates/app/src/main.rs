@@ -10,6 +10,7 @@ mod hotkey_capture;
 mod hotkeys;
 mod icon;
 mod instance;
+mod lifecycle;
 mod logging;
 mod mic_report;
 mod paths;

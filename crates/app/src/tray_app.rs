@@ -24,6 +24,7 @@ use crate::actions::{
 };
 use crate::controller::{Controller, HotkeyGeneration, Hotkeys};
 use crate::instance::{self, Election, Instance};
+use crate::lifecycle::{Shutdown, ShutdownSteps};
 use crate::virtual_mic::{DeviceReply, DeviceWait, DeviceWorker, WithVirtualMic};
 use crate::{paths, platform};
 
@@ -112,6 +113,7 @@ pub fn run() -> Result<()> {
         mic_label: String::new(),
         next_mic_poll: None,
         instance: Some(instance),
+        shutdown: Shutdown::new(),
     };
     app.mic_label = app.current_mic_label();
     event_loop.run(move |event, _target, control_flow| {
@@ -291,6 +293,8 @@ struct TrayApp {
     next_mic_poll: Option<Instant>,
     /// The single-instance lock and listener; taken on quit.
     instance: Option<Instance<File>>,
+    /// The shutdown, run once by the first quit.
+    shutdown: Shutdown,
 }
 
 impl TrayApp {
@@ -469,24 +473,79 @@ impl TrayApp {
         }
     }
 
-    /// Answers later launches with `QUITTING`, stops accepting edits,
-    /// unregisters the hotkeys, shuts the engine down and then drops the
-    /// virtual device (or leaves it loaded if a mic stream did not stop in
-    /// time), removes the icon, removes the instance endpoint and releases
-    /// the instance lock last, and leaves the event loop with `code`.
+    /// Runs the one shutdown ([`Shutdown`], idempotent: a second quit does
+    /// nothing) and leaves the event loop with `code`.
     fn quit(&mut self, control_flow: &mut ControlFlow, code: i32) {
-        if let Some(instance) = &self.instance {
+        let TrayApp {
+            controller,
+            tray,
+            instance,
+            shutdown,
+            ..
+        } = self;
+        shutdown.run(&mut TrayShutdown {
+            controller,
+            tray,
+            instance,
+            control_flow,
+            code,
+        });
+    }
+}
+
+/// The old tray's shutdown steps. It has no window, audition or hotkey
+/// capture, so those steps only do the tray's part.
+struct TrayShutdown<'a> {
+    controller: &'a mut Controller<TrayAudio>,
+    tray: &'a mut Option<TrayIcon>,
+    instance: &'a mut Option<Instance<File>>,
+    control_flow: &'a mut ControlFlow,
+    code: i32,
+}
+
+impl ShutdownSteps for TrayShutdown<'_> {
+    /// Later launches get `QUITTING`; edits and reloads are refused.
+    fn stop_accepting(&mut self) {
+        if let Some(instance) = self.instance.as_ref() {
             instance.begin_shutdown();
         }
         self.controller.begin_shutdown();
+    }
+
+    fn settle_writes(&mut self) {
+        self.controller.settle_writes();
+    }
+
+    /// No capture in the old tray; the hotkeys are unregistered.
+    fn cancel_capture_and_hotkeys(&mut self) {
+        self.controller.unregister_hotkeys();
+    }
+
+    /// No auditions in the old tray.
+    fn stop_audition(&mut self) {}
+
+    /// No window in the old tray; the icon is removed.
+    fn close_window_and_tray(&mut self) {
+        *self.tray = None;
+    }
+
+    /// Shuts the engine down, then drops the virtual device (or leaves it
+    /// loaded if a mic stream did not stop in time).
+    fn shutdown_audio(&mut self) {
         if let Some(audio) = self.controller.take_audio() {
             audio.shutdown(Engine::shutdown);
         }
-        self.tray = None;
+    }
+
+    /// Removes the instance endpoint, then releases its lock.
+    fn release_instance(&mut self) {
         if let Some(instance) = self.instance.take() {
             instance.finish();
         }
-        *control_flow = ControlFlow::ExitWithCode(code);
+    }
+
+    fn exit_loop(&mut self) {
+        *self.control_flow = ControlFlow::ExitWithCode(self.code);
     }
 }
 

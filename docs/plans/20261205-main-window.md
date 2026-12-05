@@ -259,16 +259,16 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Modify: `crates/app/src/main.rs` (declare the module)
 - Adapt (old tray): `crates/app/src/tray_app.rs`: Quit runs `Shutdown` over a `ShutdownSteps` implementation for the old tray (the capture, audition and window steps have nothing to do there until task 12).
 
-- [ ] Pure `close_decision(minimize_to_tray) -> {Hide, Quit}`, fed the committed value (true for a missing key and for the fallback board).
-- [ ] Pure `open_ops(window: {None, Visible, Minimized}, platform: {MacOs, Windows, X11, Wayland}, token) -> Vec<WindowOp>`:
+- [x] Pure `close_decision(minimize_to_tray) -> {Hide, Quit}`, fed the committed value (true for a missing key and for the fallback board).
+- [x] Pure `open_ops(window: {None, Visible, Minimized}, platform: {MacOs, Windows, X11, Wayland}, token) -> Vec<WindowOp>`:
   - no window: create one, passing the token if there is one;
   - an existing window: unminimize, then focus;
   - macOS: `SetRegular` and `Activate` first;
   - Windows and X11: request attention when focus is not gained;
   - native Wayland: recreate the existing window with the token when there is one, otherwise request attention, and leave focus to the compositor.
   - Open never yields an empty list.
-- [ ] Pure `HideOps`: stop and reap the audition, end the capture (resume once), drop drafts and the window's async tags, destroy the window, and switch macOS back to `Accessory`. Tray playback keeps running.
-- [ ] Idempotent `Shutdown` over a `ShutdownSteps` trait, in this order:
+- [x] Pure `HideOps`: stop and reap the audition, end the capture (resume once), drop drafts and the window's async tags, destroy the window, and switch macOS back to `Accessory`. Tray playback keeps running.
+- [x] Idempotent `Shutdown` over a `ShutdownSteps` trait, in this order:
   1. stop accepting edits and show requests (the listener answers `QUITTING`);
   2. settle accepted writes (they are synchronous; pending gain retries are dropped);
   3. cancel the capture without a resume and unregister the hotkeys;
@@ -278,13 +278,13 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
   7. release the instance endpoint and lock last;
   8. exit the loop.
   - A second call does nothing.
-- [ ] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): `close_decision`, `open_ops`, `WindowOp`, `WindowState`, `OpenPlatform` and `HideOps`.
-- [ ] Tests:
+- [x] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): `close_decision`, `open_ops`, `WindowOp`, `WindowState`, `OpenPlatform` and `HideOps`; added by the implementer: `CloseDecision`, `HideOp`, `HideSteps` and `Shutdown::has_run`. (The controller's `begin_shutdown` was split into `begin_shutdown`, `settle_writes` and `unregister_hotkeys`, steps 1–3; all three are wired through the old tray's `TrayShutdown`.)
+- [x] Tests:
   - the close decision for true, false and a missing key;
   - the open ops for each platform and window state, including an already-open window behind others;
   - the hide ops stopping an audition and a capture;
   - the shutdown order with a recording fake, and idempotence.
-- [ ] Run the project test suite. It must pass before task 9.
+- [x] Run the project test suite. It must pass before task 9.
 
 ### Task 9: Tray model and mic indicator
 
