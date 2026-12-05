@@ -435,6 +435,32 @@ mod tests {
     }
 
     #[test]
+    fn any_counts_every_modifier() {
+        assert!(!Mods::default().any());
+        for mods in [
+            Mods {
+                cmd_or_ctrl: true,
+                ..Mods::default()
+            },
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            ALL_MODS,
+        ] {
+            assert!(mods.any(), "{mods:?}");
+        }
+    }
+
+    #[test]
     fn control_is_separate_on_macos_only() {
         // macOS: Cmd sets command and mac_cmd; Control sets ctrl alone.
         assert_eq!(

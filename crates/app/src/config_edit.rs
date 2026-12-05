@@ -595,6 +595,34 @@ mod tests {
     }
 
     #[test]
+    fn apply_edit_changes_the_document_in_memory_or_refuses_without_touching_it() {
+        let raw = parse(HORN).unwrap();
+        let mut doc: DocumentMut = HORN.parse().unwrap();
+
+        // A stale target and a canonical rename are refused; the document
+        // stays as it was.
+        let mut stale = raw.clone();
+        stale.sounds[0].name = "Old".to_string();
+        let rename = |target| ConfigEdit::SetName {
+            target,
+            name: "Bell".to_string(),
+        };
+        assert_eq!(
+            apply_edit(&mut doc, &raw, &rename(entry(&stale, 0))),
+            Err(EditError::TargetChanged)
+        );
+        assert_eq!(
+            apply_edit(&mut doc, &raw, &rename(canonical(&raw, builtin("rimshot")))),
+            Err(EditError::BuiltinRow)
+        );
+        assert_eq!(doc.to_string(), HORN);
+
+        // A current target changes only its key.
+        apply_edit(&mut doc, &raw, &rename(entry(&raw, 0))).unwrap();
+        assert_eq!(doc.to_string(), HORN.replace("\"Horn\"", "\"Bell\""));
+    }
+
+    #[test]
     fn top_level_edits_change_only_their_key() {
         let dir = TempDir::new("edit-top-level");
         let text = "master_gain = 1.0 # loud\nstop_all_hotkey = \"Shift+0\" # stop\n\n\

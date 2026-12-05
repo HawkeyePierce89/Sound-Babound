@@ -1062,6 +1062,11 @@ mod tests {
     fn startup_without_a_config_file_uses_the_template_and_saves_nothing() {
         let mut controller = TestController::start(None, FakeAudio::new(), granted).unwrap();
         assert_eq!(labels(&controller), template_labels());
+        assert_eq!(controller.config_path(), None);
+        assert_eq!(
+            controller.sound_list().rows().len(),
+            template_labels().len()
+        );
         assert!(controller.minimize_to_tray());
         assert_eq!(
             controller.revision().map(|revision| &revision.raw),
@@ -1090,6 +1095,7 @@ mod tests {
             assert_eq!(*audio(&controller).gains.borrow(), [1.0], "{tag}");
             assert!(controller.minimize_to_tray(), "{tag}");
             assert_eq!(controller.revision(), None, "{tag}");
+            assert_eq!(controller.config_path(), Some(path.as_path()), "{tag}");
             match controller.config_state() {
                 ConfigState::Broken { error, path: at } => {
                     assert!(error.contains("config.toml"), "{tag}: {error}");

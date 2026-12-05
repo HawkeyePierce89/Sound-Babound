@@ -422,14 +422,17 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 
 ### Task 13: Verify acceptance criteria
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets` with zero warnings
-- [ ] `cargo test --workspace`
-- [ ] `cargo check --workspace --target x86_64-pc-windows-msvc`
-- [ ] The Linux cross-check: `PKG_CONFIG=<stub> PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu` with zero warnings.
-- [ ] `grep -rn "wired in task 12" crates/` returns nothing.
-- [ ] Walk the automated acceptance list and confirm each item has a test: list composition, precedence, the template, write-through edits, the close decision, the shutdown order, hide, the election cases, capture, Stop all with auditions, the gain retry, the indicator, labels, elision and the lock test.
-- [ ] Check that every new pure module (`sound_list.rs`, `config_edit.rs`, `controller.rs`, `hotkey_capture.rs`, `instance.rs`, `lifecycle.rs`, `tray.rs`, `window/model.rs`, `window/layout.rs`, `window/keys.rs`, `window/audition.rs`, `window/report.rs`) has a `#[cfg(test)] mod tests` with tests for its public functions. No coverage tool is installed.
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy --workspace --all-targets` with zero warnings
+- [x] `cargo test --workspace`
+- [x] `cargo check --workspace --target x86_64-pc-windows-msvc`
+- [x] The Linux cross-check: `PKG_CONFIG=<stub> PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu` with zero warnings.
+- [x] `grep -rn "wired in task 12" crates/` returns nothing.
+- [x] Walk the automated acceptance list and confirm each item has a test: list composition, precedence, the template, write-through edits, the close decision, the shutdown order, hide, the election cases, capture, Stop all with auditions, the gain retry, the indicator, labels, elision and the lock test.
+- [x] Check that every new pure module (`sound_list.rs`, `config_edit.rs`, `controller.rs`, `hotkey_capture.rs`, `instance.rs`, `lifecycle.rs`, `tray.rs`, `window/model.rs`, `window/layout.rs`, `window/keys.rs`, `window/audition.rs`, `window/report.rs`) has a `#[cfg(test)] mod tests` with tests for its public functions. No coverage tool is installed.
+- As implemented:
+  - Every acceptance item has a test: list composition (`sound_list`), precedence (`hotkeys::an_unresolvable_path_is_kept_unplayable_without_claiming_its_hotkey`, `an_entry_that_resolves_keeps_its_claim_even_if_it_cannot_decode`), the template (`config::default_template_lists_the_builtin_set_with_rimshot_on_a_hotkey`), write-through edits (`config_edit`, `controller`), the close decision, the shutdown order and hide (`lifecycle`), the election cases (`instance`), capture (`hotkey_capture`, `window::view`), Stop all with auditions (`window::audition`, `window::view`), the gain retry (`controller`, `app`), the indicator and labels (`tray`, `hotkey_capture`), elision (`window::layout`) and the lock test (`platform::tests::the_device_lock_admits_one_owner_at_a_time`).
+  - The public-function walk found a few without a direct test and added them: `config_edit::apply_edit` on an in-memory document, `ReportPanel::close`, `keys::Mods::any`, `hotkey_capture::hotkey_label_of`, and `Controller::config_path`/`sound_list` assertions. `instance::elect_here` is the glue over the real endpoint (`elect` is tested with fakes and temp-dir sockets), and the controller's `audio_mut` is exercised by the `virtual_mic` tests.
 
 ### Task 14: Update documentation
 

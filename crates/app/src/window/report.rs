@@ -192,6 +192,29 @@ mod tests {
     }
 
     #[test]
+    fn closing_on_hide_drops_the_report_and_the_probe_in_flight() {
+        let mut panel = ReportPanel::new(HINT);
+        let now = Instant::now();
+        // Closing a closed panel changes nothing.
+        panel.close();
+        assert!(!panel.is_open());
+
+        panel.toggle();
+        let first = panel.poll(now).unwrap();
+        assert!(panel.finished(result(first, "BlackHole"), now));
+        let later = now + REPORT_INTERVAL;
+        let second = panel.poll(later).unwrap();
+
+        panel.close();
+        assert!(!panel.is_open());
+        assert_eq!(panel.text(), ReportText::Checking);
+        assert_eq!(panel.poll(later), None);
+        assert_eq!(panel.next_due(later), None);
+        assert!(!panel.finished(result(second, "BlackHole"), later));
+        assert_eq!(panel.text(), ReportText::Checking);
+    }
+
+    #[test]
     fn a_config_change_makes_the_probe_in_flight_stale() {
         let mut panel = ReportPanel::new(HINT);
         let now = Instant::now();

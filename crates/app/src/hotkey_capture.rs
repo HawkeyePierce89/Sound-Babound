@@ -603,6 +603,30 @@ mod tests {
     }
 
     #[test]
+    fn a_parsed_hotkey_is_labeled_like_its_spec() {
+        for spec in [
+            "Ctrl+Shift+1",
+            "Cmd+Shift+KeyA",
+            "Super+Alt+Digit2",
+            "Ctrl+Alt+Shift+Super+F5",
+            "Ctrl+Numpad3",
+        ] {
+            let hotkey = parse_hotkey(spec).unwrap();
+            for style in [SYMBOLS, LINUX, WINDOWS] {
+                assert_eq!(
+                    hotkey_label_of(hotkey, style),
+                    hotkey_label(spec, style),
+                    "{spec} in {style:?}"
+                );
+            }
+        }
+        assert_eq!(
+            hotkey_label_of(parse_hotkey("Ctrl+Alt+Shift+Super+F5").unwrap(), SYMBOLS),
+            "⌃⌥⇧⌘F5"
+        );
+    }
+
+    #[test]
     fn cmd_or_ctrl_is_labeled_as_the_platform_registers_it() {
         // The parser decides per OS: Cmd on macOS, Ctrl elsewhere.
         let as_cmd = parse_hotkey("CmdOrCtrl+Shift+1")
