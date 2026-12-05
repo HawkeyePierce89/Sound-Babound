@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-    FILE_SHARE_WRITE,
+    DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -197,12 +197,17 @@ impl InstallerOs for WindowsInstaller {
     }
 }
 
-/// Whether a program at the top of `dir` is in use. Each one is opened for
-/// delete access with no sharing at all: that fails with a sharing violation
-/// while anyone has it open, and with access denied while it runs (a running
-/// program's mapped image keeps no handle open, but NTFS refuses to open it
-/// for deletion; a read open alone would succeed).
+/// Whether a program at the top of `dir` is in use. Opening a file for
+/// delete access succeeds even while it runs (a running program's mapped
+/// image keeps no handle open, which is why a running program can be
+/// renamed); only marking it for deletion makes NTFS check for the image.
+/// So each one is opened for delete access with no sharing (a sharing
+/// violation means someone has it open), then marked for deletion and, if
+/// that worked, unmarked again: a running program refuses the mark with
+/// access denied. Every handle stays open until all of them are checked, so
+/// nobody else can open a checked program meanwhile, and nothing is deleted.
 fn program_in_use(dir: &Path) -> io::Result<bool> {
+    let mut checked = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -214,14 +219,51 @@ fn program_in_use(dir: &Path) -> io::Result<bool> {
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(&path);
-        match opened {
-            Ok(file) => drop::<File>(file),
+        let file = match opened {
+            Ok(file) => file,
             Err(err) if super::file_in_use(err.raw_os_error()) => return Ok(true),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
+        };
+        match set_delete_disposition(&file, true) {
+            Ok(()) => {}
+            Err(code) if super::file_in_use(code) => return Ok(true),
+            Err(code) => return Err(win32_io_error(code)),
         }
+        // A file left marked would be deleted when its handle closes; the
+        // directory is about to be removed anyway, but a failure here still
+        // stops the removal, so nothing more goes before it is understood.
+        set_delete_disposition(&file, false).map_err(win32_io_error)?;
+        checked.push(file);
     }
+    drop(checked);
     Ok(false)
+}
+
+/// Marks (`delete` true) or unmarks the file for deletion on close, through
+/// `SetFileInformationByHandle(FileDispositionInfo)`; the error is the Win32
+/// code.
+fn set_delete_disposition(file: &File, delete: bool) -> Result<(), Option<i32>> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    // SAFETY: the handle is open for delete access until `file` drops, and
+    // the buffer is a live local of the size passed.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|err| super::win32_code_of(err.code().0))
+}
+
+/// An `io::Error` for a Win32 code (or an unknown failure).
+fn win32_io_error(code: Option<i32>) -> io::Error {
+    match code {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::other("cannot set a file's delete disposition"),
+    }
 }
 
 /// The elevated setup's process handle.
