@@ -53,6 +53,7 @@ use objc2_core_audio_types::{
 use crate::Status;
 use crate::clock::{HostClock, PeriodRatio, TimelineCell};
 use crate::ids::{DEVICE_OBJECT_ID, INPUT_STREAM_OBJECT_ID, OUTPUT_STREAM_OBJECT_ID, RING_FRAMES};
+use crate::properties::Snapshot;
 use crate::ring::Ring;
 
 /// The nominal sample rates the device supports.
@@ -262,6 +263,16 @@ impl DeviceCore {
     /// Whether any client has IO running.
     pub fn is_running(&self) -> bool {
         self.lock().start_count > 0
+    }
+
+    /// The rate and the running state, read together under the lock, for the
+    /// property table.
+    pub fn snapshot(&self) -> Snapshot {
+        let state = self.lock();
+        Snapshot {
+            rate: state.rate,
+            running: state.start_count > 0,
+        }
     }
 
     /// The current format of stream `stream`, `None` for any other object.

@@ -22,9 +22,19 @@
 //!
 //! BlackHole and Background Music were read for design only too. No code is
 //! copied or translated from any of them.
+//!
+//! # Lifetime
+//!
+//! The factory hands out one static driver instance that is never freed:
+//! `Release` saturates at 0, and the instance registered with
+//! `CFPlugInAddInstanceForFactory` is never removed. So CFPlugIn never
+//! unloads the plug-in, and no unload path exists that could outlive the
+//! host worker thread ([`device::Worker`]).
 
+pub mod abi;
 pub mod clock;
 pub mod device;
+pub mod driver;
 pub mod ids;
 pub mod properties;
 pub mod ring;

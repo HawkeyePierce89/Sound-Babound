@@ -400,7 +400,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 **Files:**
 
 - Create: `crates/mic-driver/src/{abi,driver}.rs`
-- [ ] `abi.rs` declares, with one macro per struct:
+- [x] `abi.rs` declares, with one macro per struct:
   - `DriverInterface`: all 23 slots in header order, including `_reserved`;
   - `HostInterface`;
   - `AudioServerPlugInIOCycleInfo`;
@@ -415,13 +415,13 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
   - `QueryInterface(*mut c_void, CFUUIDBytes /* by value */, *mut *mut c_void) -> i32`;
   - `HasProperty -> u8` (Boolean);
   - `AddRef`/`Release -> u32`.
-- [ ] `driver.rs`:
+- [x] `driver.rs`:
   - `#[repr(C)] struct Driver { vtable: *const DriverInterface, refs: AtomicU32, core: DeviceCore, … }`;
   - one `static DRIVER_TABLE`;
   - the entry points recover `&Driver` from `inDriver` by a pointer cast (null or foreign pointers give `kAudioHardwareBadObjectError`);
   - production uses one `OnceLock<Driver>` with `MachClock`, and tests build their own leaked `Driver` with a fake clock, so tests never share state;
   - `CHost` implements `Host` over the host pointer given at `Initialize`.
-- [ ] Entry points:
+- [x] Entry points:
   - `QueryInterface` (IUnknown or the driver interface UUID: AddRef and return the same pointer; else `E_NOINTERFACE` and null);
   - `AddRef`/`Release` (Release saturates at 0 and never frees);
   - `Initialize`;
@@ -434,7 +434,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
   - `WillDoIOOperation`: ReadInput and WriteMix give (true, in place); everything else gives (false, true);
   - `BeginIOOperation`/`EndIOOperation`: no-ops after the device id check;
   - `DoIOOperation`: ReadInput on stream 3 at `mInputTime.mSampleTime`, WriteMix on stream 4 at `mOutputTime.mSampleTime`, over `ioBufferFrameSize` frames of the main buffer. A null buffer or cycle info gives `kAudioHardwareIllegalOperationError`, a wrong device `kAudioHardwareBadDeviceError`, a wrong stream `kAudioHardwareBadStreamError`.
-- [ ] Every entry point wraps its body in `catch_unwind` and returns its signature's failure value on a panic:
+- [x] Every entry point wraps its body in `catch_unwind` and returns its signature's failure value on a panic:
   - `kAudioHardwareUnspecifiedError` for statuses;
   - false for `HasProperty`;
   - null for the factory;
@@ -442,14 +442,14 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
   The realtime bodies (`do_io_inner`, the timestamp, Begin, End, WillDo) carry `no_panic` and follow "No panic paths" (the frame count clamped to the buffer with `min`, the buffer built with `slice::from_raw_parts_mut` only after the null and length checks). A `#[cfg(test)]` fault switch on the test `Driver` makes the non-realtime entry points panic on demand.
 
-- [ ] The factory:
+- [x] The factory:
   - `#[unsafe(no_mangle)] extern "C" fn SoundBaboundMicFactory(CFAllocatorRef, CFUUIDRef) -> *mut c_void`;
   - it returns the static driver (one reference added) only for the AudioServerPlugIn type UUID, and null otherwise or for a null UUID;
   - on the first creation it calls `CFPlugInAddInstanceForFactory(factory UUID)` through a `Registrar` trait (fakeable) and never removes it.
 
   The instance is static and never freed, so CFPlugIn never unloads the plug-in, and no unload path exists that could outlive the worker. The crate docs say so.
 
-- [ ] Tests, in-process through the test `Driver`'s function table with a Rust `FakeHostBox` (`HostInterface` first, then a recorder):
+- [x] Tests, in-process through the test `Driver`'s function table with a Rust `FakeHostBox` (`HostInterface` first, then a recorder):
   - the factory with the right type, a wrong type and null;
   - registration once and never removed (fake `Registrar`);
   - `QueryInterface` with IUnknown, the driver UUID and a random UUID;
@@ -463,7 +463,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
   - Create and Destroy unsupported;
   - each kind of non-realtime entry point with a forced panic returns its failure value;
   - `cfg!(panic = "unwind")`.
-- [ ] Run the project test suite and the driver checks; they must pass before task 6.
+- [x] Run the project test suite and the driver checks; they must pass before task 6. (All pass, with the Windows check and the Linux stub cross-check. The no-panic link check now binds the realtime bodies through the exported factory: an injected index panic in `do_io_inner` fails the link.)
 
 ### Task 6: ABI check against the SDK, the plist and the bundle load test
 
