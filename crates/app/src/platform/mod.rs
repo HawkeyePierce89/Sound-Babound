@@ -556,7 +556,27 @@ mod tests {
         let err = lock_device(&path).unwrap_err();
         assert!(format!("{err:#}").contains("another Sound-Babound instance"));
         drop(first);
-        let again = lock_device(&path).unwrap();
+        // The OS may release the dropped file's lock a moment late (a
+        // concurrent fork can hold a duplicate of its descriptor), so the
+        // re-acquisition retries, but only on the contention error.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let again = loop {
+            match lock_device(&path) {
+                Ok(file) => break file,
+                Err(err) => {
+                    let text = format!("{err:#}");
+                    assert!(
+                        text.contains("another Sound-Babound instance"),
+                        "unexpected lock error: {text}"
+                    );
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the lock was not released within 2 s: {text}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        };
         drop(again);
     }
 
