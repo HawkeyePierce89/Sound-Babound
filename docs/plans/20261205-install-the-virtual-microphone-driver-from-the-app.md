@@ -173,7 +173,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 - Create: `crates/app/vbcable-release.toml`, `crates/app/src/install/mod.rs`, `crates/app/src/install/pin.rs`, `crates/app/build.rs`, `scripts/fetch-vbcable.sh`, `scripts/fetch-vbcable.ps1`, `scripts/build-windows.ps1`
 - Modify: `crates/app/Cargo.toml`, `Cargo.toml`, `.gitignore`
 
-- [ ] The pin file `crates/app/vbcable-release.toml` (flat `key = "value"` lines), with the values the owner confirmed against a real download:
+- [x] The pin file `crates/app/vbcable-release.toml` (flat `key = "value"` lines), with the values the owner confirmed against a real download:
   - `url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"`
   - `file = "VBCABLE_Driver_Pack46.zip"`
   - `version = "46"`
@@ -181,10 +181,11 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
   - `sha256 = "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90"`
   - `setup_x64 = "VBCABLE_Setup_x64.exe"`
   - `install_args = "-i -h"`, with a comment in the file marking it unconfirmed until a human checks it on Windows.
-- [ ] `install/pin.rs`, a pure module that both the crate and `build.rs` include through `#[path]`:
+- [x] `install/pin.rs`, a pure module that both the crate and `build.rs` include through `#[path]`:
   - It parses the pin file. Every key is required, `length` must be a decimal number and `sha256` 64 hex digits; a malformed pin is a parse error, which fails the build.
   - `check(bytes: Option<&[u8]>, pin) -> PackCheck { Embedded, Missing, Mismatch(reason) }` verifies the exact length and the SHA-256 (`sha2`).
-- [ ] `build.rs`:
+  - Done as: since `sha2` is only a build- and dev-dependency, `check` and `PackCheck` are compiled under `cfg(any(test, not(babound_app)))`; `build.rs` sets `babound_app` for the app crate (declared in the app's `[lints.rust]` check-cfg), so they exist in `build.rs` and in the app's tests, never in the shipped binary. `install::release_pin()` parses the checked-in pin for the runner (Task 7).
+- [x] `build.rs`:
   - Only for the target `x86_64-pc-windows-msvc` (read from `CARGO_CFG_TARGET_*`) does it look for `crates/app/vendor/vbcable/<file>`.
   - A verified file is copied to `OUT_DIR`, and a generated `pack.rs` holds `Some(include_bytes!(...))`. A missing file generates `None` and prints one `cargo:warning` note. A file that does not match fails the build.
   - It never touches the network.
@@ -192,15 +193,16 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
   - `rerun-if-changed` covers the pin file and the vendor file, and `rerun-if-env-changed` covers the variable.
   - Every other target gets `None`.
   - `install::embedded_pack() -> Option<&'static [u8]>` reads the generated file, and the block's offer uses it.
-- [ ] `.gitignore` adds `crates/app/vendor/`.
-- [ ] `scripts/fetch-vbcable.sh`:
+- [x] `.gitignore` adds `crates/app/vendor/`.
+- [x] `scripts/fetch-vbcable.sh`:
   - It reads the pin and downloads the pinned URL over HTTPS with `curl` into `crates/app/vendor/vbcable/`. It writes to a temp file and renames it only after the check passes.
   - It verifies the length and the SHA-256 (`shasum -a 256` or `sha256sum`).
   - It exits 0 without downloading when a verified copy is already there, and fails loudly on a mismatch.
+  - Done as: an existing copy that does not match is not replaced; the script fails and asks for it to be deleted. The pin's URL must be HTTPS; `VBCABLE_URL` may be HTTPS or `file://`.
   - Tests can override the pin path, the destination and the URL through the environment (`file://` URLs only in tests).
-- [ ] `scripts/fetch-vbcable.ps1` does the same on a Windows build host, with `Invoke-WebRequest` and `Get-FileHash`.
-- [ ] `scripts/build-windows.ps1` runs the fetch, then `cargo build --release -p sound-babound` with `SOUND_BABOUND_REQUIRE_VBCABLE=1`, so a shipped Windows build always has the pack.
-- [ ] Tests:
+- [x] `scripts/fetch-vbcable.ps1` does the same on a Windows build host, with `Invoke-WebRequest` and `Get-FileHash`.
+- [x] `scripts/build-windows.ps1` runs the fetch, then `cargo build --release -p sound-babound` with `SOUND_BABOUND_REQUIRE_VBCABLE=1`, so a shipped Windows build always has the pack.
+- [x] Tests:
   - `pin.rs` with fixture bytes:
     - a matching file embeds;
     - a wrong length and a wrong hash are refused;
@@ -212,7 +214,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
     - a mismatching fixture fails and leaves no file.
 
     It never contacts the vendor.
-- [ ] Run the project test suite; it must pass before Task 6.
+- [x] Run the project test suite; it must pass before Task 6.
 
 ### Task 6: Archive extraction and verification over the OS interface
 

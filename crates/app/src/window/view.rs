@@ -38,6 +38,7 @@ use crate::controller::Invalidated;
 use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
+use crate::install;
 use crate::mic_report::ProbeResult;
 use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
@@ -206,8 +207,10 @@ impl ViewPlatform {
             hotkeys_supported: platform::global_hotkeys_supported(),
             missing_hint: platform::virtual_device_missing_hint(),
             setup: platform::virtual_device_setup(),
-            // No pack is embedded yet, so the block links to the vendor.
-            offer: device_block::offer(false, platform::one_click_install_supported()),
+            offer: device_block::offer(
+                install::embedded_pack().is_some(),
+                platform::one_click_install_supported(),
+            ),
         }
     }
 }

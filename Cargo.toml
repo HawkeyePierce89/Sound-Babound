@@ -50,6 +50,8 @@ clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 opener = "0.9"
+# App: the VB-CABLE pin check (a build-dependency and a dev-dependency only)
+sha2 = "0.11"
 # App: the main window's file picker (the xdg portal on Linux, so no gtk and
 # no pkg-config)
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }

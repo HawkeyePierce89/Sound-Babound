@@ -9,6 +9,7 @@ mod controller;
 mod hotkey_capture;
 mod hotkeys;
 mod icon;
+mod install;
 mod instance;
 mod lifecycle;
 mod logging;

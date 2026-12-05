@@ -1,0 +1,16 @@
+# The VB-CABLE driver pack the Windows build embeds (VB-Audio, donationware).
+#
+# Flat `key = "value"` lines; every key is required. `build.rs` embeds
+# `crates/app/vendor/vbcable/<file>` only if it has exactly this length and
+# SHA-256, and `scripts/fetch-vbcable.sh` (or `.ps1`) downloads it from `url`.
+# The values were confirmed against a real download of pack 46.
+
+url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"
+file = "VBCABLE_Driver_Pack46.zip"
+version = "46"
+length = "1324680"
+sha256 = "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90"
+setup_x64 = "VBCABLE_Setup_x64.exe"
+# UNCONFIRMED: the silent-install arguments of the setup program. A human must
+# check them on Windows (see the plan's manual checklist) before a release.
+install_args = "-i -h"
