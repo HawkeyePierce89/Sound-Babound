@@ -40,6 +40,7 @@ use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, 
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
 use crate::mic_report::ProbeResult;
 use crate::platform::{self, HotkeyKeys, HotkeyStyle};
+use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
 use crate::tray::{IndicatorState, mic_indicator};
 use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
@@ -92,6 +93,9 @@ pub trait WindowHost {
     fn resume_hotkeys(&mut self);
     /// The live mic status (`tray::tray_mic_status`).
     fn mic_status(&self) -> MicStatus;
+    /// Whether the virtual device is there; turning the mic on is refused
+    /// while it is absent.
+    fn presence(&self) -> Presence;
     /// Opens the file picker with the window as parent; its result comes
     /// back as [`WindowView::picked`] with `tag`.
     fn open_picker(&mut self, tag: u64);
@@ -184,6 +188,10 @@ pub struct WindowView<S> {
     picker_open: bool,
     /// The list's columns in the last frame.
     last_columns: Option<Columns>,
+    /// The "Mic to call" box in the last frame: where it was and whether it
+    /// was enabled, so tests can click it.
+    #[cfg(test)]
+    last_mic_box: Option<(egui::Rect, bool)>,
 }
 
 impl<S: AuditionSpawner> WindowView<S> {
@@ -201,6 +209,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             generation: 0,
             picker_open: false,
             last_columns: None,
+            #[cfg(test)]
+            last_mic_box: None,
         }
     }
 
@@ -339,9 +349,10 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         let mut intents = Vec::new();
         let status = host.mic_status();
+        let toggle = self.model.mic_toggle(host.presence());
         Panel::top("header")
             .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
-            .show(ui, |ui| self.header(ui, &status, &mut intents));
+            .show(ui, |ui| self.header(ui, &status, toggle, &mut intents));
         if self.message.is_some() {
             Panel::bottom("message")
                 .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
@@ -528,17 +539,36 @@ impl<S: AuditionSpawner> WindowView<S> {
 
     /// The title, the mic toggle, the indicator chip, the gear, the Wayland
     /// notice and, when open, the full report.
-    fn header(&self, ui: &mut Ui, status: &MicStatus, intents: &mut Vec<Intent>) {
+    ///
+    /// The mic box is disabled while the config is broken, and while it is
+    /// unticked and `toggle` refuses turning the mic on (the virtual device
+    /// is absent), with the reason on hover. A ticked box can always be
+    /// unticked.
+    fn header(
+        &mut self,
+        ui: &mut Ui,
+        status: &MicStatus,
+        toggle: MicToggle,
+        intents: &mut Vec<Intent>,
+    ) {
         let enabled = self.model.mic_enabled();
         let indicator = mic_indicator(enabled, status);
         ui.horizontal(|ui| {
             ui.heading(TITLE);
             ui.add_space(COLUMN_GAP);
             let mut on = enabled;
-            if ui
-                .add_enabled(self.model.editable(), Checkbox::new(&mut on, "Mic to call"))
-                .on_hover_text("Sends the sounds, and your microphone, into the call")
-                .changed()
+            let box_enabled = self.model.editable() && toggle.allowed;
+            let mut mic_box = ui
+                .add_enabled(box_enabled, Checkbox::new(&mut on, "Mic to call"))
+                .on_hover_text("Sends the sounds, and your microphone, into the call");
+            if let Some(reason) = toggle.refusal {
+                mic_box = mic_box.on_disabled_hover_text(reason);
+            }
+            #[cfg(test)]
+            {
+                self.last_mic_box = Some((mic_box.rect, box_enabled));
+            }
+            if mic_box.changed()
                 && let Some(edit) = self.model.set_mic_enabled(on)
             {
                 intents.push(Intent::Edit(edit));
@@ -1014,6 +1044,8 @@ mod tests {
         resumes: usize,
         pickers: Vec<u64>,
         probes: Vec<u64>,
+        /// The virtual device's presence the view reads.
+        presence: Presence,
         /// What the next `edit` does: fail with this text, or commit this
         /// config text with this list change. `None`: commit nothing new.
         next_edit: Option<Result<(String, ListChange), String>>,
@@ -1035,6 +1067,7 @@ mod tests {
                 resumes: 0,
                 pickers: Vec::new(),
                 probes: Vec::new(),
+                presence: Presence::Present,
                 next_edit: None,
                 next_reload: None,
             }
@@ -1094,6 +1127,10 @@ mod tests {
 
         fn mic_status(&self) -> MicStatus {
             MicStatus::Off
+        }
+
+        fn presence(&self) -> Presence {
+            self.presence
         }
 
         fn open_picker(&mut self, tag: u64) {
@@ -1183,6 +1220,101 @@ mod tests {
                 .iter()
                 .skip(1)
                 .all(|entry| rows.iter().any(|row| row.name == entry.label))
+        );
+    }
+
+    /// Clicks the "Mic to call" box where the last frame drew it: a press
+    /// frame, then a release frame. Returns whether it was enabled.
+    fn click_mic_box(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+    ) -> bool {
+        let (rect, enabled) = view.last_mic_box.expect("the box was drawn");
+        let pos = rect.center();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            ctx,
+            view,
+            host,
+            vec![Event::PointerMoved(pos), button(true)],
+        );
+        frame(ctx, view, host, vec![button(false)]);
+        enabled
+    }
+
+    /// A view of `text` with the device `presence`, one frame drawn.
+    fn mic_view(
+        text: &str,
+        presence: Presence,
+    ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(text);
+        host.presence = presence;
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        (ctx, view, host)
+    }
+
+    #[test]
+    fn turning_the_mic_on_is_refused_only_while_the_device_is_absent() {
+        for presence in [Presence::Present, Presence::Unknown, Presence::Absent] {
+            let (ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, presence);
+            assert!(!view.model.mic_enabled());
+            let enabled = click_mic_box(&ctx, &mut view, &mut host);
+            if presence == Presence::Absent {
+                assert!(!enabled, "{presence:?}");
+                assert!(host.edits.is_empty(), "{presence:?}");
+            } else {
+                assert!(enabled, "{presence:?}");
+                assert_eq!(
+                    host.edits,
+                    [ConfigEdit::SetMicEnabled(true)],
+                    "{presence:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_ticked_box_can_be_unticked_while_the_device_is_absent() {
+        // `enabled = true` and no device: the box shows ticked (the mic path
+        // keeps waiting) and stays enabled.
+        let (ctx, mut view, mut host) = mic_view("[mic]\nenabled = true\n", Presence::Absent);
+        assert!(view.model.mic_enabled());
+        assert!(click_mic_box(&ctx, &mut view, &mut host));
+        assert_eq!(host.edits, [ConfigEdit::SetMicEnabled(false)]);
+    }
+
+    #[test]
+    fn the_box_is_available_in_the_first_frame_after_the_device_appears() {
+        let (ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
+        assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(false));
+        host.presence = Presence::Present;
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(true));
+        assert!(click_mic_box(&ctx, &mut view, &mut host));
+        assert_eq!(host.edits, [ConfigEdit::SetMicEnabled(true)]);
+        // And unavailable again in the first frame after it goes away.
+        host.presence = Presence::Absent;
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(false));
+    }
+
+    #[test]
+    fn a_refused_edit_shows_on_the_message_line() {
+        let (_ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
+        host.next_edit = Some(Err(crate::presence::MIC_ON_REFUSAL.to_owned()));
+        view.carry_out(Intent::Edit(ConfigEdit::SetMicEnabled(true)), &mut host);
+        assert_eq!(
+            view.message.as_deref(),
+            Some(crate::presence::MIC_ON_REFUSAL)
         );
     }
 

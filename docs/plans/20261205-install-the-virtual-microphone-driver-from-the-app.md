@@ -90,24 +90,24 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 **Files:**
 - Modify: `crates/app/src/presence.rs`, `crates/app/src/actions.rs`, `crates/app/src/tray.rs`, `crates/app/src/app.rs`, `crates/app/src/window/view.rs`, `crates/app/src/window/model.rs`
 
-- [ ] Add the pure `mic_toggle(enabled, presence) -> MicToggle { allowed, refusal: Option<&'static str> }`.
+- [x] Add the pure `mic_toggle(enabled, presence) -> MicToggle { allowed, refusal: Option<&'static str> }`.
   - Turning off is always allowed.
   - Turning on is refused only while `Absent`, with a short reason ("No virtual mic device: install it first").
   - `Unknown` allows it.
-- [ ] Tray:
+- [x] Tray:
   - `TrayModel::new` takes the `MicToggle`.
   - While turning on is refused, the item reads `"Mic to call: off (no virtual device)"` and is disabled.
   - The entry shape does not change, so `same_shape` still updates the item in place.
-- [ ] Shell:
+- [x] Shell:
   - `Shell::toggle_mic` checks the rule before `Controller::toggle_mic`, so a stale tray click is refused and logged.
   - `Host::edit` refuses `SetMicEnabled(true)` while `Absent` with an error, which the view's message line shows.
-- [ ] View:
+- [x] View:
   - `WindowHost` gains `presence()`.
   - The checkbox stays enabled while it is ticked, so it can always be unticked.
   - While it is unticked and the state is `Absent`, it is disabled, with the reason as `on_disabled_hover_text`.
   - It becomes available in the first frame after the state turns `Present`.
   - A config with `enabled = true` and no device shows the box ticked, and the mic path keeps waiting as today.
-- [ ] Tests:
+- [x] Tests:
   - The `mic_toggle` table.
   - The tray model's item text and enabled state for each case.
   - Headless view tests with the fake host:
@@ -115,7 +115,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
     - on→off works while absent;
     - with `enabled = true` and no device, the box is ticked and can be unticked;
     - the box is available at once after the state changes.
-- [ ] Run the project test suite; it must pass before Task 3.
+- [x] Run the project test suite; it must pass before Task 3.
 
 ### Task 3: The indicator dot as a shape, and the font coverage test
 

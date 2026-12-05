@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::DeviceTarget;
+use crate::config_edit::ConfigEdit;
 
 /// How long after a lookup ends the next one is due.
 pub const PRESENCE_INTERVAL: Duration = Duration::from_secs(2);
@@ -219,6 +220,38 @@ impl PresenceTracker {
     }
 }
 
+/// Why "Mic to call" cannot be turned on while the device is absent.
+pub const MIC_ON_REFUSAL: &str = "No virtual mic device: install it first";
+
+/// Whether the "Mic to call" toggle may flip from `enabled` now, and if
+/// not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicToggle {
+    pub allowed: bool,
+    pub refusal: Option<&'static str>,
+}
+
+/// The "Mic to call" rule. Turning the mic off is always allowed; turning
+/// it on is refused only while the device is known to be absent (an
+/// unknown presence, such as a lookup that failed or hangs, allows it).
+pub fn mic_toggle(enabled: bool, presence: Presence) -> MicToggle {
+    let refused = !enabled && presence == Presence::Absent;
+    MicToggle {
+        allowed: !refused,
+        refusal: refused.then_some(MIC_ON_REFUSAL),
+    }
+}
+
+/// Why the window's edit `edit` is refused under the "Mic to call" rule:
+/// turning the mic on while the device is `Absent`. Every other edit
+/// (turning it off included) passes.
+pub fn refuse_edit(edit: &ConfigEdit, presence: Presence) -> Option<&'static str> {
+    match edit {
+        ConfigEdit::SetMicEnabled(true) => mic_toggle(false, presence).refusal,
+        _ => None,
+    }
+}
+
 /// The one long-lived thread that runs the presence lookups off the event
 /// loop, in request order.
 ///
@@ -281,6 +314,43 @@ mod tests {
         now: Instant,
     ) -> bool {
         tracker.finished(request.id, request.generation, &result, now)
+    }
+
+    #[test]
+    fn the_mic_toggle_refuses_only_turning_on_while_absent() {
+        for (enabled, presence, allowed) in [
+            (false, Presence::Present, true),
+            (false, Presence::Unknown, true),
+            (false, Presence::Absent, false),
+            (true, Presence::Present, true),
+            (true, Presence::Unknown, true),
+            (true, Presence::Absent, true),
+        ] {
+            let toggle = mic_toggle(enabled, presence);
+            assert_eq!(toggle.allowed, allowed, "{enabled} {presence:?}");
+            assert_eq!(
+                toggle.refusal,
+                (!allowed).then_some(MIC_ON_REFUSAL),
+                "{enabled} {presence:?}"
+            );
+        }
+        assert_eq!(MIC_ON_REFUSAL, "No virtual mic device: install it first");
+    }
+
+    #[test]
+    fn only_turning_the_mic_on_while_absent_is_refused_as_an_edit() {
+        for presence in [Presence::Present, Presence::Absent, Presence::Unknown] {
+            let refused = (presence == Presence::Absent).then_some(MIC_ON_REFUSAL);
+            assert_eq!(
+                refuse_edit(&ConfigEdit::SetMicEnabled(true), presence),
+                refused
+            );
+            assert_eq!(
+                refuse_edit(&ConfigEdit::SetMicEnabled(false), presence),
+                None
+            );
+            assert_eq!(refuse_edit(&ConfigEdit::SetMasterGain(0.5), presence), None);
+        }
     }
 
     #[test]

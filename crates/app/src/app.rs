@@ -41,7 +41,9 @@ use crate::lifecycle::{
     WindowState, close_decision, open_ops,
 };
 use crate::mic_report::{self, ProbeResult, ProbeWorker};
-use crate::presence::{Presence, PresenceResult, PresenceTracker, PresenceWorker};
+use crate::presence::{
+    MicToggle, Presence, PresenceResult, PresenceTracker, PresenceWorker, mic_toggle, refuse_edit,
+};
 use crate::tray::{TrayHost, TrayModel, tray_mic_status};
 use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
 use crate::window::audition::{Auditions, ExitReport, ProcessAudition};
@@ -365,13 +367,26 @@ impl Shell {
         }
     }
 
-    /// The tray's "Mic to call" toggle.
+    /// The tray's "Mic to call" toggle. Turning the mic on while the
+    /// virtual device is absent is refused (a click on a menu shown before
+    /// the device went away).
     fn toggle_mic(&mut self) {
+        if let Some(reason) = self.mic_toggle().refusal {
+            tracing::warn!("{reason}; the mic stays off");
+            self.refresh_tray();
+            return;
+        }
         if let Err(err) = self.controller.toggle_mic() {
             tracing::error!("{err:#}; the mic setting is unchanged");
         }
         self.sync_presence_target();
         self.refresh_mic_status();
+    }
+
+    /// The "Mic to call" rule for the committed `[mic] enabled` and the
+    /// device's presence.
+    fn mic_toggle(&self) -> MicToggle {
+        mic_toggle(self.controller.map().mic().enabled, self.presence.state())
     }
 
     /// Looks up the virtual device the committed `[mic]` table names (at
@@ -448,7 +463,12 @@ impl Shell {
     /// The tray menu for the committed board and the current status line.
     fn tray_model(&self) -> TrayModel {
         let broken = matches!(self.controller.config_state(), ConfigState::Broken { .. });
-        TrayModel::new(self.controller.map(), &self.mic_label, broken)
+        TrayModel::new(
+            self.controller.map(),
+            &self.mic_label,
+            broken,
+            self.mic_toggle(),
+        )
     }
 
     /// Shows the current [`TrayModel`] in the tray (unchanged entries stay).
@@ -567,7 +587,12 @@ impl WindowHost for Host<'_> {
         Snapshot::of(&self.shell.controller)
     }
 
+    /// Refuses turning the mic on while the virtual device is absent (the
+    /// view shows the error); everything else goes to the controller.
     fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+        if let Some(reason) = refuse_edit(&edit, self.shell.presence.state()) {
+            anyhow::bail!("{reason}");
+        }
         let result = self.shell.controller.edit(edit);
         if result.is_ok() {
             self.shell.tray_dirty = true;
@@ -600,6 +625,10 @@ impl WindowHost for Host<'_> {
 
     fn mic_status(&self) -> MicStatus {
         self.shell.mic_status()
+    }
+
+    fn presence(&self) -> Presence {
+        self.shell.presence.state()
     }
 
     /// Creates the picker's future here, on the loop thread, with the window

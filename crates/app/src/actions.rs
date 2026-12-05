@@ -300,6 +300,10 @@ pub fn apply_mic(control: &mut impl AudioControl, mic: &MicConfig, capture: bool
     }
 }
 
+/// The tray's "Mic to call" item while turning the mic on is refused
+/// (`presence::mic_toggle`): the virtual device is absent.
+pub const MIC_TOGGLE_REFUSED_LABEL: &str = "Mic to call: off (no virtual device)";
+
 /// The text of the tray's "Mic to call" item.
 pub fn mic_toggle_label(enabled: bool) -> &'static str {
     if enabled {
