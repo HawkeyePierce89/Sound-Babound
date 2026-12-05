@@ -6,8 +6,10 @@ Playback keeps going when the default output changes. Switch it in the OS settin
 
 Features:
 
-- a tray icon with a menu listing every configured sound, plus the virtual mic status, "Mic to call", "Stop all", "Reload config", "Open config folder" and "Quit"
+- a main window that lists the sounds and edits them in place: audition a sound, set its hotkey, rename, add or remove sounds, set the master volume; every change is saved to the config file at once
+- a tray icon with a menu listing every configured sound, plus the virtual mic status, "Mic to call", "Open Sound-Babound", "Stop all", "Reload config", "Open config folder" and "Quit"
 - one global hotkey per sound and an optional stop-all hotkey
+- one running copy at a time: starting the app again shows the running app's window
 - overlapping playback (up to 32 voices; the oldest voice is evicted beyond that)
 - WAV, FLAC, OGG Vorbis and MP3, at any sample rate (resampled to the device rate), mono or stereo (files with more channels play their first two)
 - a built-in set of twelve CC0 sounds (air horn, rimshot, sad trombone and so on) embedded in the app, with credits in [`crates/app/assets/sounds/SOURCES.md`](crates/app/assets/sounds/SOURCES.md)
@@ -16,7 +18,7 @@ Features:
 - an optional virtual microphone ("Mic to call"): the sounds, mixed with your real microphone, go into a voice or video call through a virtual audio cable (see [Virtual microphone](#virtual-microphone))
 - a `mic-check` command that reports whether the virtual microphone can work
 
-Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11; see the Wayland limitation below). So far only macOS has been run on real hardware. Windows x64 and Linux x64 are compile-checked; Windows arm64 and Linux aarch64 builds have not been tried yet.
+Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). So far only macOS has been run on real hardware. Windows x64 and Linux x64 are compile-checked; Windows arm64 and Linux aarch64 builds have not been tried yet.
 
 ## Building
 
@@ -30,7 +32,7 @@ The binary is `target/release/sound-babound` (`sound-babound.exe` on Windows).
 
 ### Linux build dependencies
 
-The audio backend needs ALSA headers. The tray and the event loop need GTK 3 and an AppIndicator library. On Debian or Ubuntu:
+The audio backend needs ALSA headers. The tray needs GTK 3 and an AppIndicator library. On Debian or Ubuntu:
 
 ```sh
 sudo apt install pkg-config libasound2-dev libgtk-3-dev libayatana-appindicator3-dev
@@ -45,25 +47,48 @@ sudo pacman -S pkgconf alsa-lib gtk3 libayatana-appindicator  # or libappindicat
 
 `libxdo` is not needed: the tray uses the default `tray-icon` features, which do not link it. Global hotkeys use X11 through the pure-Rust `x11rb`, so they need no extra headers.
 
+The main window is drawn with OpenGL (or OpenGL ES) through EGL or GLX, which every desktop graphics driver provides; it needs no headers to build.
+
 macOS and Windows need no extra system packages.
 
 ## Running
 
-### Tray mode
+### The app
 
 ```sh
 sound-babound
 ```
 
-With no arguments the app starts in the tray. There is no window. On macOS there is no Dock icon either. On first start it writes a commented default config (see below) that lists the twelve built-in sounds, binds Rimshot to `CmdOrCtrl+Shift+1` and stop-all to `CmdOrCtrl+Shift+0`. Set a sound's hotkey in the config file. (The old settings window has been removed; a main window that lists the sounds and edits them in place is in progress.)
+With no arguments the app starts with its main window and a tray icon. On first start it writes a commented default config (see below) that lists the twelve built-in sounds, binds Rimshot to `CmdOrCtrl+Shift+1` and stop-all to `CmdOrCtrl+Shift+0`.
 
-On macOS the hotkeys use the Carbon hotkey API, so no Accessibility permission is needed. To use the virtual microphone on macOS, run the app bundle instead (see [macOS](#macos)).
+On macOS the hotkeys use the Carbon hotkey API, so no Accessibility permission is needed. To use the virtual microphone on macOS, run the app bundle instead (see [macOS](#macos)). On macOS the app has a Dock icon and a Cmd+Tab entry only while its window is shown; with the window hidden it lives in the menu bar alone.
 
-The tray menu has, from top to bottom:
+#### The main window
 
-- one item per sound, which plays it: the built-in sounds first, Rimshot first, whether or not the config lists them, then every other configured sound in file order. A sound that cannot play (an unknown `builtin:` name, or a file that is missing or cannot be decoded) is listed greyed out;
+The window lists the sounds in the same order as the tray menu: the twelve built-in sounds first, Rimshot first, whether or not the config lists them, then every other configured sound in file order. Each row has:
+
+- the name. The built-in sounds keep their own names and cannot be removed; other sounds can be renamed (press Enter or click elsewhere to save) and removed;
+- Play (Stop while it plays), which auditions the sound on this computer's default output only, never into the call, at full volume (the master volume does not apply). One sound plays at a time; "Stop all" stops it too. A sound that cannot play (an unknown `builtin:` name, or a file that is missing or cannot be decoded) has Play greyed out, and its tooltip says why;
+- the hotkey field. Click it, then press the hotkey; Escape clears it, and clicking the field again or anywhere else cancels. While the field waits for a key, the global hotkeys are paused, so pressing a hotkey that is already in use does not play its sound. A hotkey needs a modifier other than Shift unless it is a function key (F1–F24), so typing is never taken as one. An invalid hotkey, or one another sound or "Stop all" already uses, is shown in red under the row and is not saved. A hotkey that is saved but that the OS refused (another application holds it) is marked under the row.
+
+"Add sound…" under the list picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and the gear, which switches to the settings: "Minimize to tray", the "Stop all" hotkey and the master volume.
+
+Every change is written to the config file at once; there is no Save button. A change that cannot be saved is shown in the window and changes nothing. While the config file does not load, the window shows the error with a Reload button, and nothing can be changed until the file is fixed and reloaded.
+
+Closing the window hides it with "Minimize to tray" on (the default): the app keeps running in the tray and the hotkeys keep working. With it off, closing the window quits the app. "Open Sound-Babound" in the tray menu shows the window again; on macOS a click on the Dock icon or opening the bundle again does too.
+
+#### A second launch
+
+Only one copy of the app runs per user and desktop session. Starting it again (from a terminal, a launcher or the Dock) shows the running app's window, brought to the front, and the new copy exits. A copy that is shutting down is waited for, up to 20 seconds, and the new one then takes over. `play` and `mic-check` are not affected: they run beside the app.
+
+#### The tray menu
+
+From top to bottom:
+
 - the virtual mic status line (greyed out, for reading only, see [Tray status](#tray-status));
 - "Mic to call: on" or "Mic to call: off", which turns the virtual microphone on or off and saves the choice to the config file;
+- "Open Sound-Babound", which shows the main window;
+- one item per sound, which plays it, in the window's order. A sound that cannot play is listed greyed out;
 - "Stop all", "Reload config", "Open config folder" and "Quit".
 
 ### Headless playback
@@ -77,7 +102,7 @@ sound-babound play --output-only builtin:airhorn   # never into the virtual mic
 
 `builtin:<name>` is resolved the same way as in the config file, ignoring case; the names are listed in [`SOURCES.md`](crates/app/assets/sounds/SOURCES.md), plus `builtin:demo`, a short chime; `play` without an argument plays `builtin:rimshot`, and an unknown name fails with the list of available ones. `play` decodes the file first, so a bad file fails right away with an error that names it. It then plays the sound through the default output device and exits when the sound has finished. Ctrl+C stops it. If no output stream comes up within 10 seconds, it exits with an error. If the sound is still playing 10 seconds after its own length (for example because the output device went away and no other device took over), it exits with an error too. Any failure prints a readable message and exits with code 1.
 
-With `[mic] enabled = true` in the config file, `play` also plays the sound into the virtual microphone. It waits up to 3 seconds for the virtual device; if that does not come up, it warns and plays on the default output only. `play` never opens your real microphone, and on Linux it does not create the virtual device (only the tray does). It reads the config file but never creates it; a missing or malformed file means the defaults (mic off), with a note. With `--output-only`, `play` plays on the default output only and never into the virtual microphone, even when `[mic] enabled = true`; it does not wait for the virtual device either.
+With `[mic] enabled = true` in the config file, `play` also plays the sound into the virtual microphone. It waits up to 3 seconds for the virtual device; if that does not come up, it warns and plays on the default output only. `play` never opens your real microphone, and on Linux it does not create the virtual device (only the app does). It reads the config file but never creates it; a missing or malformed file means the defaults (mic off), with a note. With `--output-only`, `play` plays on the default output only and never into the virtual microphone, even when `[mic] enabled = true`; it does not wait for the virtual device either.
 
 ### Checking the virtual microphone
 
@@ -91,7 +116,7 @@ sound-babound mic-check
 - whether "Mic to call" is on;
 - the virtual device pattern, and the output device it matches with its sample rate, channel count and sample format;
 - the input the microphone passthrough would use and its format, including when the default input is the virtual device itself and the app would refuse it;
-- the microphone permission (on macOS). This is the permission of the terminal you run `mic-check` from, not of `Sound-Babound.app`; the tray status line shows the app's own. Before macOS 14 the permission cannot be read and is reported as unknown;
+- the microphone permission (on macOS). This is the permission of the terminal you run `mic-check` from, not of `Sound-Babound.app`; the app's own tray status line and window show the app's own. Before macOS 14 the permission cannot be read and is reported as unknown;
 - a final verdict, "available", "sounds only" (the call would hear the sounds but not your voice) or "unavailable", with the reasons and what to do about them.
 
 It exits with code 0 when the virtual device is found and the microphone can be captured, and with a non-zero code otherwise. It does not check whether "Mic to call" is on: a setup that would work while it is off still exits with 0.
@@ -107,7 +132,7 @@ RUST_LOG=debug sound-babound play
 RUST_LOG=babound_engine=debug,info sound-babound
 ```
 
-On Windows, tray mode (no arguments) has no console, so its logs and startup errors are not visible anywhere. On macOS the app bundle started from Finder has no visible log either. To read it and still keep the bundle's microphone permission, start the bundle with `open --stderr /tmp/sound-babound.log --env RUST_LOG=info target/release/Sound-Babound.app` and read that file.
+On Windows, the app (no arguments) has no console, so its logs and startup errors are not visible anywhere. On macOS the app bundle started from Finder has no visible log either. To read it and still keep the bundle's microphone permission, start the bundle with `open --stderr /tmp/sound-babound.log --env RUST_LOG=info target/release/Sound-Babound.app` and read that file.
 
 At `info` you can see every stream rebuild with its device name, sample rate, channel count and sample format: the default output, and with the virtual microphone on, the virtual device and the microphone input too. At `debug` you also see device events that were checked and dropped because the stream's device did not change, and the "device changed" stream errors that some backends report when you switch the default device, which the app expects and handles by rebuilding. A device that keeps failing to open is warned about once, and again only when the error changes; the retries are logged at `debug`.
 
@@ -121,9 +146,9 @@ The config file is `config.toml` in a `sound-babound` folder under the OS config
 | Windows | `%APPDATA%\sound-babound\config.toml`                        |
 | Linux   | `$XDG_CONFIG_HOME/sound-babound/config.toml` (default `~/.config/sound-babound/config.toml`) |
 
-The file is created with defaults on first start. After that the app changes it in two cases only: the "Mic to call" tray item rewrites the `enabled` value of `[mic]`, keeping your comments and other keys. A file that does not parse (bad TOML or a value of the wrong type) is never rewritten: until it is fixed and reloaded, "Mic to call" logs the error and changes nothing. To keep two writers from overwriting each other's change, the app also creates a hidden `.config.toml.lock` file next to the config (the edit lock) and never removes it; leave it in place. If you have unsaved edits to the file, save them before using "Mic to call". "Open config folder" in the tray menu opens its folder. After editing, choose "Reload config". New sounds, hotkeys and gains apply right away, and sounds that are already playing keep playing. If the new file does not parse, the error is logged and the old config stays in effect.
+The file is created with defaults on first start. After that the app changes it only when you make a change in the main window or with "Mic to call". Each change rewrites only the value it is about, keeping your comments, the other keys and the way you wrote them. Changing the hotkey of a built-in sound the file does not list adds a `[[sound]]` entry for it. A file that does not parse (bad TOML or a value of the wrong type) is never rewritten: until it is fixed and reloaded, the window shows the error and "Mic to call" changes nothing. To keep two writers from overwriting each other's change, the app also creates a hidden `.config.toml.lock` file next to the config (the edit lock) and never removes it; leave it in place. If you have unsaved edits to the file in an editor, save them before changing anything in the app. "Open config folder" in the tray menu opens its folder. After editing the file yourself, choose "Reload config" in the tray menu (or Reload in the window's error banner). New sounds, hotkeys and gains apply right away, and sounds that are already playing keep playing. If the new file does not parse, the error is logged and shown in the window, and the old config stays in effect.
 
-At startup, the tray always comes up. If the config file does not parse, the app logs the parse error at error level, with the file's path, and starts with the built-in default config (the built-in sound set). The tray menu still works: fix the file, then choose "Reload config" to load it. If the file cannot be read at all, the built-in default config is used too, with a warning in the log. The log goes to stderr (see [Logging](#logging)), so on macOS and Linux start the app from a terminal to read it (for the macOS app bundle, see [Logging](#logging)). On Windows tray mode has no console, so the log is not visible; if the built-in sounds show up instead of your own, check the file for TOML syntax errors.
+At startup, the window and the tray always come up. If the config file does not parse, the app logs the parse error at error level, with the file's path, and starts with the built-in default config (the built-in sound set). The window shows the error; the tray menu and the window's Play buttons still work: fix the file, then choose Reload in the window or "Reload config" in the tray menu to load it. If the file cannot be read at all, the built-in default config is used too, with a warning in the log. The log goes to stderr (see [Logging](#logging)), so on macOS and Linux start the app from a terminal to read it (for the macOS app bundle, see [Logging](#logging)). On Windows the app has no console, so the log is not visible, but the window shows the error.
 
 Example:
 
@@ -134,8 +159,12 @@ master_gain = 1.0
 # Hotkey that stops every sound that is playing. Optional.
 stop_all_hotkey = "CmdOrCtrl+Shift+0"
 
+# Closing the main window: true hides it and keeps the app in the tray,
+# false quits. Default true.
+minimize_to_tray = true
+
 [[sound]]
-name = "Air horn"            # label in the tray menu (required)
+name = "Air horn"            # label in the window and the tray menu (required)
 path = "builtin:airhorn"     # a sound embedded in the app
 hotkey = "CmdOrCtrl+Shift+1" # optional; the built-ins have none until you set one
 gain = 1.0                   # optional, 0.0 to 4.0, default 1.0
@@ -176,7 +205,7 @@ Path forms:
 - Absolute paths are used as they are.
 - Relative paths are resolved against the folder that contains `config.toml`.
 
-All sounds are decoded into memory when the config is loaded. A file that is missing or cannot be decoded, and an unknown `builtin:` name, are logged; the sound stays in the menu, greyed out. An unknown `builtin:` name never takes its hotkey, so a later sound can use it; a missing or undecodable file keeps its hotkey (a later sound with the same hotkey gets none), but the hotkey is not registered while the sound cannot play. When two entries name the same built-in sound, the first one sets its hotkey and gain, and the second is listed again under its own name. Gains outside [0, 4] are clamped, with a warning in the log.
+All sounds are decoded into memory when the config is loaded. A file that is missing or cannot be decoded, and an unknown `builtin:` name, are logged; the sound stays in the window and the menu, greyed out. An unknown `builtin:` name never takes its hotkey, so a later sound can use it; a missing or undecodable file keeps its hotkey (a later sound with the same hotkey gets none), but the hotkey is not registered while the sound cannot play. Every built-in sound is listed once under its own name, whether or not the file lists it; the first entry that names it sets its hotkey and gain (its `name` is not shown), and any later entry naming it is listed again under its own name. Gains outside [0, 4] are clamped, with a warning in the log.
 
 ## Virtual microphone
 
@@ -217,13 +246,13 @@ Keep your real microphone as the Windows default input. If "CABLE Output" become
 
 ### Linux
 
-The app creates the virtual microphone itself while "Mic to call" is on: a "Sound-Babound Mic" input (`sound_babound_mic`), fed by an output named "Sound-Babound Sink" (`sound_babound_sink`) that the app writes the call mix to. Do not choose either one as your default device. The app removes both when you turn "Mic to call" off or quit, and removes any that a crashed run left behind before it creates them again. If the sound server restarts while "Mic to call" is on, the app creates them again within a few seconds. It creates them whenever "Mic to call" is on, even if `virtual_device` names another output. There is nothing to install apart from `pactl`, which it uses to create the devices: install `pulseaudio-utils` on Debian or Ubuntu, or `libpulse` on Arch. This works with both PulseAudio and PipeWire (through `pipewire-pulse`). On Linux the virtual microphone and the microphone passthrough use the PulseAudio API; the sounds you hear still play through ALSA's `default` device. The `pactl` calls run in the background, so the tray stays responsive while the devices are created or removed; the status line shows "starting" meanwhile. If the sound server stops answering, turning "Mic to call" off can take a few seconds and quitting up to about 13 seconds; the log then warns that a device query, a `pactl` call or the virtual mic worker did not finish, and the app goes on without waiting for it; the virtual devices may then stay until the next start removes them.
+The app creates the virtual microphone itself while "Mic to call" is on: a "Sound-Babound Mic" input (`sound_babound_mic`), fed by an output named "Sound-Babound Sink" (`sound_babound_sink`) that the app writes the call mix to. Do not choose either one as your default device. The app removes both when you turn "Mic to call" off or quit, and removes any that a crashed run left behind before it creates them again. If the sound server restarts while "Mic to call" is on, the app creates them again within a few seconds. It creates them whenever "Mic to call" is on, even if `virtual_device` names another output. There is nothing to install apart from `pactl`, which it uses to create the devices: install `pulseaudio-utils` on Debian or Ubuntu, or `libpulse` on Arch. This works with both PulseAudio and PipeWire (through `pipewire-pulse`). On Linux the virtual microphone and the microphone passthrough use the PulseAudio API; the sounds you hear still play through ALSA's `default` device. The `pactl` calls run in the background, so the app stays responsive while the devices are created or removed; the status line shows "starting" meanwhile. If the sound server stops answering, turning "Mic to call" off can take a few seconds and quitting up to about 13 seconds; the log then warns that a device query, a `pactl` call or the virtual mic worker did not finish, and the app goes on without waiting for it; the virtual devices may then stay until the next start removes them.
 
-In the call app, choose "Sound-Babound Mic" as the microphone. `mic-check` does not create the device, so it reports it as not found unless the tray app is running with "Mic to call" on.
+In the call app, choose "Sound-Babound Mic" as the microphone. `mic-check` does not create the device, so it reports it as not found unless the app is running with "Mic to call" on.
 
 ### Tray status
 
-The greyed-out status line in the tray menu shows the state of the virtual microphone. It updates about once a second while "Mic to call" is on.
+The greyed-out status line in the tray menu shows the state of the virtual microphone. It updates about once a second while "Mic to call" is on. The window's header shows the same state as a short colored indicator ("Mic off", "Mic starting…", "Mic on", or the problem); click it for the full report.
 
 | Status | Meaning |
 |--------|---------|
@@ -261,16 +290,18 @@ Keys:
 
 On macOS key names are key positions, named as on a US layout: on another layout a name means the key in that place (on AZERTY, `Q` is the key labelled A). On Windows and Linux letter and symbol names follow the keyboard layout: `A` is the key that types A (on AZERTY, the key labelled A), and digits are the digit row's keys.
 
-A hotkey that does not parse, or that is already used by an earlier entry, is skipped with a warning in the log. The sound stays playable from the tray menu. If another application already holds a hotkey, registering it fails. That failure is logged too, and the rest still work.
+The window's hotkey field writes these names for you. A hotkey written in the file that does not parse, or that is already used by an earlier entry, is skipped with a warning in the log and shown under its row in the window. The sound stays playable from the window and the tray menu. If another application already holds a hotkey, registering it fails. That failure is logged and marked in the window, and the rest still work.
 
-## Wayland limitation
+## Wayland limitations
 
-Global hotkeys on Linux are X11 key grabs. Wayland compositors do not deliver those to other applications. In a Wayland session (detected from `XDG_SESSION_TYPE`, or from a non-empty `WAYLAND_DISPLAY` when `XDG_SESSION_TYPE` is unset or not `wayland`, `x11` or `tty`), the app does not register hotkeys and logs a warning. The tray menu still works, so sounds can be played from it. To use hotkeys, log in to an X11 session.
+- No global hotkeys. Global hotkeys on Linux are X11 key grabs, and Wayland compositors do not deliver those to other applications. In a Wayland session (detected from `XDG_SESSION_TYPE`, or from a non-empty `WAYLAND_DISPLAY` when `XDG_SESSION_TYPE` is unset or not `wayland`, `x11` or `tty`), the app does not register hotkeys, logs a warning and shows a notice in the window. Sounds can still be played from the tray menu, and auditioned with the window's Play buttons. You can still set hotkeys in the window; they are saved and work in an X11 session. To use hotkeys, log in to an X11 session.
+- Hiding destroys the window. Wayland has no way to hide a window, so closing the window (with "Minimize to tray" on) destroys it, and showing it again creates a new one (the app does this on every OS); the compositor decides where it is placed.
+- Activation is left to the compositor. A Wayland app cannot bring its own window to the front. A second launch passes on the launcher's activation token (`XDG_ACTIVATION_TOKEN` or `DESKTOP_STARTUP_ID`), and the running app opens its window again with it, which lets the compositor focus it. Without a token (for example from the tray's "Open Sound-Babound" while the window is open behind others), the app only asks for attention, and the compositor may just highlight the window instead of raising it.
 
 ## Project layout
 
 - `crates/engine` (`babound-engine`): decoding, the realtime mixers, the cpal output and capture streams, the microphone passthrough, the device supervisors and the platform device watchers. It has no UI dependencies.
-- `crates/app` (`sound-babound`): the binary, with the tray, global hotkeys, the TOML config, the `play` and `mic-check` CLI, and the per-OS glue (the Linux virtual device, the macOS microphone permission).
+- `crates/app` (`sound-babound`): the binary, with the main window (winit, egui and OpenGL), the tray, global hotkeys, the single-instance election, the TOML config and its editor, the `play` and `mic-check` CLI, and the per-OS glue (the Linux virtual device and GTK tray thread, the macOS activation policy and microphone permission).
 - `crates/app/macos/Info.plist` and `scripts/bundle-macos.sh`: the macOS app bundle.
 - `crates/app/assets/sounds/` and `scripts/convert-sounds.sh`: the built-in sounds (OGG Vorbis) and their credits in `SOURCES.md`, both generated by `scripts/convert-sounds.sh <staging-dir>` (needs `ffmpeg`, `ffprobe` and `oggenc`). Do not edit `SOURCES.md` by hand.
 

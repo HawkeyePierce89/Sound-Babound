@@ -436,17 +436,20 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 
 ### Task 14: Update documentation
 
-- [ ] `README.md`:
+- [x] `README.md`:
   - the main window, "Minimize to tray", the single instance and the second launch;
   - Rimshot as the default sound and `play` without an argument;
   - the Wayland limits (no global hotkeys; hide destroys the window; activation left to the compositor);
   - remove the dialog, Save/Cancel and "Add built-in…" text.
-- [ ] `CLAUDE.md`:
+- [x] `CLAUDE.md`:
   - replace the `tray_app.rs`, `settings/` and `settings_process.rs` sections with the new modules;
   - describe the one-process architecture (winit loop, egui_glow painter, Linux GTK tray thread, macOS activation policy and reopen handler);
   - add the `cfg(unix)` `unix_endpoint.rs` exception to the platform code rules;
   - update the dependency conventions (no tao or eframe; the winit, egui and glutin feature sets; gtk on Linux);
   - update the "no real audio" rules (no window, no app start, instance tests in temp dirs).
+- As implemented:
+  - `README.md`: "The app" replaces "Tray mode", with the main window (rows, audition, hotkey capture, Add sound…, the header and settings view, write-through edits, the broken-config banner), "Minimize to tray", the second launch and the tray menu in its real order (status, Mic to call, Open Sound-Babound, sounds, Stop all, Reload, Open config folder, Quit); the configuration text covers the window's edits, `minimize_to_tray` and the canonical built-in rows; "Wayland limitations" lists the hotkeys, hide-destroys and activation limits. The dialog text is gone.
+  - `CLAUDE.md`: most module sections were already written by tasks 4–12; this task adds the one-process architecture paragraph, fixes the stale `keys.rs` and `audition.rs` notes (the view now tests every `egui::Key::ALL`; `audition_target` is test-only and `close` is gone), and the "no real audio" rules (no app start, the headless view tests). The CLI's help text no longer says "tray soundboard".
 ## Post-Completion
 
 Manual checklist (human only; no agent performs these), on macOS, Windows, X11 and Wayland within the stated limits:

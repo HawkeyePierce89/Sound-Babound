@@ -23,7 +23,7 @@ use crate::platform;
 #[derive(Debug, Parser, PartialEq, Eq)]
 #[command(name = "sound-babound", version, about)]
 pub struct Cli {
-    /// Subcommand to run. Omit it to start the tray soundboard.
+    /// Subcommand to run. Omit it to start the soundboard (its window and tray).
     #[command(subcommand)]
     pub command: Option<Command>,
 }
