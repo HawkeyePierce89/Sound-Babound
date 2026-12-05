@@ -2,7 +2,7 @@
 
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
-use super::HotkeyKeys;
+use super::{HotkeyKeys, HotkeyStyle};
 
 /// Attaches to the console of the parent process, if it has one.
 ///
@@ -76,9 +76,20 @@ pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
 }
 
+/// Text labels; the Cmd modifier is the Windows key.
+#[allow(dead_code)] // wired in task 12
+pub fn hotkey_style() -> HotkeyStyle {
+    HotkeyStyle::Text { meta: "Win" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkeys_name_cmd_win() {
+        assert_eq!(hotkey_style(), HotkeyStyle::Text { meta: "Win" });
+    }
 
     #[test]
     fn mic_defaults_target_vb_cable() {

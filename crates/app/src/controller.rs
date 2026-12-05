@@ -7,10 +7,19 @@
 //! the window, goes through [`Controller::edit`]: it is saved first, and
 //! only a committed file is applied, as a diff that decodes only new sources
 //! and never touches the voices that are playing.
+//!
+//! While the window captures a hotkey, the controller is suspended
+//! ([`Controller::suspend`]): every hotkey is unregistered and edits defer
+//! their registration until [`Controller::resume`] registers the latest
+//! committed bindings. Each suspension bumps the [`HotkeyGeneration`] that
+//! the forwarding handler stamps on every hotkey event, so a press queued
+//! before it is dropped ([`hotkey_is_current`]).
 
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use global_hotkey::GlobalHotKeyManager;
@@ -145,6 +154,31 @@ pub fn list_change(edit: &ConfigEdit) -> ListChange {
         | ConfigEdit::SetMinimizeToTray(_)
         | ConfigEdit::SetMicEnabled(_) => ListChange::Metadata,
     }
+}
+
+/// The suspension generation, shared between the controller (which bumps
+/// it on every suspension) and the global hotkey forwarding handler (which
+/// stamps it on every event it forwards). Cheap to clone.
+#[derive(Debug, Clone, Default)]
+pub struct HotkeyGeneration(Arc<AtomicU64>);
+
+impl HotkeyGeneration {
+    /// The generation to stamp on an event now.
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Starts a new generation and returns it.
+    fn bump(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+/// Whether a hotkey event stamped with generation `stamped` still counts:
+/// never while the hotkeys are suspended, and never for an event stamped
+/// before the latest suspension (`current`), even once resumed. Pure.
+pub fn hotkey_is_current(stamped: u64, current: u64, suspended: bool) -> bool {
+    !suspended && stamped >= current
 }
 
 /// What [`Hotkeys`] needs from the OS hotkey manager. A recording fake
@@ -294,6 +328,9 @@ pub struct Controller<A, H = GlobalHotKeyManager> {
     hotkeys: Hotkeys<H>,
     /// Ids of the committed hotkeys the OS refused to register.
     refused: HashSet<u32>,
+    /// Whether a hotkey capture holds every hotkey unregistered.
+    suspended: bool,
+    generation: HotkeyGeneration,
     gain: GainRetry,
     /// Turns the microphone permission into the mic path's capture flag.
     capture_gate: CaptureGate,
@@ -325,6 +362,8 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
             audio: Some(audio),
             hotkeys: Hotkeys::disabled(),
             refused: HashSet::new(),
+            suspended: false,
+            generation: HotkeyGeneration::default(),
             gain: GainRetry::default(),
             capture_gate: CaptureGate::default(),
             access,
@@ -335,14 +374,54 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         Ok(controller)
     }
 
-    /// Takes over `hotkeys` and registers the board's hotkeys with it.
+    /// Takes over `hotkeys` and registers the board's hotkeys with it
+    /// (once resumed, if suspended).
     pub fn install_hotkeys(&mut self, hotkeys: Hotkeys<H>) {
         self.hotkeys = hotkeys;
-        self.refused = self
-            .hotkeys
-            .replace(self.board.map().hotkeys())
-            .into_iter()
-            .collect();
+        self.register_all();
+    }
+
+    /// The generation to share with the hotkey forwarding handler.
+    pub fn hotkey_generation(&self) -> HotkeyGeneration {
+        self.generation.clone()
+    }
+
+    /// Whether a hotkey event stamped with `stamped` is acted on (see
+    /// [`hotkey_is_current`]).
+    pub fn accepts_hotkey(&self, stamped: u64) -> bool {
+        hotkey_is_current(stamped, self.generation.current(), self.suspended)
+    }
+
+    /// Ids of the committed hotkeys the OS refused to register: saved in
+    /// the file, but not available.
+    pub fn refused(&self) -> &HashSet<u32> {
+        &self.refused
+    }
+
+    /// Suspends the hotkeys for a capture: bumps the generation (so events
+    /// already stamped are dropped) and unregisters every hotkey. Edits
+    /// and reloads defer their registration until [`Controller::resume`].
+    /// Returns the new generation.
+    #[allow(dead_code)] // wired in task 12
+    pub fn suspend(&mut self) -> u64 {
+        self.suspended = true;
+        let generation = self.generation.bump();
+        self.hotkeys.unregister_all();
+        tracing::debug!(generation, "hotkeys suspended");
+        generation
+    }
+
+    /// Ends a suspension: registers the latest committed bindings, except
+    /// those the OS refused before while the config keeps them. Nothing
+    /// without a suspension or once shutting down.
+    #[allow(dead_code)] // wired in task 12
+    pub fn resume(&mut self) {
+        if !self.suspended || self.shutting_down {
+            return;
+        }
+        self.suspended = false;
+        self.update_hotkeys();
+        tracing::debug!(hotkeys = self.hotkeys.len(), "hotkeys resumed");
     }
 
     /// The board of the committed config.
@@ -452,11 +531,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         // The old sounds are released here; voices still playing them hold
         // their own handles, freed through the garbage queue.
         self.board = self.board.reloaded(&raw, actions::config_dir_of(&path));
-        self.refused = self
-            .hotkeys
-            .replace(self.board.map().hotkeys())
-            .into_iter()
-            .collect();
+        self.register_all();
         self.apply_gain();
         self.apply_mic();
         self.state = ConfigState::Ok(self.next_revision(raw));
@@ -531,12 +606,31 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         self.state = ConfigState::Ok(self.next_revision(raw));
     }
 
+    /// Registers every hotkey of the board again, trying refused ones too.
+    /// While suspended, only forgets the refusals, so the resume tries
+    /// every hotkey.
+    fn register_all(&mut self) {
+        if self.suspended || self.shutting_down {
+            self.refused.clear();
+            return;
+        }
+        self.refused = self
+            .hotkeys
+            .replace(self.board.map().hotkeys())
+            .into_iter()
+            .collect();
+    }
+
     /// Registers only the hotkeys the board changed; a hotkey refused
-    /// before is not tried again while the config keeps it.
+    /// before is not tried again while the config keeps it. While
+    /// suspended (or shutting down), nothing is registered.
     fn update_hotkeys(&mut self) {
         let wanted = self.board.map().hotkeys();
         let ids: HashSet<u32> = wanted.iter().map(HotKey::id).collect();
         self.refused.retain(|id| ids.contains(id));
+        if self.suspended || self.shutting_down {
+            return;
+        }
         let refused = self.hotkeys.update(wanted, &self.refused);
         self.refused.extend(refused);
     }
@@ -1280,6 +1374,143 @@ mod tests {
         assert!(controller.take_audio().is_none());
         // Without the audio nothing plays.
         controller.play(SoundId(0));
+    }
+
+    // --- Suspension -------------------------------------------------------
+
+    /// The three hotkeys of [`EDITABLE`]: Stop all, Rim and Mine.
+    fn editable_hotkeys() -> HashSet<HotKey> {
+        HashSet::from([
+            ctrl_shift(Code::Digit0),
+            ctrl_shift(Code::Digit1),
+            ctrl_shift(Code::Digit2),
+        ])
+    }
+
+    #[test]
+    fn the_generation_filter_drops_presses_while_suspended_and_from_before() {
+        assert!(hotkey_is_current(0, 0, false));
+        assert!(hotkey_is_current(3, 3, false));
+        assert!(
+            !hotkey_is_current(2, 3, false),
+            "stamped before the suspension"
+        );
+        assert!(!hotkey_is_current(3, 3, true), "suspended");
+        assert!(!hotkey_is_current(2, 3, true));
+    }
+
+    #[test]
+    fn suspending_unregisters_everything_and_drops_earlier_presses() {
+        let dir = TempDir::new("controller-suspend");
+        let (mut controller, _) = started(&dir, EDITABLE);
+        let shared = controller.hotkey_generation();
+        let before = shared.current();
+        assert!(controller.accepts_hotkey(before));
+
+        let generation = controller.suspend();
+        assert_eq!(generation, before + 1);
+        assert_eq!(shared.current(), generation, "the handler sees it");
+        assert!(live(&controller.hotkeys).is_empty());
+        assert!(!controller.accepts_hotkey(before));
+        assert!(
+            !controller.accepts_hotkey(generation),
+            "nothing while suspended"
+        );
+
+        controller.resume();
+        assert_eq!(live(&controller.hotkeys), editable_hotkeys());
+        assert!(
+            !controller.accepts_hotkey(before),
+            "a press from before stays stale"
+        );
+        assert!(controller.accepts_hotkey(generation));
+    }
+
+    #[test]
+    fn an_edit_while_suspended_registers_on_resume() {
+        let dir = TempDir::new("controller-suspended-edit");
+        let (mut controller, _) = started(&dir, EDITABLE);
+        let _ = controller.suspend();
+        controller
+            .edit(ConfigEdit::SetHotkey {
+                target: EntryTarget::Entry {
+                    index: 1,
+                    expected: mine(),
+                },
+                hotkey: Some("Ctrl+Shift+3".into()),
+            })
+            .unwrap();
+        controller
+            .edit(ConfigEdit::SetStopAllHotkey(Some("Ctrl+Shift+9".into())))
+            .unwrap();
+        assert!(live(&controller.hotkeys).is_empty(), "deferred");
+
+        controller.resume();
+        let (one, three, nine) = (
+            ctrl_shift(Code::Digit1),
+            ctrl_shift(Code::Digit3),
+            ctrl_shift(Code::Digit9),
+        );
+        assert_eq!(live(&controller.hotkeys), HashSet::from([one, three, nine]));
+        controller.resume();
+        assert_eq!(
+            registrations(&controller.hotkeys).len(),
+            6,
+            "a second resume registers nothing"
+        );
+    }
+
+    #[test]
+    fn a_reload_while_suspended_registers_on_resume() {
+        let dir = TempDir::new("controller-suspended-reload");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let _ = controller.suspend();
+        fs::write(&path, EDITABLE.replace("Ctrl+Shift+2", "Ctrl+Shift+5")).unwrap();
+        let _ = controller.reload().unwrap();
+        assert!(live(&controller.hotkeys).is_empty(), "deferred");
+        controller.resume();
+        assert_eq!(
+            live(&controller.hotkeys),
+            HashSet::from([
+                ctrl_shift(Code::Digit0),
+                ctrl_shift(Code::Digit1),
+                ctrl_shift(Code::Digit5),
+            ])
+        );
+    }
+
+    #[test]
+    fn refusals_are_published_and_survive_a_suspension() {
+        let dir = TempDir::new("controller-refused-suspend");
+        let path = write_config(&dir, EDITABLE);
+        let mut controller = TestController::start(Some(path), FakeAudio::new(), granted).unwrap();
+        let two = ctrl_shift(Code::Digit2);
+        controller.install_hotkeys(with_backend(FakeBackend {
+            taken: HashSet::from([two]),
+            ..FakeBackend::default()
+        }));
+        assert_eq!(controller.refused(), &HashSet::from([two.id()]));
+        let _ = controller.suspend();
+        controller.resume();
+        assert_eq!(controller.refused(), &HashSet::from([two.id()]));
+        assert_eq!(
+            live(&controller.hotkeys),
+            HashSet::from([ctrl_shift(Code::Digit0), ctrl_shift(Code::Digit1)])
+        );
+    }
+
+    #[test]
+    fn resume_does_nothing_without_a_suspension_or_once_shutting_down() {
+        let dir = TempDir::new("controller-resume-shutdown");
+        let (mut controller, _) = started(&dir, EDITABLE);
+        controller.resume();
+        assert_eq!(registrations(&controller.hotkeys).len(), 3);
+
+        let _ = controller.suspend();
+        controller.begin_shutdown();
+        controller.resume();
+        assert!(live(&controller.hotkeys).is_empty());
+        assert_eq!(registrations(&controller.hotkeys).len(), 3);
     }
 
     // --- Reloads -----------------------------------------------------------

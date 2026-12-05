@@ -21,7 +21,7 @@ use crate::actions::{
     self, Action, ActionMap, AudioControl, MENU_OPEN_CONFIG, MENU_QUIT, MENU_RELOAD, MENU_STOP_ALL,
     MENU_TOGGLE_MIC,
 };
-use crate::controller::{Controller, Hotkeys};
+use crate::controller::{Controller, HotkeyGeneration, Hotkeys};
 use crate::virtual_mic::{DeviceReply, DeviceWait, DeviceWorker, WithVirtualMic};
 use crate::{paths, platform};
 
@@ -42,7 +42,12 @@ type TrayAudio = WithVirtualMic<Engine, DeviceWorker>;
 #[derive(Debug)]
 enum UserEvent {
     Menu(MenuId),
-    HotKey(u32),
+    /// A hotkey press, stamped with the suspension generation current when
+    /// it was forwarded.
+    HotKey {
+        id: u32,
+        generation: u64,
+    },
     /// A reply from the virtual mic worker thread.
     Device(DeviceReply),
 }
@@ -69,7 +74,6 @@ pub fn run() -> Result<()> {
 
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     platform::prepare_event_loop(&mut event_loop);
-    forward_events(event_loop.create_proxy());
     // Replies sent before the loop runs wait in its queue. A send fails
     // only once the loop has ended, when nothing is left to tell.
     let reply_proxy = event_loop.create_proxy();
@@ -78,6 +82,8 @@ pub fn run() -> Result<()> {
     })?;
     let audio: TrayAudio = WithVirtualMic::new(engine, worker);
     let controller = Controller::start(config_path, audio, platform::microphone_access)?;
+    // Before the loop runs: the tray and the hotkeys only appear in it.
+    forward_events(event_loop.create_proxy(), controller.hotkey_generation());
 
     let mut app = TrayApp {
         controller,
@@ -101,8 +107,10 @@ pub fn run() -> Result<()> {
                     app.dispatch(action, control_flow);
                 }
             }
-            Event::UserEvent(UserEvent::HotKey(id)) => {
-                if let Some(action) = app.controller.map().for_hotkey(id) {
+            Event::UserEvent(UserEvent::HotKey { id, generation }) => {
+                if !app.controller.accepts_hotkey(generation) {
+                    tracing::debug!(id, generation, "stale hotkey press dropped");
+                } else if let Some(action) = app.controller.map().for_hotkey(id) {
                     app.dispatch(action, control_flow);
                 }
             }
@@ -162,8 +170,10 @@ fn control_flow_for(next: Option<Instant>) -> ControlFlow {
     next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
 }
 
-/// Sends menu clicks and hotkey presses into the event loop.
-fn forward_events(proxy: EventLoopProxy<UserEvent>) {
+/// Sends menu clicks and hotkey presses into the event loop. Each press is
+/// stamped with the suspension generation of the moment, so the loop can
+/// drop a press made before a suspension.
+fn forward_events(proxy: EventLoopProxy<UserEvent>, generation: HotkeyGeneration) {
     // The handlers must be `Sync`; the proxy only promises `Send`.
     let menu_proxy = Mutex::new(proxy.clone());
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
@@ -176,7 +186,10 @@ fn forward_events(proxy: EventLoopProxy<UserEvent>) {
         if event.state() == HotKeyState::Pressed
             && let Ok(proxy) = hotkey_proxy.lock()
         {
-            let _ = proxy.send_event(UserEvent::HotKey(event.id()));
+            let _ = proxy.send_event(UserEvent::HotKey {
+                id: event.id(),
+                generation: generation.current(),
+            });
         }
     }));
 }
@@ -270,6 +283,7 @@ impl TrayApp {
         tracing::info!(
             sounds = self.controller.map().sound_items().len(),
             hotkeys = self.controller.hotkey_count(),
+            refused = self.controller.refused().len(),
             "tray ready"
         );
         Ok(())
@@ -302,6 +316,7 @@ impl TrayApp {
                 tracing::info!(
                     sounds = map.sound_items().len(),
                     hotkeys = self.controller.hotkey_count(),
+                    refused = self.controller.refused().len(),
                     master_gain = map.master_gain(),
                     "config reloaded"
                 );

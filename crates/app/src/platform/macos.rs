@@ -5,7 +5,7 @@ use tao::event_loop::EventLoop;
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tray_icon::TrayIconBuilder;
 
-use super::{HotkeyKeys, MicrophoneAccess};
+use super::{HotkeyKeys, HotkeyStyle, MicrophoneAccess};
 
 /// No-op: a macOS binary always keeps the console it was launched from.
 pub fn attach_parent_console() {}
@@ -88,9 +88,20 @@ pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Position
 }
 
+/// The macOS menu convention: modifier symbols, as in `⇧⌘1`.
+#[allow(dead_code)] // wired in task 12
+pub fn hotkey_style() -> HotkeyStyle {
+    HotkeyStyle::Symbols
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkeys_show_as_symbols() {
+        assert_eq!(hotkey_style(), HotkeyStyle::Symbols);
+    }
 
     #[test]
     fn mic_defaults_target_blackhole() {

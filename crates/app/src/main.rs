@@ -5,6 +5,8 @@ mod cli;
 mod config;
 mod config_edit;
 mod controller;
+#[allow(dead_code)] // wired in task 12
+mod hotkey_capture;
 mod hotkeys;
 mod icon;
 mod logging;

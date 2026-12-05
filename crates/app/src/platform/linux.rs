@@ -5,7 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, bail};
 
-use super::HotkeyKeys;
+use super::{HotkeyKeys, HotkeyStyle};
 
 /// No-op: a Linux binary always keeps the console it was launched from.
 pub fn attach_parent_console() {}
@@ -145,9 +145,20 @@ pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
 }
 
+/// Text labels; the Cmd modifier is the Super key on Linux.
+#[allow(dead_code)] // wired in task 12
+pub fn hotkey_style() -> HotkeyStyle {
+    HotkeyStyle::Text { meta: "Super" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkeys_name_cmd_super() {
+        assert_eq!(hotkey_style(), HotkeyStyle::Text { meta: "Super" });
+    }
 
     #[test]
     fn mic_defaults_target_the_pactl_device() {

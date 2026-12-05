@@ -201,24 +201,24 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Modify: `crates/app/src/controller.rs` (suspension, refusals), `crates/app/src/window/keys.rs`, `crates/app/src/platform/{mod,macos,linux,windows}.rs`, `crates/app/src/main.rs` (declare the module)
 - Adapt (old tray): `crates/app/src/tray_app.rs`: its global-hotkey forwarding handler stamps each event with the suspension generation, and the loop drops stale events; registration refusals come back from the controller and are logged.
 
-- [ ] Pure `HotkeyCapture` state machine: `Idle` → `Requested { id, target }` → `Armed` → end.
+- [x] Pure `HotkeyCapture` state machine: `Idle` → `Requested { id, target }` → `Armed` → end.
   - The owner side unregisters every hotkey and posts `Ack(id)` through the loop. That event is FIFO behind any hotkey event already queued, so a press queued before the ack is dropped.
   - Hotkey events also carry a suspension generation stamped by the forwarding handler. An event older than the latest suspension is dropped.
   - The field arms only on the matching `Ack`.
-- [ ] A capture ends on set, clear (Escape), cancel (clicking the field again or clicking elsewhere), focus loss, view switch, hide, reload or removal of the target. Each end yields exactly one `Resume` with the latest committed bindings, unless shutting down. Shutdown cancels a pending or armed capture with zero resumes and discards a late ack.
-- [ ] Track OS refusals: `Hotkeys::register` returns the refused ids. The controller publishes them so a field shows the binding as saved but unavailable.
-- [ ] Pure `hotkey_label(spec, HotkeyStyle)` in `hotkey_capture.rs`:
-  - `Symbols` (macOS): `⌃⌥⇧⌘` order plus the key, e.g. `⌘⇧1`;
+- [x] A capture ends on set, clear (Escape), cancel (clicking the field again or clicking elsewhere), focus loss, view switch, hide, reload or removal of the target. Each end yields exactly one `Resume` with the latest committed bindings, unless shutting down. Shutdown cancels a pending or armed capture with zero resumes and discards a late ack.
+- [x] Track OS refusals: `Hotkeys::register` returns the refused ids. The controller publishes them so a field shows the binding as saved but unavailable.
+- [x] Pure `hotkey_label(spec, HotkeyStyle)` in `hotkey_capture.rs`:
+  - `Symbols` (macOS): `⌃⌥⇧⌘` order plus the key, e.g. `⌘⇧1`; (as implemented: the stated `⌃⌥⇧⌘` order wins over the example, so Cmd+Shift+1 is `⇧⌘1`, the macOS menu order)
   - `Text` (elsewhere): `Ctrl+Shift+1`; `Cmd` shows as `Win` on Windows and `Super` on Linux, through a platform name.
   - Add `platform::hotkey_style()`.
-- [ ] Pure joint validation of a draft against Stop all and every other committed binding by parsed hotkey id, in `hotkey_capture.rs`. An invalid committed Stop all is a problem on its own field.
-- [ ] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): the `mod hotkey_capture;` declaration in `main.rs` (the state machine, `hotkey_label` and the joint validation; only the window drives them); `platform::hotkey_style` and `HotkeyStyle`; `Controller::suspend`, `Controller::resume` and `Controller::refused` (the window's entry points).
-- [ ] Tests:
+- [x] Pure joint validation of a draft against Stop all and every other committed binding by parsed hotkey id, in `hotkey_capture.rs`. An invalid committed Stop all is a problem on its own field.
+- [x] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): the `mod hotkey_capture;` declaration in `main.rs` (the state machine, `hotkey_label` and the joint validation; only the window drives them); `platform::hotkey_style` and `HotkeyStyle`; `Controller::suspend`, `Controller::resume` and `Controller::refused` (the window's entry points). As implemented: `Controller::refused` needs no allow, since the old tray logs the refused count at startup and reload. `window/keys.rs` needed no change: the capture consumes its `KeyCapture` as is.
+- [x] Tests:
   - arming only after the ack; a stale press suppressed;
   - exactly one resume on every way out while running; zero resumes during shutdown; a late ack discarded;
   - labels in both styles; duplicate detection, including Stop all;
   - the tray's stale-generation filter as a pure helper.
-- [ ] Run the project test suite. It must pass before task 7.
+- [x] Run the project test suite. It must pass before task 7.
 
 ### Task 7: Single instance
 

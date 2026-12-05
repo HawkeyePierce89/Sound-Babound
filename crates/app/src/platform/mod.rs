@@ -27,6 +27,25 @@ pub use windows::{
     attach_parent_console, default_virtual_device, default_virtual_device_preference,
     virtual_device_missing_hint, virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
 };
+// Only the window's hotkey labels read it.
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)] // wired in task 12
+pub use linux::hotkey_style;
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)] // wired in task 12
+pub use macos::hotkey_style;
+#[cfg(target_os = "windows")]
+#[allow(unused_imports)] // wired in task 12
+pub use windows::hotkey_style;
+
+/// Fallback for every other OS: text labels, with the Cmd key named as on
+/// Linux.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[allow(dead_code)] // wired in task 12
+pub fn hotkey_style() -> HotkeyStyle {
+    HotkeyStyle::Text { meta: "Super" }
+}
+
 // Only the window's hotkey field reads it.
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)] // wired in task 12
@@ -123,6 +142,20 @@ pub enum HotkeyKeys {
     /// AZERTY's digit row, or an AltGr character).
     #[allow(dead_code)] // macOS never returns it.
     Layout,
+}
+
+/// How the window spells a hotkey (see `hotkey_capture::hotkey_label`).
+#[allow(dead_code)] // wired in task 12
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyStyle {
+    /// macOS: the modifier symbols in `⌃⌥⇧⌘` order, then the key, with no
+    /// separator (`⇧⌘1`).
+    #[allow(dead_code)] // Only macOS returns it.
+    Symbols,
+    /// Elsewhere: names joined by `+` (`Ctrl+Shift+1`); `meta` is the
+    /// platform's name for the Cmd/Super modifier (`Win`, `Super`).
+    #[allow(dead_code)] // macOS never returns it.
+    Text { meta: &'static str },
 }
 
 /// Whether the app may record from the microphone, as the OS reports it.
