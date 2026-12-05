@@ -2109,6 +2109,7 @@ dependencies = [
  "clap",
  "dirs",
  "global-hotkey",
+ "libc",
  "objc2",
  "objc2-avf-audio",
  "opener",

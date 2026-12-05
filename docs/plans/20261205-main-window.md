@@ -227,30 +227,30 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Modify: `crates/app/src/platform/{mod,macos,linux,windows}.rs`
 - Adapt (old tray and entry): `crates/app/src/main.rs` and `crates/app/src/tray_app.rs`: the no-argument path runs `instance::elect` before `ensure_default_config`, the engine and the tray; a second launch sends `Show` and exits. The owner starts the listener with the tao proxy. `UserEvent::Show { token }` is logged at info in the old tray (it has no window until task 12). Quit releases the endpoint and the lock last.
 
-- [ ] Pure election `elect(lock, transport, clock, deadline)`, looping until a 20 s deadline. The deadline covers an owner's bounded shutdown (3 s engine plus 10 s device worker).
+- [x] Pure election `elect(lock, transport, clock, deadline)`, looping until a 20 s deadline. The deadline covers an owner's bounded shutdown (3 s engine plus 10 s device worker).
   - If `try_lock` gets the lock, this process is the owner: remove any stale endpoint, then bind.
   - If the lock is contended, connect and send `Show`. `Ok` means delivered and the launch exits 0. `Quitting`, no endpoint, refused or a timeout mean sleep 50 ms and retry. The owner may still be starting, or quitting and about to release the lock, so the retry can win the election.
   - At the deadline, fail with an error naming the lock.
-- [ ] Line protocol, pure codec, version-tagged:
+- [x] Line protocol, pure codec, version-tagged:
   - the owner sends `HELLO 1 <pid>`;
   - the client sends `SHOW <token|->`;
   - the owner replies `OK` or `QUITTING`.
   - Every read and write has a 1 s timeout.
-- [ ] Owner listener thread:
+- [x] Owner listener thread:
   - forwards `UserEvent::Show { token }` through the proxy and replies `OK`;
   - replies `QUITTING` once shutdown has started;
   - shutdown removes the endpoint, then releases the lock last.
-- [ ] Endpoints, user-private and per desktop session:
+- [x] Endpoints, user-private and per desktop session:
   - Linux: `$XDG_RUNTIME_DIR/sound-babound/` (or the user's cache dir, never the shared temp dir) with `instance-<display>.lock` and `.sock`, the display from `WAYLAND_DISPLAY` or `DISPLAY`, sanitized.
   - macOS: the cache dir.
   - Unix: the directory is created with mode 0700, and an existing one not owned by the user is refused. `unix_endpoint.rs` (std `UnixListener`/`UnixStream`) is declared under `cfg(unix)` in `platform/mod.rs`.
   - Windows: a lock file in `%LOCALAPPDATA%\sound-babound\` and a named pipe `sound-babound-<user>-<session id>`, created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS` and the default DACL. The client checks that the server process is in its own session, and calls `AllowSetForegroundWindow(owner pid)` before `SHOW`.
-- [ ] Activation token: `platform::launch_activation_token()` reads `XDG_ACTIVATION_TOKEN` or `DESKTOP_STARTUP_ID` on Linux and is `None` elsewhere. The second launch forwards it.
-- [ ] **Not yet wired**: nothing; the election, the listener and the token are all reached from `main` through the old tray.
-- [ ] Tests:
+- [x] Activation token: `platform::launch_activation_token()` reads `XDG_ACTIVATION_TOKEN` or `DESKTOP_STARTUP_ID` on Linux and is `None` elsewhere. The second launch forwards it.
+- [x] **Not yet wired**: nothing; the election, the listener and the token are all reached from `main` through the old tray.
+- [x] Tests:
   - fakes: two simultaneous first launches give exactly one owner; an owner that is still starting (endpoint bound after 200 ms) is delivered; a stale socket without a lock is taken over; a quitting owner (`QUITTING`, then the lock released) makes the second launch the owner; the deadline error; the codec;
   - Unix: the real `UnixListener` round trip and the stale-file takeover in a temp dir; two threads racing on a real lock file.
-- [ ] Run the project test suite. It must pass before task 8.
+- [x] Run the project test suite. It must pass before task 8.
 
 ### Task 8: Window lifecycle and the shutdown sequence
 

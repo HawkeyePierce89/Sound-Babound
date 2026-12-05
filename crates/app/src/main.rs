@@ -9,6 +9,7 @@ mod controller;
 mod hotkey_capture;
 mod hotkeys;
 mod icon;
+mod instance;
 mod logging;
 mod mic_report;
 mod paths;

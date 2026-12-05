@@ -81,6 +81,25 @@ fn access_of(permission: AVAudioApplicationRecordPermission) -> MicrophoneAccess
     }
 }
 
+/// The single-instance endpoint: a Unix socket.
+pub type InstanceTransport = super::unix_endpoint::UnixTransport;
+
+/// The single-instance lock file and socket: `instance.lock` and
+/// `instance.sock` in a private `sound-babound` directory in the user's
+/// cache directory.
+pub fn instance_endpoint() -> anyhow::Result<(std::path::PathBuf, InstanceTransport)> {
+    use anyhow::Context;
+    let dir = dirs::cache_dir()
+        .context("found no cache directory for the instance lock")?
+        .join("sound-babound");
+    super::unix_endpoint::private_dir(&dir)
+        .with_context(|| format!("could not prepare {}", dir.display()))?;
+    Ok((
+        dir.join("instance.lock"),
+        InstanceTransport::new(dir.join("instance.sock")),
+    ))
+}
+
 /// Which key a hotkey names: global-hotkey registers a macOS hotkey by virtual key code, which is a
 /// key position (`KeyA` is the key where a US layout has A).
 #[allow(dead_code)] // wired in task 12

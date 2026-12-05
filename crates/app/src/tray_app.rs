@@ -6,6 +6,7 @@
 //! into the loop as user events through an [`EventLoopProxy`]; what they do
 //! is decided by [`actions`], the [`Controller`] and [`WithVirtualMic`].
 
+use std::fs::File;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use crate::actions::{
     MENU_TOGGLE_MIC,
 };
 use crate::controller::{Controller, HotkeyGeneration, Hotkeys};
+use crate::instance::{self, Election, Instance};
 use crate::virtual_mic::{DeviceReply, DeviceWait, DeviceWorker, WithVirtualMic};
 use crate::{paths, platform};
 
@@ -50,11 +52,17 @@ enum UserEvent {
     },
     /// A reply from the virtual mic worker thread.
     Device(DeviceReply),
+    /// A second launch asked to show the app, with its activation token.
+    Show {
+        token: Option<String>,
+    },
 }
 
 /// Runs the tray app until "Quit".
 ///
-/// Startup: create the default config if missing, start the engine, then
+/// Startup: elect the single instance first (a second launch asks the
+/// running one to show itself and returns), create the default config if
+/// missing, start the engine, then
 /// start the [`Controller`], which loads the config (the built-in default
 /// config is used if the file is unreadable or malformed) and applies its
 /// master gain and mic settings (creating the Linux virtual device first
@@ -63,6 +71,14 @@ enum UserEvent {
 /// even after a fallback, so "Reload config" works and a fixed file can be
 /// reloaded.
 pub fn run() -> Result<()> {
+    let token = platform::launch_activation_token();
+    let (guard, listener) = match instance::elect_here(token.as_deref())? {
+        Election::Owner { guard, listener } => (guard, listener),
+        Election::Delivered => {
+            tracing::info!("Sound-Babound is already running; asked it to show itself");
+            return Ok(());
+        }
+    };
     let config_path = match paths::ensure_default_config() {
         Ok(path) => Some(path),
         Err(err) => {
@@ -84,6 +100,10 @@ pub fn run() -> Result<()> {
     let controller = Controller::start(config_path, audio, platform::microphone_access)?;
     // Before the loop runs: the tray and the hotkeys only appear in it.
     forward_events(event_loop.create_proxy(), controller.hotkey_generation());
+    let show_proxy = event_loop.create_proxy();
+    let instance = Instance::serve(guard, listener, std::process::id(), move |token| {
+        show_proxy.send_event(UserEvent::Show { token }).is_ok()
+    })?;
 
     let mut app = TrayApp {
         controller,
@@ -91,6 +111,7 @@ pub fn run() -> Result<()> {
         mic_items: None,
         mic_label: String::new(),
         next_mic_poll: None,
+        instance: Some(instance),
     };
     app.mic_label = app.current_mic_label();
     event_loop.run(move |event, _target, control_flow| {
@@ -115,6 +136,10 @@ pub fn run() -> Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::Device(reply)) => app.on_device_reply(reply),
+            Event::UserEvent(UserEvent::Show { token }) => tracing::info!(
+                token = token.is_some(),
+                "another launch asked to show the app; it has no window yet"
+            ),
             _ => {}
         }
         app.schedule_wake(control_flow);
@@ -264,6 +289,8 @@ struct TrayApp {
     mic_label: String,
     /// When the mic status line is refreshed next; `None` with the mic off.
     next_mic_poll: Option<Instant>,
+    /// The single-instance lock and listener; taken on quit.
+    instance: Option<Instance<File>>,
 }
 
 impl TrayApp {
@@ -442,16 +469,23 @@ impl TrayApp {
         }
     }
 
-    /// Stops accepting edits, unregisters the hotkeys, shuts the engine
-    /// down and then drops the virtual device (or leaves it loaded if a mic
-    /// stream did not stop in time), removes the icon and leaves the event
-    /// loop with `code`.
+    /// Answers later launches with `QUITTING`, stops accepting edits,
+    /// unregisters the hotkeys, shuts the engine down and then drops the
+    /// virtual device (or leaves it loaded if a mic stream did not stop in
+    /// time), removes the icon, removes the instance endpoint and releases
+    /// the instance lock last, and leaves the event loop with `code`.
     fn quit(&mut self, control_flow: &mut ControlFlow, code: i32) {
+        if let Some(instance) = &self.instance {
+            instance.begin_shutdown();
+        }
         self.controller.begin_shutdown();
         if let Some(audio) = self.controller.take_audio() {
             audio.shutdown(Engine::shutdown);
         }
         self.tray = None;
+        if let Some(instance) = self.instance.take() {
+            instance.finish();
+        }
         *control_flow = ControlFlow::ExitWithCode(code);
     }
 }

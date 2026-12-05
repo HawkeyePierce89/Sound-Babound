@@ -138,6 +138,32 @@ pub fn create_virtual_mic() -> anyhow::Result<Option<VirtualMic>> {
     VirtualMic::create().map(Some)
 }
 
+/// The single-instance endpoint: a Unix socket.
+pub type InstanceTransport = super::unix_endpoint::UnixTransport;
+
+/// The single-instance lock file and socket of this user and desktop
+/// session: `instance-<display>.lock` and `.sock` in a private
+/// `sound-babound` directory (see [`super::instance_dir`]).
+pub fn instance_endpoint() -> anyhow::Result<(std::path::PathBuf, InstanceTransport)> {
+    let dir = super::instance_dir(std::env::var_os("XDG_RUNTIME_DIR"), dirs::cache_dir()).context(
+        "found no per-user directory for the instance lock \
+             (XDG_RUNTIME_DIR and HOME are not set)",
+    )?;
+    super::unix_endpoint::private_dir(&dir)
+        .with_context(|| format!("could not prepare {}", dir.display()))?;
+    let name = super::instance_name(|key| std::env::var_os(key));
+    Ok((
+        dir.join(format!("{name}.lock")),
+        InstanceTransport::new(dir.join(format!("{name}.sock"))),
+    ))
+}
+
+/// The activation token the desktop gave this launch, which a second launch
+/// forwards so the owner may raise its window.
+pub fn launch_activation_token() -> Option<String> {
+    super::activation_token(|key| std::env::var_os(key))
+}
+
 /// Which key a hotkey names: global-hotkey grabs an X11 hotkey on the keycode that the current
 /// keyboard mapping gives its keysym, so it follows the layout.
 #[allow(dead_code)] // wired in task 12
