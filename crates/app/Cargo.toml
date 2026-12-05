@@ -21,15 +21,25 @@ serde.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 dirs.workspace = true
-tao.workspace = true
 tray-icon.workspace = true
 opener.workspace = true
 rfd.workspace = true
 egui.workspace = true
+winit.workspace = true
+egui-winit.workspace = true
+egui_glow.workspace = true
+glutin.workspace = true
+glutin-winit.workspace = true
+glow.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-avf-audio.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The instance directory's owner check (geteuid)

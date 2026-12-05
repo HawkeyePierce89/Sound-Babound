@@ -1,4 +1,4 @@
-//! The tray icon, drawn in code: a speaker with two sound waves.
+//! The tray and window icon, drawn in code: a speaker with two sound waves.
 //!
 //! The icon is a single color on transparent with anti-aliased edges. On
 //! macOS it is drawn black and used as a template icon (the system recolors
@@ -68,6 +68,17 @@ pub fn tray_icon(color: [u8; 3]) -> Result<Icon> {
     Icon::from_rgba(rgba(color), SIZE, SIZE).context("failed to create the tray icon")
 }
 
+/// The color of the window icon (the taskbar and the window switcher): the
+/// neutral gray of the tray icon off macOS, readable on light and dark
+/// backgrounds. macOS ignores window icons.
+pub const WINDOW_ICON_COLOR: [u8; 3] = [0x9e, 0x9e, 0x9e];
+
+/// The main window's icon.
+pub fn window_icon() -> Result<winit::window::Icon> {
+    winit::window::Icon::from_rgba(rgba(WINDOW_ICON_COLOR), SIZE, SIZE)
+        .context("failed to create the window icon")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +129,11 @@ mod tests {
     #[test]
     fn tray_icon_accepts_the_buffer() {
         tray_icon(BLACK).unwrap();
+    }
+
+    #[test]
+    fn window_icon_accepts_the_buffer() {
+        window_icon().unwrap();
     }
 
     #[test]

@@ -1,14 +1,125 @@
 //! Linux glue.
 
+use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
+use gtk::glib;
+use winit::event_loop::ActiveEventLoop;
+use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+use winit::platform::wayland::ActiveEventLoopExtWayland;
+use winit::window::{ActivationToken, WindowAttributes};
 
 use super::{HotkeyKeys, HotkeyStyle};
+use crate::lifecycle::OpenPlatform;
+use crate::tray::{TrayHost, TrayModel};
+use crate::tray_menu::IconTray;
 
 /// No-op: a Linux binary always keeps the console it was launched from.
 pub fn attach_parent_console() {}
+
+/// The window lifecycle's platform: the backend the winit loop runs on.
+pub fn open_platform(event_loop: &ActiveEventLoop) -> OpenPlatform {
+    if event_loop.is_wayland() {
+        OpenPlatform::Wayland
+    } else {
+        OpenPlatform::X11
+    }
+}
+
+/// Hands a new window the activation token of the launch or show request
+/// that opens it, so the compositor (Wayland) or the window manager (X11
+/// startup notification) may give it the focus.
+pub fn with_activation_token(
+    attributes: WindowAttributes,
+    token: Option<&str>,
+) -> WindowAttributes {
+    match token {
+        Some(token) => {
+            attributes.with_activation_token(ActivationToken::from_raw(token.to_string()))
+        }
+        None => attributes,
+    }
+}
+
+/// How long the tray thread may take to initialize GTK and create the icon.
+const TRAY_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// The tray icon, on the GTK thread only.
+    static TRAY: RefCell<Option<IconTray>> = const { RefCell::new(None) };
+}
+
+/// Starts the tray on a GTK thread of its own: it initializes GTK, creates
+/// the icon and runs `gtk::main`, so the tray keeps working while the winit
+/// loop has no window. Fails if GTK cannot start (no display) or the icon
+/// cannot be created.
+pub fn start_tray(model: &TrayModel) -> anyhow::Result<Box<dyn TrayHost>> {
+    let (started, start) = mpsc::channel();
+    let model = model.clone();
+    thread::Builder::new()
+        .name("gtk-tray".to_string())
+        .spawn(move || {
+            if let Err(err) = gtk::init() {
+                let _ = started.send(Err(anyhow!("could not start GTK for the tray: {err}")));
+                return;
+            }
+            match IconTray::create(&model) {
+                Ok(tray) => TRAY.with(|slot| *slot.borrow_mut() = Some(tray)),
+                Err(err) => {
+                    let _ = started.send(Err(err));
+                    return;
+                }
+            }
+            // Reported from inside the main loop: from then on the loop owns
+            // the default context, so every `invoke` from another thread
+            // runs here, never on the caller's thread.
+            glib::idle_add_once(move || {
+                let _ = started.send(Ok(()));
+            });
+            gtk::main();
+            // Drops the icon on its own thread.
+            TRAY.with(|slot| slot.borrow_mut().take());
+        })
+        .context("could not start the tray thread")?;
+    match start.recv_timeout(TRAY_START_TIMEOUT) {
+        Ok(Ok(())) => Ok(Box::new(GtkTray)),
+        Ok(Err(err)) => Err(err),
+        Err(_) => bail!("the tray thread did not start within {TRAY_START_TIMEOUT:?}"),
+    }
+}
+
+/// The handle of the GTK thread's tray: each model goes to the thread
+/// through the default main context, which the thread runs.
+struct GtkTray;
+
+impl TrayHost for GtkTray {
+    fn set_model(&mut self, model: &TrayModel) {
+        let model = model.clone();
+        glib::MainContext::default().invoke(move || {
+            TRAY.with(|slot| {
+                if let Some(tray) = slot.borrow_mut().as_mut() {
+                    tray.set_model(&model);
+                }
+            });
+        });
+    }
+}
+
+impl Drop for GtkTray {
+    /// Removes the icon and ends `gtk::main`; the thread then exits. It is
+    /// not joined: the shutdown never waits on GTK.
+    fn drop(&mut self) {
+        glib::MainContext::default().invoke(|| {
+            TRAY.with(|slot| slot.borrow_mut().take());
+            gtk::main_quit();
+        });
+    }
+}
 
 /// Whether the desktop session is Wayland, judged by `XDG_SESSION_TYPE`
 /// and `WAYLAND_DISPLAY`.
@@ -166,13 +277,11 @@ pub fn launch_activation_token() -> Option<String> {
 
 /// Which key a hotkey names: global-hotkey grabs an X11 hotkey on the keycode that the current
 /// keyboard mapping gives its keysym, so it follows the layout.
-#[allow(dead_code)] // wired in task 12
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
 }
 
 /// Text labels; the Cmd modifier is the Super key on Linux.
-#[allow(dead_code)] // wired in task 12
 pub fn hotkey_style() -> HotkeyStyle {
     HotkeyStyle::Text { meta: "Super" }
 }

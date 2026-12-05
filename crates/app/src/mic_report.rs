@@ -23,7 +23,6 @@ use crate::platform::{self, MicrophoneAccess};
 /// creating the file), the microphone permission and the devices the mic
 /// path would open. It opens no stream, and it probes the devices even with
 /// the mic off, so the setup can be checked before turning it on.
-#[allow(dead_code)] // wired in task 12
 pub fn status_check(path: &Path) -> MicCheck {
     let (mic, notes) = mic_config_at(path);
     check_with(
@@ -234,7 +233,6 @@ pub fn access_text(access: MicrophoneAccess) -> &'static str {
 
 /// How long the report waits after a probe ends before it asks for the next
 /// one.
-#[allow(dead_code)] // wired in task 12
 pub const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// When the main window's full mic report asks for a fresh probe. Pure.
@@ -246,7 +244,6 @@ pub const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// that stopped answering holds every later request back until it ends.
 /// Each request gets an id; a result whose id predates a hide or an
 /// [`invalidate`](ReportRefresher::invalidate) is stale and not shown.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Default)]
 pub struct ReportRefresher {
     /// Whether the report is shown.
@@ -261,7 +258,6 @@ pub struct ReportRefresher {
     last_done: Option<Instant>,
 }
 
-#[allow(dead_code)] // wired in task 12
 impl ReportRefresher {
     pub fn new() -> ReportRefresher {
         ReportRefresher::default()
@@ -297,6 +293,7 @@ impl ReportRefresher {
     }
 
     /// Whether a probe is in flight.
+    #[cfg(test)]
     pub fn in_flight(&self) -> bool {
         self.in_flight.is_some()
     }
@@ -340,7 +337,6 @@ impl ReportRefresher {
 }
 
 /// A probe's result, tagged with the id [`ReportRefresher::poll`] gave it.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug)]
 pub struct ProbeResult {
     pub id: u64,
@@ -353,12 +349,10 @@ pub struct ProbeResult {
 /// Dropping it closes the request channel: the thread ends after the probe
 /// it runs, if any. It is never joined, since a probe can block on a sound
 /// server that stopped answering.
-#[allow(dead_code)] // wired in task 12
 pub struct ProbeWorker {
     requests: mpsc::Sender<(u64, PathBuf)>,
 }
 
-#[allow(dead_code)] // wired in task 12
 impl ProbeWorker {
     /// Starts the thread: each request runs `probe` on its config path and
     /// hands the result to `deliver` (in the app, a loop event).

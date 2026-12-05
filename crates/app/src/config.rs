@@ -389,10 +389,7 @@ pub enum HotkeyOutcome {
     /// The hotkey text does not parse.
     Invalid,
     /// An earlier owner already holds the same hotkey.
-    Duplicate {
-        #[allow(dead_code)] // wired in task 12
-        owner: HotkeyOwner,
-    },
+    Duplicate { owner: HotkeyOwner },
 }
 
 impl HotkeyOutcome {
@@ -429,7 +426,6 @@ pub struct ResolvedConfig {
     pub sounds: Vec<ResolvedSound>,
     pub mic: MicConfig,
     /// Whether closing the main window hides it (true) or quits the app.
-    #[allow(dead_code)] // wired in task 12
     pub minimize_to_tray: bool,
 }
 

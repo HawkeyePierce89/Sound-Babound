@@ -146,7 +146,6 @@ pub fn tray_mic_status(
 }
 
 /// The overall state the mic indicator shows.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicatorState {
     /// The mic is off in the config.
@@ -162,7 +161,6 @@ pub enum IndicatorState {
 
 /// The main window's compact mic state: a state for its color and a short
 /// text.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Indicator {
     pub state: IndicatorState,
@@ -182,7 +180,6 @@ const SOUNDS_STILL_REACH: &str = "sounds still reach the call";
 ///   unavailable. A running mic sink without the capture says that sounds
 ///   still reach the call. The mic enabled with the path off means its start
 ///   failed (the log says why).
-#[allow(dead_code)] // wired in task 12
 pub fn mic_indicator(enabled: bool, status: &MicStatus) -> Indicator {
     let (state, text) = if !enabled {
         (IndicatorState::Off, "Mic off".to_string())

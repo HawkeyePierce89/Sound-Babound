@@ -1,11 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod actions;
+mod app;
 mod cli;
 mod config;
 mod config_edit;
 mod controller;
-#[allow(dead_code)] // wired in task 12
 mod hotkey_capture;
 mod hotkeys;
 mod icon;
@@ -19,9 +19,8 @@ mod sound_list;
 #[cfg(test)]
 mod test_support;
 mod tray;
-mod tray_app;
+mod tray_menu;
 mod virtual_mic;
-#[allow(dead_code)] // wired in task 12
 mod window;
 
 use std::process::ExitCode;
@@ -41,7 +40,7 @@ fn main() -> anyhow::Result<ExitCode> {
     tracing::debug!(engine = babound_engine::VERSION, "starting");
 
     match cli.command {
-        None => tray_app::run().map(|()| ExitCode::SUCCESS),
+        None => app::run().map(|()| ExitCode::SUCCESS),
         Some(Command::Play { file, output_only }) => {
             cli::run_play(file, output_only).map(|()| ExitCode::SUCCESS)
         }

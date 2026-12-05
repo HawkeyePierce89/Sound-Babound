@@ -29,8 +29,24 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::PCWSTR;
 
+use winit::event_loop::ActiveEventLoop;
+
 use super::{HotkeyKeys, HotkeyStyle};
 use crate::instance::{IO_TIMEOUT, Listener, Transport};
+use crate::lifecycle::OpenPlatform;
+use crate::tray::{TrayHost, TrayModel};
+use crate::tray_menu::IconTray;
+
+/// The window lifecycle's platform.
+pub fn open_platform(_event_loop: &ActiveEventLoop) -> OpenPlatform {
+    OpenPlatform::Windows
+}
+
+/// The tray lives on the main thread, whose message loop winit runs;
+/// created once the loop runs.
+pub fn start_tray(model: &TrayModel) -> anyhow::Result<Box<dyn TrayHost>> {
+    Ok(Box::new(IconTray::create(model)?))
+}
 
 /// Attaches to the console of the parent process, if it has one.
 ///
@@ -380,13 +396,11 @@ impl Listener for PipeListener {
 
 /// Which key a hotkey names: global-hotkey registers a Windows hotkey by virtual key (`VK_A`), which
 /// follows the keyboard layout: it fires on the key that types A.
-#[allow(dead_code)] // wired in task 12
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
 }
 
 /// Text labels; the Cmd modifier is the Windows key.
-#[allow(dead_code)] // wired in task 12
 pub fn hotkey_style() -> HotkeyStyle {
     HotkeyStyle::Text { meta: "Win" }
 }

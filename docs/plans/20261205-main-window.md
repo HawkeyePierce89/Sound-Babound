@@ -387,7 +387,7 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Remove the allows: every `#[allow(dead_code)] // wired in task 12` added in tasks 2–9 (`ResolvedConfig::minimize_to_tray`; the `sound_list` window-only fields and entry points; `mod window;`, `ConfigEdit`, `EntryTarget`, `platform::hotkey_keys`, `HotkeyKeys`, `mic_report::status_check`, `hotkeys::hotkey_spec`; `Controller::revision`, `Controller::config_state`, the reload invalidation report; `mod hotkey_capture;`, `platform::hotkey_style`, `HotkeyStyle`, `Controller::suspend`, `Controller::resume`, `Controller::refused`; `close_decision`, `open_ops`, `WindowOp`, `WindowState`, `OpenPlatform`, `HideOps`; `mic_indicator`, `Indicator`, `IndicatorState`, `ReportRefresher`, the probe worker; and any item an implementer added to a **Not yet wired** list)
 - Delete: `crates/app/src/tray_app.rs` (the old tao shell; its remaining tests move to `app.rs` or `tray.rs`)
 
-- [ ] Startup order:
+- [x] Startup order:
   1. `instance::elect` (a second launch sends `Show` and exits);
   2. the event loop;
   3. the endpoint listener;
@@ -396,23 +396,29 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
   6. the engine;
   7. the device worker.
   - In `resumed`: the tray (a failure only warns; the app keeps running with no tray host), the hotkeys, the reopen handler, and the window created and shown with the launch token.
-- [ ] `ApplicationHandler`:
+- [x] `ApplicationHandler`:
   - `UserEvent::{Menu, HotKey { id, generation }, Device, Show { token }, Open, CaptureAck, PickerResult, ProbeResult, AuditionExited, Repaint}`;
   - `CloseRequested` → `close_decision`;
   - `exiting` → the idempotent shutdown;
   - `ControlFlow::WaitUntil`: the earliest of the mic poll, a pending `GainRetry`, the report refresh and egui's repaint delay.
-- [ ] `window/painter.rs`: glutin config, context and surface creation through `glutin-winit` and `egui_glow::EguiGlow`. Create and destroy them with the window, keep the `egui::Context`, set the window icon from `icon.rs`, and keep the egui repaint callback waking the loop through the proxy.
-- [ ] Platform glue:
+- [x] `window/painter.rs`: glutin config, context and surface creation through `glutin-winit` and `egui_glow::EguiGlow`. Create and destroy them with the window, keep the `egui::Context`, set the window icon from `icon.rs`, and keep the egui repaint callback waking the loop through the proxy.
+- [x] Platform glue:
   - macOS: Accessory at build; `set_regular`/`set_accessory`/`activate`; the `kAEReopenApplication` handler.
   - Linux: the GTK tray thread applying `TrayModel` through `MainContext::invoke`; the startup-notify token on window creation.
   - Windows: the main-thread tray.
   - Each OS has a `TrayHost` implementation.
-- [ ] Remove every allow listed above; `grep -rn "wired in task 12" crates/` returns nothing, and clippy stays clean without them.
-- [ ] Tests:
+- [x] Remove every allow listed above; `grep -rn "wired in task 12" crates/` returns nothing, and clippy stays clean without them.
+- [x] Tests:
   - the event routing helpers (hotkey generation filtering, the menu id to `SoundId` mapping, the control flow deadline choice), as pure functions;
   - the plist test still asserts `LSUIElement`;
   - the tests moved from `tray_app.rs`.
-- [ ] Run the project test suite and the Linux stub cross-check. Both must pass before task 13.
+- [x] Run the project test suite and the Linux stub cross-check. Both must pass before task 13.
+- As implemented:
+  - The startup order keeps the engine and the device worker before the board: `Controller::start` loads the board and applies its gain and mic settings at once, so it needs the audio. Election, loop and listener come first as listed.
+  - `window/painter.rs` builds on `egui_glow::Painter` and `egui_winit::State` directly instead of `EguiGlow`, whose constructor makes a fresh `egui::Context` and panics on a painter error; the shell's context is kept, and each new painter rebuilds its fonts (`set_font_providers(Vec::new())`) so the atlas is uploaded to the new GL context.
+  - The tray-icon host shared by every OS is `IconTray` in the new `tray_menu.rs`; `platform::start_tray` returns it (macOS, Windows) or the Linux `GtkTray` handle.
+  - A new window's `RequestAttentionIfUnfocused` is decided after its first frame shows it, so a launch does not flash the taskbar for a window that is still hidden.
+  - Items that only tests used once the allows were gone became `#[cfg(test)]` (`Controller::revision`, `HideOps::ops`, `ReportRefresher::in_flight`, `SoundRow::removable`, `Columns::total`, `layout::list_width`); `audition_target` moved into the audition tests and `Auditions::close` (the same as `stop`) was removed; `elide_middle` now elides the broken-config banner's path. Each `OpenPlatform` variant carries a per-OS dead-code allow, since each OS constructs only its own.
 
 ### Task 13: Verify acceptance criteria
 

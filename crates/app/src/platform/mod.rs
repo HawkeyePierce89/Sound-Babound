@@ -18,23 +18,26 @@ pub use linux::{InstanceTransport, instance_endpoint, launch_activation_token};
 #[cfg(target_os = "linux")]
 pub use linux::{
     VirtualMic, attach_parent_console, create_virtual_mic, default_virtual_device,
-    default_virtual_device_preference, global_hotkeys_supported, virtual_device_missing_hint,
-    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
+    default_virtual_device_preference, global_hotkeys_supported, hotkey_keys, hotkey_style,
+    open_platform, start_tray, virtual_device_missing_hint, virtual_input_exclusions,
+    virtual_mic_hint, virtual_mic_not_found, with_activation_token,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    attach_parent_console, default_virtual_device, default_virtual_device_preference,
-    microphone_access, prepare_event_loop, virtual_device_missing_hint, virtual_input_exclusions,
-    virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
+    activate, attach_parent_console, default_virtual_device, default_virtual_device_preference,
+    hotkey_keys, hotkey_style, install_reopen_handler, microphone_access, open_platform,
+    prepare_event_loop, set_accessory, set_regular, start_tray, virtual_device_missing_hint,
+    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "windows")]
 pub use windows::{
-    attach_parent_console, default_virtual_device, default_virtual_device_preference,
-    virtual_device_missing_hint, virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
+    attach_parent_console, default_virtual_device, default_virtual_device_preference, hotkey_keys,
+    hotkey_style, open_platform, start_tray, virtual_device_missing_hint, virtual_input_exclusions,
+    virtual_mic_hint, virtual_mic_not_found,
 };
 
 /// The activation token a launch forwards to the running instance: only
@@ -44,42 +47,43 @@ pub fn launch_activation_token() -> Option<String> {
     None
 }
 
-// Only the window's hotkey labels read it.
-#[cfg(target_os = "linux")]
-#[allow(unused_imports)] // wired in task 12
-pub use linux::hotkey_style;
-#[cfg(target_os = "macos")]
-#[allow(unused_imports)] // wired in task 12
-pub use macos::hotkey_style;
-#[cfg(target_os = "windows")]
-#[allow(unused_imports)] // wired in task 12
-pub use windows::hotkey_style;
+/// Only Linux windows take an activation token.
+#[cfg(not(target_os = "linux"))]
+pub fn with_activation_token(
+    attributes: winit::window::WindowAttributes,
+    _token: Option<&str>,
+) -> winit::window::WindowAttributes {
+    attributes
+}
 
 /// Fallback for every other OS: text labels, with the Cmd key named as on
 /// Linux.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-#[allow(dead_code)] // wired in task 12
 pub fn hotkey_style() -> HotkeyStyle {
     HotkeyStyle::Text { meta: "Super" }
 }
 
-// Only the window's hotkey field reads it.
-#[cfg(target_os = "linux")]
-#[allow(unused_imports)] // wired in task 12
-pub use linux::hotkey_keys;
-#[cfg(target_os = "macos")]
-#[allow(unused_imports)] // wired in task 12
-pub use macos::hotkey_keys;
-#[cfg(target_os = "windows")]
-#[allow(unused_imports)] // wired in task 12
-pub use windows::hotkey_keys;
-
 /// Fallback for every other OS: global-hotkey has no backend there, so the
 /// choice only shapes what the window records.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-#[allow(dead_code)] // wired in task 12
 pub fn hotkey_keys() -> HotkeyKeys {
     HotkeyKeys::Layout
+}
+
+/// Fallback for every other OS: the window lifecycle treats it like X11.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn open_platform(
+    _event_loop: &winit::event_loop::ActiveEventLoop,
+) -> crate::lifecycle::OpenPlatform {
+    crate::lifecycle::OpenPlatform::X11
+}
+
+/// Fallback for every other OS: the tray lives on the main thread.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn start_tray(
+    model: &crate::tray::TrayModel,
+) -> anyhow::Result<Box<dyn crate::tray::TrayHost>> {
+    Ok(Box::new(crate::tray_menu::IconTray::create(model)?))
 }
 
 /// Fallback for every other OS: nothing to attach.
@@ -146,7 +150,6 @@ pub fn create_virtual_mic() -> anyhow::Result<Option<VirtualMic>> {
 
 /// Which key a global hotkey matches, which decides which of egui's two
 /// key names the main window records.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyKeys {
     /// The hotkey is a key position, named as on a US layout (macOS: a
@@ -162,7 +165,6 @@ pub enum HotkeyKeys {
 }
 
 /// How the window spells a hotkey (see `hotkey_capture::hotkey_label`).
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyStyle {
     /// macOS: the modifier symbols in `⌃⌥⇧⌘` order, then the key, with no
@@ -204,9 +206,27 @@ pub fn microphone_access() -> MicrophoneAccess {
     MicrophoneAccess::Granted
 }
 
-/// Everywhere but macOS the tray app needs no event loop tweaks.
+/// Everywhere but macOS the event loop needs no tweaks.
 #[cfg(not(target_os = "macos"))]
-pub fn prepare_event_loop<T: 'static>(_event_loop: &mut tao::event_loop::EventLoop<T>) {}
+pub fn prepare_event_loop<T: 'static>(_builder: &mut winit::event_loop::EventLoopBuilder<T>) {}
+
+/// Only macOS has an activation policy: elsewhere a window always has its
+/// taskbar entry.
+#[cfg(not(target_os = "macos"))]
+pub fn set_regular() {}
+
+/// See [`set_regular`].
+#[cfg(not(target_os = "macos"))]
+pub fn set_accessory() {}
+
+/// Only macOS activates the app as a whole; elsewhere the window ops focus
+/// the window.
+#[cfg(not(target_os = "macos"))]
+pub fn activate() {}
+
+/// Only macOS has a Dock that reopens the app.
+#[cfg(not(target_os = "macos"))]
+pub fn install_reopen_handler(_on_reopen: Box<dyn Fn() + Send + Sync>) {}
 
 /// Template icons are a macOS concept. Elsewhere the icon is drawn in a
 /// neutral gray that stays visible on light and dark taskbars.

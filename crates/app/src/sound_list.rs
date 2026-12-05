@@ -105,7 +105,7 @@ pub struct SoundRow {
 impl SoundRow {
     /// Whether the window offers to remove the row: canonical rows always
     /// stay.
-    #[allow(dead_code)] // wired in task 12
+    #[cfg(test)]
     pub fn removable(&self) -> bool {
         self.canonical.is_none()
     }

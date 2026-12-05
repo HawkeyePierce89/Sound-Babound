@@ -55,6 +55,7 @@ pub struct Columns {
 
 impl Columns {
     /// The width of every column plus the gaps between them.
+    #[cfg(test)]
     pub fn total(&self) -> f32 {
         self.name + self.play + self.hotkey + self.remove + 3.0 * COLUMN_GAP
     }
@@ -74,6 +75,7 @@ pub fn columns(width: f32) -> Columns {
 }
 
 /// The width the sound list gets in a window `window_width` points wide.
+#[cfg(test)]
 pub fn list_width(window_width: f32) -> f32 {
     (window_width - 2.0 * MARGIN - SCROLL_BAR_WIDTH).max(0.0)
 }

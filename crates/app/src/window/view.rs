@@ -45,7 +45,7 @@ use crate::tray::{IndicatorState, mic_indicator};
 use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, columns, elide_end,
+    COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, columns, elide_end, elide_middle,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, Snapshot, WindowModel,
@@ -66,6 +66,9 @@ pub const GAIN_TOOLTIP: &str = "The volume of the sounds sent to the call and pl
 /// The hotkey field's tooltip.
 const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
      clicking the field again or elsewhere cancels.";
+
+/// The room the banner keeps for its Reload button, beside the path.
+const RELOAD_WIDTH: f32 = 72.0;
 
 /// The Play button's tooltip.
 const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
@@ -586,7 +589,16 @@ impl<S: AuditionSpawner> WindowView<S> {
                 );
                 ui.label(banner.error);
                 ui.horizontal(|ui| {
-                    ui.weak(banner.path.display().to_string());
+                    // The path's start and its file name stay; the full
+                    // path is the tooltip when it is cut.
+                    let font = TextStyle::Body.resolve(ui.style());
+                    let width = ui.available_width() - RELOAD_WIDTH - COLUMN_GAP;
+                    let path = banner.path.display().to_string();
+                    let elided = elide_middle(&path, width.max(0.0), measure(ui.ctx(), &font));
+                    let label = ui.weak(elided.text);
+                    if let Some(full) = elided.tooltip {
+                        label.on_hover_text(full);
+                    }
                     if ui.button("Reload").clicked() {
                         intents.push(Intent::Reload);
                     }

@@ -22,7 +22,6 @@ use crate::config::{self, BuiltinSound, RawConfig, RawSound, SoundSource};
 const SOUND_KEY: &str = "sound";
 
 /// One change to the config file.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigEdit {
     /// Renames a sound entry. A built-in's canonical row shows the
@@ -56,7 +55,6 @@ pub enum ConfigEdit {
 /// The sound entry an edit applies to, as the editor saw it. An edit whose
 /// target no longer matches the file is refused with
 /// [`EditError::TargetChanged`].
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntryTarget {
     /// A built-in's canonical row: the first entry whose path resolves to
@@ -105,7 +103,6 @@ impl std::error::Error for EditError {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct Committed {
     /// The file's new text.
-    #[allow(dead_code)] // wired in task 12
     pub text: String,
     /// The new text, parsed.
     pub raw: RawConfig,

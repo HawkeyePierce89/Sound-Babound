@@ -10,7 +10,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,14 +26,6 @@ const STDERR_KEEP: usize = 8 * 1024;
 
 /// How often the waiter thread checks whether the child has exited.
 const WAIT_POLL: Duration = Duration::from_millis(10);
-
-/// The argument for `play` that plays the row's sound: `builtin:<name>`
-/// for a built-in, otherwise the file's path, a relative one resolved
-/// against `config_dir` the way the tray does. An empty path or an unknown
-/// built-in is an error to show; nothing is spawned for it.
-pub fn audition_target(row_path: &str, config_dir: &Path) -> Result<OsString, String> {
-    SoundSource::resolve(row_path, config_dir).map(|source| source_target(&source))
-}
 
 /// The argument for `play` that plays a resolved `source`: `builtin:<name>`
 /// for a built-in, otherwise the file's (absolute) path.
@@ -183,11 +174,6 @@ impl<S: AuditionSpawner> Auditions<S> {
     pub fn invalidate(&mut self) {
         self.stop();
     }
-
-    /// The window is closing: kills any running child.
-    pub fn close(&mut self) {
-        self.stop();
-    }
 }
 
 /// Called on the waiter thread after it has sent an exit report, to wake
@@ -331,6 +317,7 @@ fn wait_for_exit(child: &Mutex<Child>, stderr: &str) -> ExitReport {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::path::Path;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -522,10 +509,10 @@ mod tests {
     }
 
     #[test]
-    fn close_kills_the_running_child() {
+    fn stop_kills_the_running_child() {
         let (mut auditions, spawner) = auditions();
         auditions.play(SoundId(0), OsStr::new("a")).unwrap();
-        auditions.close();
+        auditions.stop();
         assert_eq!(auditions.playing(), None);
         assert_eq!(spawner.events.borrow().last(), Some(&Event::Kill(0)));
         assert_eq!(spawner.events.borrow().len(), 2);
@@ -591,6 +578,12 @@ mod tests {
         let err = auditions.toggle(SoundId(0), "A", &source).unwrap_err();
         assert!(err.contains("no such program"), "{err}");
         assert_eq!(auditions.playing(), None);
+    }
+
+    /// The `play` argument for a row's stored path, resolved against
+    /// `config_dir` the way the tray resolves it.
+    fn audition_target(row_path: &str, config_dir: &Path) -> Result<OsString, String> {
+        SoundSource::resolve(row_path, config_dir).map(|source| source_target(&source))
     }
 
     #[test]

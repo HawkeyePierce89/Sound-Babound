@@ -11,7 +11,6 @@
 //! The shell carries the operations out; nothing here touches a window.
 
 /// What closing the window does.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseDecision {
     /// Hide the window; the app keeps running in the tray.
@@ -22,7 +21,6 @@ pub enum CloseDecision {
 
 /// What closing the window does, from the committed `minimize_to_tray`
 /// (true for a missing key and for the fallback board). Pure.
-#[allow(dead_code)] // wired in task 12
 pub fn close_decision(minimize_to_tray: bool) -> CloseDecision {
     if minimize_to_tray {
         CloseDecision::Hide
@@ -32,7 +30,6 @@ pub fn close_decision(minimize_to_tray: bool) -> CloseDecision {
 }
 
 /// The main window, as the shell sees it.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowState {
     /// No window (never opened, or hidden, which destroys it).
@@ -44,19 +41,21 @@ pub enum WindowState {
 }
 
 /// The windowing platform, for what showing a window takes there.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenPlatform {
+    #[allow(dead_code)] // Only macOS constructs it.
     MacOs,
+    #[allow(dead_code)] // Only Windows constructs it.
     Windows,
+    #[allow(dead_code)] // Only Linux (and other OSes) construct it.
     X11,
     /// Native Wayland: no app can unminimize or focus its own window; the
     /// compositor decides, given an activation token.
+    #[allow(dead_code)] // Only Linux constructs it.
     Wayland,
 }
 
 /// One operation of showing the app, carried out in order by the shell.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowOp {
     /// macOS: switch to the `Regular` activation policy (a Dock and
@@ -92,7 +91,6 @@ pub enum WindowOp {
 /// - Native Wayland: an existing window is created again with the token if
 ///   there is one, otherwise it requests attention; the focus is left to
 ///   the compositor.
-#[allow(dead_code)] // wired in task 12
 pub fn open_ops(window: WindowState, platform: OpenPlatform, token: Option<&str>) -> Vec<WindowOp> {
     let mut ops = Vec::new();
     if platform == OpenPlatform::MacOs {
@@ -121,7 +119,6 @@ pub fn open_ops(window: WindowState, platform: OpenPlatform, token: Option<&str>
 }
 
 /// One step of hiding the window.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HideOp {
     /// Stop the audition and reap its child.
@@ -140,7 +137,6 @@ pub enum HideOp {
 }
 
 /// What hiding the window does, carried out by the shell's [`HideSteps`].
-#[allow(dead_code)] // wired in task 12
 pub trait HideSteps {
     fn stop_audition(&mut self);
     /// Ends the capture, if any; returns whether the hotkeys must be
@@ -157,13 +153,11 @@ pub trait HideSteps {
 
 /// Hiding the window: the steps for one platform. Pure. Tray playback,
 /// the hotkeys (once resumed) and the engine keep running.
-#[allow(dead_code)] // wired in task 12
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HideOps {
     ops: Vec<HideOp>,
 }
 
-#[allow(dead_code)] // wired in task 12
 impl HideOps {
     pub fn new(platform: OpenPlatform) -> HideOps {
         let mut ops = vec![
@@ -179,6 +173,7 @@ impl HideOps {
         HideOps { ops }
     }
 
+    #[cfg(test)]
     pub fn ops(&self) -> &[HideOp] {
         &self.ops
     }
@@ -259,7 +254,6 @@ impl Shutdown {
     }
 
     /// Whether the shutdown has run.
-    #[allow(dead_code)] // wired in task 12
     pub fn has_run(&self) -> bool {
         self.done
     }
@@ -461,7 +455,7 @@ mod tests {
     impl HideSteps for FakeWindow {
         fn stop_audition(&mut self) {
             self.log.push(HideOp::StopAudition);
-            self.auditions.close();
+            self.auditions.stop();
         }
         fn end_capture(&mut self) -> bool {
             self.log.push(HideOp::EndCapture);

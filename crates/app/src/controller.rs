@@ -402,7 +402,6 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     /// already stamped are dropped) and unregisters every hotkey. Edits
     /// and reloads defer their registration until [`Controller::resume`].
     /// Returns the new generation.
-    #[allow(dead_code)] // wired in task 12
     pub fn suspend(&mut self) -> u64 {
         self.suspended = true;
         let generation = self.generation.bump();
@@ -414,7 +413,6 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     /// Ends a suspension: registers the latest committed bindings, except
     /// those the OS refused before while the config keeps them. Nothing
     /// without a suspension or once shutting down.
-    #[allow(dead_code)] // wired in task 12
     pub fn resume(&mut self) {
         if !self.suspended || self.shutting_down {
             return;
@@ -453,12 +451,17 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     }
 
     /// The current committed revision; `None` while the file is broken.
-    #[allow(dead_code)] // wired in task 12
+    #[cfg(test)]
     pub fn revision(&self) -> Option<&Revision> {
         match &self.state {
             ConfigState::Ok(revision) => Some(revision),
             ConfigState::Broken { .. } => None,
         }
+    }
+
+    /// The config file's path; `None` if its location is unknown.
+    pub fn config_path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn config_state(&self) -> &ConfigState {
@@ -468,7 +471,6 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     /// Whether closing the main window hides it (true) or quits the app:
     /// the committed value, true for a missing key and for the fallback
     /// board.
-    #[allow(dead_code)] // wired in task 12
     pub fn minimize_to_tray(&self) -> bool {
         self.board.map().minimize_to_tray()
     }
