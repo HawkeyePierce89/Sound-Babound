@@ -9,6 +9,8 @@ mod linux;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_installer;
 
 #[cfg(unix)]
 pub mod unix_endpoint;
@@ -42,7 +44,9 @@ pub use windows::{
     virtual_mic_hint, virtual_mic_not_found,
 };
 #[cfg(target_os = "windows")]
-pub use windows::{installer_os, one_click_install_supported, virtual_device_setup};
+pub use windows::{one_click_install_supported, virtual_device_setup};
+#[cfg(target_os = "windows")]
+pub use windows_installer::installer_os;
 
 /// Whether the app looks up the virtual device the user installs: everywhere
 /// but Linux, where the app creates its own.
@@ -325,6 +329,83 @@ fn endpoint_tag(text: &str, default: &str) -> String {
     } else {
         tag
     }
+}
+
+/// The Win32 error codes the Windows install's decisions read. Kept as plain
+/// numbers so the decisions are testable on every OS; a Windows test checks
+/// them against the `windows` crate's constants.
+#[cfg(any(target_os = "windows", test))]
+mod win32 {
+    pub const ACCESS_DENIED: i32 = 5;
+    pub const SHARING_VIOLATION: i32 = 32;
+    pub const ALREADY_EXISTS: i32 = 183;
+    pub const CANCELLED: i32 = 1223;
+}
+
+/// The machine-wide install mutex: in the global namespace, so installs
+/// started from two sessions (or by two users) contend too.
+#[cfg(any(target_os = "windows", test))]
+const INSTALL_MUTEX: &str = r"Global\SoundBabound-VBCable-Install";
+
+/// The install's work root under the local app data directory
+/// (`sound-babound\vbcable-install`), which only the user can access.
+#[cfg(any(target_os = "windows", test))]
+fn install_work_root(local_app_data: &std::path::Path) -> std::path::PathBuf {
+    local_app_data.join("sound-babound").join("vbcable-install")
+}
+
+/// The Win32 error code inside `hresult`, if it is one
+/// (`HRESULT_FROM_WIN32`: facility 7, failure bit set).
+#[cfg(any(target_os = "windows", test))]
+fn win32_code_of(hresult: i32) -> Option<i32> {
+    let bits = hresult as u32;
+    (bits & 0xFFFF_0000 == 0x8007_0000).then_some((bits & 0xFFFF) as i32)
+}
+
+/// Whether creating the install mutex failed because another install holds
+/// it: it exists already, or another user's session owns it (its DACL then
+/// denies us).
+#[cfg(any(target_os = "windows", test))]
+fn install_lock_busy(code: Option<i32>) -> bool {
+    matches!(code, Some(win32::ALREADY_EXISTS | win32::ACCESS_DENIED))
+}
+
+/// A failed elevated launch: `ERROR_CANCELLED` is the dismissed UAC prompt.
+#[cfg(any(target_os = "windows", test))]
+fn launch_error(code: Option<i32>, text: &str) -> crate::install::LaunchError {
+    use crate::install::LaunchError;
+    match code {
+        Some(win32::CANCELLED) => LaunchError::Cancelled,
+        _ => LaunchError::Other(text.to_owned()),
+    }
+}
+
+/// Whether a failed open or delete means the file is in use: a sharing
+/// violation (someone holds it open), or access denied (the image of a
+/// running program cannot be deleted).
+#[cfg(any(target_os = "windows", test))]
+fn file_in_use(code: Option<i32>) -> bool {
+    matches!(code, Some(win32::SHARING_VIOLATION | win32::ACCESS_DENIED))
+}
+
+/// Whether `path` names a program (`.exe`, in any case): what a running
+/// setup keeps in use.
+#[cfg(any(target_os = "windows", test))]
+fn is_program(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+/// `units` with a terminating NUL, for a Win32 string argument; `None` when
+/// they contain a NUL already (the call would see a shorter string).
+#[cfg(any(target_os = "windows", test))]
+fn nul_terminated(units: impl IntoIterator<Item = u16>) -> Option<Vec<u16>> {
+    let mut wide: Vec<u16> = units.into_iter().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    Some(wide)
 }
 
 /// The directory of the Linux single-instance lock and socket: in
@@ -861,6 +942,87 @@ mod tests {
         assert_eq!(endpoint_tag("Ann Müller", "user"), "Ann_M_ller");
         assert_eq!(endpoint_tag("", "none"), "none");
         assert_eq!(endpoint_tag(&"x".repeat(100), "none").len(), 64);
+    }
+
+    #[test]
+    fn the_install_works_under_local_app_data() {
+        assert_eq!(
+            install_work_root(std::path::Path::new("C/Users/ann/AppData/Local")),
+            std::path::Path::new("C/Users/ann/AppData/Local")
+                .join("sound-babound")
+                .join("vbcable-install")
+        );
+        assert!(INSTALL_MUTEX.starts_with(r"Global\"));
+        assert!(!INSTALL_MUTEX[r"Global\".len()..].contains('\\'));
+    }
+
+    #[test]
+    fn win32_codes_come_out_of_their_hresults() {
+        // HRESULT_FROM_WIN32(ERROR_CANCELLED) and (ERROR_ACCESS_DENIED).
+        assert_eq!(win32_code_of(0x8007_04C7_u32 as i32), Some(1223));
+        assert_eq!(win32_code_of(0x8007_0005_u32 as i32), Some(5));
+        // Another facility, and success, carry none.
+        assert_eq!(win32_code_of(0x8004_0005_u32 as i32), None);
+        assert_eq!(win32_code_of(0), None);
+        assert_eq!(win32_code_of(0x0007_0005), None);
+    }
+
+    #[test]
+    fn an_existing_or_foreign_install_mutex_is_busy() {
+        assert!(install_lock_busy(Some(win32::ALREADY_EXISTS)));
+        assert!(install_lock_busy(Some(win32::ACCESS_DENIED)));
+        assert!(!install_lock_busy(Some(win32::SHARING_VIOLATION)));
+        assert!(!install_lock_busy(None));
+    }
+
+    #[test]
+    fn only_a_cancelled_launch_is_a_dismissed_prompt() {
+        use crate::install::LaunchError;
+        assert_eq!(
+            launch_error(Some(win32::CANCELLED), "cancelled"),
+            LaunchError::Cancelled
+        );
+        assert_eq!(
+            launch_error(Some(win32::ACCESS_DENIED), "denied"),
+            LaunchError::Other("denied".to_owned())
+        );
+        assert_eq!(
+            launch_error(None, "odd"),
+            LaunchError::Other("odd".to_owned())
+        );
+    }
+
+    #[test]
+    fn sharing_violations_and_denied_deletes_mean_in_use() {
+        assert!(file_in_use(Some(win32::SHARING_VIOLATION)));
+        assert!(file_in_use(Some(win32::ACCESS_DENIED)));
+        assert!(!file_in_use(Some(win32::ALREADY_EXISTS)));
+        assert!(!file_in_use(Some(2))); // ERROR_FILE_NOT_FOUND
+        assert!(!file_in_use(None));
+    }
+
+    #[test]
+    fn programs_are_exe_files_in_any_case() {
+        use std::path::Path;
+        assert!(is_program(Path::new("VBCABLE_Setup_x64.exe")));
+        assert!(is_program(Path::new("dir/SETUP.EXE")));
+        assert!(!is_program(Path::new("vbMmeCable64_win10.inf")));
+        assert!(!is_program(Path::new("exe")));
+        assert!(!is_program(Path::new("setup.exe.txt")));
+    }
+
+    #[test]
+    fn wide_strings_end_with_one_nul_and_refuse_an_inner_one() {
+        assert_eq!(
+            nul_terminated("runas".encode_utf16()),
+            Some(vec![114, 117, 110, 97, 115, 0])
+        );
+        assert_eq!(nul_terminated("".encode_utf16()), Some(vec![0]));
+        assert_eq!(
+            nul_terminated("ä€".encode_utf16()),
+            Some(vec![0xE4, 0x20AC, 0])
+        );
+        assert_eq!(nul_terminated("-i\0-h".encode_utf16()), None);
     }
 
     #[test]

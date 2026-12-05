@@ -360,7 +360,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 - Create: `crates/app/src/platform/windows_installer.rs`
 - Modify: `crates/app/src/platform/mod.rs`, `crates/app/src/platform/windows.rs`, `crates/app/Cargo.toml`
 
-- [ ] Implement `InstallerOs` for Windows:
+- [x] Implement `InstallerOs` for Windows:
   - `lock_machine`: a named mutex `Global\SoundBabound-VBCable-Install` (`CreateMutexW`). `ERROR_ALREADY_EXISTS`, or `ERROR_ACCESS_DENIED` (the mutex belongs to another user's session), means busy. The handle lives in the guard.
   - `work_root`: `%LOCALAPPDATA%\sound-babound\vbcable-install`.
   - `create_private_dir`: `CreateDirectoryW`, which fails if the directory exists. The directory inherits the per-user ACL of the local app data folder.
@@ -370,11 +370,12 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
   - `launch_elevated`: `ShellExecuteExW` with the `runas` verb, `SEE_MASK_NOCLOSEPROCESS`, the extraction directory as the working directory, and the pinned arguments. `ERROR_CANCELLED` (1223) means `Cancelled`.
   - `wait`: `WaitForSingleObject`, then `GetExitCodeProcess`.
   - `remove_dir`: a sharing violation or access denied on the setup program means `InUse`.
-- [ ] `one_click_install_supported` through `IsWow64Process2`: the native machine must be `IMAGE_FILE_MACHINE_AMD64`.
-- [ ] Add the `windows` features listed in Context.
-- [ ] `platform/mod.rs` declares the module under `cfg(target_os = "windows")`. This code is type-checked only, because no Windows machine is available. The human checklist below covers its runtime behavior.
-- [ ] Tests: only pure helpers, for example building wide strings and arguments. Everything else is covered by the fakes in Tasks 6–7.
-- [ ] Run `cargo check --workspace --target x86_64-pc-windows-msvc` and the project test suite; they must pass before Task 10.
+  - Done as: the file calls go through `std::fs` with `OpenOptionsExt` (`share_mode`, `custom_flags`), which are the same `CreateDirectoryW`/`CreateFileW` calls. `open_locked` and `lock_dir` add `FILE_FLAG_OPEN_REPARSE_POINT` (a link reads as no data, and `lock_dir` refuses anything but a plain directory). `work_root` creates nothing (the startup cleanup stays side-effect free); `create_private_dir` creates the missing work root first. `launch_elevated` enters a COM apartment for `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`). `remove_dir` first opens every top-level `.exe` with no sharing: a sharing violation or access denied there means `InUse` and nothing is deleted, so a setup still running never loses its companion files; the same codes from the removal itself also mean `InUse`.
+- [x] `one_click_install_supported` through `IsWow64Process2`: the native machine must be `IMAGE_FILE_MACHINE_AMD64`. (Already in `platform/windows.rs` since Task 4.)
+- [x] Add the `windows` features listed in Context. (`Win32_UI_Shell`, plus `Win32_System_Registry`, which `SHELLEXECUTEINFOW` needs, and `Win32_System_Com`.)
+- [x] `platform/mod.rs` declares the module under `cfg(target_os = "windows")`. This code is type-checked only, because no Windows machine is available. The human checklist below covers its runtime behavior.
+- [x] Tests: only pure helpers, for example building wide strings and arguments. Everything else is covered by the fakes in Tasks 6–7. (Done as: the decisions on Win32 codes live in `platform/mod.rs` under `cfg(any(target_os = "windows", test))`, tested on every OS: `win32_code_of`, `install_lock_busy`, `launch_error`, `file_in_use`, `is_program`, `nul_terminated`, `install_work_root`, `INSTALL_MUTEX`; a Windows-only test checks the plain codes against the `windows` crate's.)
+- [x] Run `cargo check --workspace --target x86_64-pc-windows-msvc` and the project test suite; they must pass before Task 10.
 
 ### Task 10: Verify acceptance criteria
 

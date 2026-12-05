@@ -124,13 +124,6 @@ pub fn virtual_device_setup() -> DeviceSetup {
     DeviceSetup::VbCable
 }
 
-/// The install's OS calls. A stub until the Windows implementation
-/// (`windows_installer.rs`) lands: without it an install attempt fails
-/// before it extracts anything.
-pub fn installer_os() -> Option<Box<dyn crate::install::InstallerOs>> {
-    None
-}
-
 /// Whether the one-click install can run here: the pinned pack's setup is
 /// the x64 one, so the machine itself (not just this process) must be x64.
 pub fn one_click_install_supported() -> bool {
