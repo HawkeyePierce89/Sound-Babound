@@ -88,6 +88,12 @@ struct State {
     locked_dirs: Vec<PathBuf>,
     opened: Vec<PathBuf>,
     removed: Vec<PathBuf>,
+    /// The paths of the directory locks and file handles still alive: a
+    /// directory under one of them cannot be removed, as on Windows.
+    held: Vec<PathBuf>,
+    /// The attempt directory exists already (someone else's): creating it
+    /// fails, and the directory is left there.
+    dir_taken: bool,
 }
 
 /// The fake. Clones share their state, so a test keeps one to inspect what
@@ -115,6 +121,8 @@ impl FakeOs {
                 locked_dirs: Vec::new(),
                 opened: Vec::new(),
                 removed: Vec::new(),
+                held: Vec::new(),
+                dir_taken: false,
             })),
             machine_locked: Arc::new(AtomicBool::new(false)),
         }
@@ -122,6 +130,15 @@ impl FakeOs {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A lock or handle on `path`, alive until it drops.
+    fn hold(&self, path: &Path) -> Hold {
+        self.state().held.push(path.to_path_buf());
+        Hold {
+            state: self.state.clone(),
+            path: path.to_path_buf(),
+        }
     }
 
     /// Another install holds the machine lock.
@@ -145,6 +162,12 @@ impl FakeOs {
     }
 
     /// Marks a directory as in use (or free again) for `remove_dir`.
+    /// Makes the next attempt directory someone else's: it is created
+    /// behind the code's back, so the code's own create fails.
+    pub fn set_dir_taken(&self, taken: bool) {
+        self.state().dir_taken = taken;
+    }
+
     pub fn set_in_use(&self, path: &Path, in_use: bool) {
         let mut state = self.state();
         if in_use {
@@ -173,6 +196,40 @@ impl FakeOs {
     /// The directories removed so far, in order.
     pub fn removed(&self) -> Vec<PathBuf> {
         self.state().removed.clone()
+    }
+}
+
+/// A directory lock or a file handle of the fake: its path counts as held
+/// until it drops.
+struct Hold {
+    state: Arc<Mutex<State>>,
+    path: PathBuf,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = state.held.iter().position(|held| *held == self.path) {
+            state.held.remove(at);
+        }
+    }
+}
+
+/// A file opened by `open_locked`, held until it drops.
+struct HeldFile {
+    file: File,
+    _hold: Hold,
+}
+
+impl std::io::Read for HeldFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl std::io::Seek for HeldFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
     }
 }
 
@@ -208,6 +265,11 @@ impl InstallerOs for FakeOs {
     }
 
     fn create_private_dir(&self, path: &Path) -> anyhow::Result<()> {
+        if self.state().dir_taken {
+            std::fs::create_dir(path)?;
+            std::fs::write(path.join("theirs"), b"not ours")?;
+            anyhow::bail!("{} already exists", path.display());
+        }
         Ok(std::fs::create_dir(path)?)
     }
 
@@ -220,7 +282,10 @@ impl InstallerOs for FakeOs {
     fn open_locked(&self, path: &Path) -> anyhow::Result<Box<dyn LockedFile>> {
         let file = File::open(path)?;
         self.state().opened.push(path.to_path_buf());
-        Ok(Box::new(file))
+        Ok(Box::new(HeldFile {
+            file,
+            _hold: self.hold(path),
+        }))
     }
 
     fn lock_dir(&self, path: &Path) -> anyhow::Result<Box<dyn Send>> {
@@ -234,7 +299,7 @@ impl InstallerOs for FakeOs {
             anyhow::bail!("{} is not a directory", path.display());
         }
         self.state().locked_dirs.push(path.to_path_buf());
-        Ok(Box::new(()))
+        Ok(Box::new(self.hold(path)))
     }
 
     fn launch_elevated(
@@ -256,9 +321,11 @@ impl InstallerOs for FakeOs {
     }
 
     fn remove_dir(&self, path: &Path) -> RemoveOutcome {
-        if self.state().in_use.contains(path) {
+        let state = self.state();
+        if state.in_use.contains(path) || state.held.iter().any(|held| held.starts_with(path)) {
             return RemoveOutcome::InUse;
         }
+        drop(state);
         match std::fs::remove_dir_all(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -335,5 +402,23 @@ mod tests {
         assert_eq!(os.remove_dir(&dir), RemoveOutcome::Removed);
         assert!(!dir.exists());
         assert_eq!(os.removed(), [dir]);
+    }
+
+    #[test]
+    fn a_held_lock_or_handle_keeps_its_directory() {
+        let tmp = TempDir::new("fake-os-held");
+        let os = FakeOs::new(tmp.path());
+        let dir = os.work_root().unwrap().join("attempt");
+        os.create_private_dir(&dir).unwrap();
+        os.write_new(&dir.join("a"), b"1").unwrap();
+
+        let lock = os.lock_dir(&dir).unwrap();
+        assert_eq!(os.remove_dir(&dir), RemoveOutcome::InUse);
+        drop(lock);
+        let handle = os.open_locked(&dir.join("a")).unwrap();
+        assert_eq!(os.remove_dir(&dir), RemoveOutcome::InUse);
+        drop(handle);
+        assert_eq!(os.remove_dir(&dir), RemoveOutcome::Removed);
+        assert!(!dir.exists());
     }
 }

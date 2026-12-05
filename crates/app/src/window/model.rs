@@ -394,7 +394,6 @@ impl WindowModel {
             .then_some(ConfigEdit::SetMinimizeToTray(on))
     }
 
-    /// The "Mic to call" toggle; nothing if unchanged.
     /// The "Mic to call" rule for the committed `[mic] enabled` and the
     /// virtual device's `presence`: a ticked box can always be unticked, an
     /// unticked one is refused while the device is absent.
@@ -402,6 +401,7 @@ impl WindowModel {
         mic_toggle(self.mic_enabled, presence)
     }
 
+    /// The "Mic to call" toggle; nothing if unchanged.
     pub fn set_mic_enabled(&self, on: bool) -> Option<ConfigEdit> {
         (self.editable() && on != self.mic_enabled).then_some(ConfigEdit::SetMicEnabled(on))
     }

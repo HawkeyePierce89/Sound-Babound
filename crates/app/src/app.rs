@@ -264,6 +264,17 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
+/// The loop's next wake-up for the work it does whether or not a window
+/// is shown: the mic poll, the install's device wait and the presence
+/// lookup. Pure.
+fn background_deadline(
+    mic: Option<Instant>,
+    install: Option<Instant>,
+    presence: Option<Instant>,
+) -> Option<Instant> {
+    earliest(earliest(mic, install), presence)
+}
+
 /// The event loop's control flow for the next wake-up deadline. Pure.
 fn control_flow_for(next: Option<Instant>) -> ControlFlow {
     next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
@@ -430,8 +441,12 @@ impl Shell {
     fn sync_committed_mic(&mut self) {
         let mic = self.controller.map().mic();
         let (target, enabled) = (mic.target(), mic.enabled);
+        let before = self.presence.state();
         self.presence.set_target(target.clone());
         self.install.config_changed(target, enabled);
+        // A new target is unknown until its first answer: the flow and the
+        // tray must not keep the old target's presence.
+        self.presence_changed(before);
     }
 
     /// The install button: a new attempt, run on its own thread. Refused
@@ -514,11 +529,11 @@ impl Shell {
     /// Moves the install on once its device wait is over. Returns its next
     /// deadline and whether its state changed.
     fn tick_install(&mut self, now: Instant) -> (Option<Instant>, bool) {
-        let before = self.install.state().clone();
-        self.install.tick(now);
-        let changed = *self.install.state() != before;
+        // `tick` returns effects exactly when it changed the state.
+        let effects = self.install.tick(now);
+        let changed = !effects.is_empty();
         if changed {
-            self.presence.set_fast(self.install.fast_presence());
+            self.install_effects(effects);
         }
         (self.install.next_due(), changed)
     }
@@ -1192,7 +1207,7 @@ impl ApplicationHandler<UserEvent> for App {
         let (mut next, changed) = self.shell.poll(&mut self.next_mic_poll, now);
         let (install, install_changed) = self.shell.tick_install(now);
         let (presence, presence_changed) = self.shell.poll_presence(now);
-        next = earliest(earliest(next, install), presence);
+        next = background_deadline(next, install, presence);
         if changed || presence_changed || install_changed {
             self.request_redraw();
         }
@@ -1480,16 +1495,14 @@ mod tests {
             if let Some(request) = tracker.poll(now) {
                 pending = Some((request, now + ANSWER));
             }
-            let presence_due = tracker.next_due(now);
-            let mut next = earliest(mic_next, presence_due);
+            // The loop's own deadline: oversleeping the presence lookup would
+            // show a change late and fail the five-second limit.
+            let mut next = background_deadline(mic_next, None, tracker.next_due(now));
             if window_shown {
                 if let Some(id) = report.poll(now) {
                     report.finished(id, now);
                 }
                 next = earliest(next, report.next_due(now));
-            }
-            if let Some(due) = presence_due {
-                assert!(next.is_some_and(|next| next <= due), "{next:?} > {due:?}");
             }
             seen.push((now, tracker.state()));
             // Asleep until the deadline or the worker's answer.
@@ -1505,6 +1518,18 @@ mod tests {
             .find(|(at, seen)| *at >= from && *seen == state)
             .map(|(at, _)| *at)
             .unwrap_or_else(|| panic!("{state:?} never seen after {from:?}"))
+    }
+
+    #[test]
+    fn the_background_deadline_is_the_earliest_of_its_parts() {
+        let now = Instant::now();
+        let at = |ms| Some(now + Duration::from_millis(ms));
+        assert_eq!(background_deadline(None, None, None), None);
+        assert_eq!(background_deadline(at(30), at(20), at(10)), at(10));
+        assert_eq!(background_deadline(at(30), at(10), at(20)), at(10));
+        assert_eq!(background_deadline(at(10), None, at(20)), at(10));
+        assert_eq!(background_deadline(None, at(20), None), at(20));
+        assert_eq!(background_deadline(None, None, at(5)), at(5));
     }
 
     #[test]

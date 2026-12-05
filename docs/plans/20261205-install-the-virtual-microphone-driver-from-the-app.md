@@ -430,7 +430,7 @@ Build with `scripts/build-windows.ps1` first.
 - The device is found and the note appears, or the restart message appears; after a reboot the checkbox is available.
 - "CABLE Output" works as the microphone in a call.
 - Dismissing UAC returns to the offer.
-- A second click during an install, and a second instance in another session, both report "an installation is already running".
+- A second click during an install does nothing (the button is greyed out), and an install from a second instance in another session reports "an installation is already running".
 - Hiding and reopening the window during an install shows its state.
 - Quitting during an install leaves the installer to finish, and the next start cleans up.
 - The note's dismissal survives a restart.

@@ -353,25 +353,32 @@ mod tests {
 
     #[test]
     fn malformed_pins_are_refused() {
-        for (key, line) in [
-            ("length", "length = \"12a\""),
-            ("length", "length = \"-3\""),
-            ("length", "length = \"\""),
-            ("length", "length = 3"),
-            ("sha256", "sha256 = \"abc\""),
+        // What each one is refused for: the key's own check, or the line's
+        // syntax.
+        let syntax = "is not `key = \"value\"`";
+        for (key, line, why) in [
+            ("length", "length = \"12a\"", "`length`"),
+            ("length", "length = \"-3\"", "`length`"),
+            ("length", "length = \"\"", "`length`"),
+            ("length", "length = 3", syntax),
+            ("sha256", "sha256 = \"abc\"", "`sha256`"),
             (
                 "sha256",
                 "sha256 = \"zz00000000000000000000000000000000000000000000000000000000000000\"",
+                "`sha256`",
             ),
-            ("url", "url = \"http://example.invalid/pack.zip\""),
-            ("file", "file = \"../pack.zip\""),
-            ("file", "file = \"dir/pack.zip\""),
-            ("setup_x64", "setup_x64 = \"a\\\\b.exe\""),
-            ("version", "version = \"\""),
-            ("install_args", "install_args = \"-i\" extra"),
-            ("install_args", "install_args \"-i\""),
+            ("url", "url = \"http://example.invalid/pack.zip\"", "`url`"),
+            ("file", "file = \"../pack.zip\"", "`file`"),
+            ("file", "file = \"dir/pack.zip\"", "`file`"),
+            ("setup_x64", "setup_x64 = \"a\\\\b.exe\"", syntax),
+            ("setup_x64", "setup_x64 = \"x64/setup.exe\"", "`setup_x64`"),
+            ("setup_x64", "setup_x64 = \"..\"", "`setup_x64`"),
+            ("version", "version = \"\"", "`version`"),
+            ("install_args", "install_args = \"-i\" extra", syntax),
+            ("install_args", "install_args \"-i\"", syntax),
         ] {
-            assert!(Pin::parse(&pin_text(key, Some(line))).is_err(), "{line}");
+            let error = Pin::parse(&pin_text(key, Some(line))).unwrap_err().0;
+            assert!(error.contains(why), "{line}: {error}");
         }
     }
 

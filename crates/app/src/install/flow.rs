@@ -67,6 +67,7 @@ pub struct InstallView {
     pub running: bool,
 }
 
+#[cfg(test)]
 impl Default for InstallView {
     fn default() -> Self {
         InstallView {
@@ -131,6 +132,7 @@ impl InstallFlow {
         }
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> &InstallState {
         &self.state
     }
@@ -238,13 +240,19 @@ impl InstallFlow {
         Vec::new()
     }
 
-    /// Moves to [`InstallState::RestartNeeded`] once the device wait is over.
-    pub fn tick(&mut self, now: Instant) {
+    /// Moves to [`InstallState::RestartNeeded`] once the device wait is over,
+    /// the only change it makes. Then it returns [`Effect::ArmNote`]: the
+    /// note shows once the device is there, which may be after a restart of
+    /// Windows (a new process with no intent, so no `EnableMic`). Otherwise
+    /// it returns nothing.
+    pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
         if let InstallState::WaitingForDevice { until } = self.state
             && now >= until
         {
             self.state = InstallState::RestartNeeded;
+            return vec![Effect::ArmNote];
         }
+        Vec::new()
     }
 
     /// The loop's deadline for [`tick`](Self::tick).
@@ -575,10 +583,12 @@ mod tests {
         rig.install(&clean_pack(), false);
         let until = rig.now + DEVICE_WAIT;
         rig.flow.presence(Presence::Absent);
-        rig.flow.tick(until - Duration::from_millis(1));
+        assert!(rig.flow.tick(until - Duration::from_millis(1)).is_empty());
         assert_eq!(rig.flow.state(), &InstallState::WaitingForDevice { until });
-        rig.flow.tick(until);
+        // The note is armed for the device a restart may bring.
+        assert_eq!(rig.flow.tick(until), [Effect::ArmNote]);
         assert_eq!(rig.flow.state(), &InstallState::RestartNeeded);
+        assert!(rig.flow.tick(until).is_empty(), "armed once");
         assert_eq!(rig.flow.next_due(), None);
         assert!(!rig.flow.fast_presence());
         assert!(!rig.flow.attempt_running());

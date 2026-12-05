@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -196,9 +197,11 @@ impl InstallerOs for WindowsInstaller {
     }
 }
 
-/// Whether a program at the top of `dir` is in use. Each one is opened with
-/// no sharing at all, which fails with a sharing violation while anyone has
-/// it open, a running program's mapped image included.
+/// Whether a program at the top of `dir` is in use. Each one is opened for
+/// delete access with no sharing at all: that fails with a sharing violation
+/// while anyone has it open, and with access denied while it runs (a running
+/// program's mapped image keeps no handle open, but NTFS refuses to open it
+/// for deletion; a read open alone would succeed).
 fn program_in_use(dir: &Path) -> io::Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -207,7 +210,7 @@ fn program_in_use(dir: &Path) -> io::Result<bool> {
             continue;
         }
         let opened = OpenOptions::new()
-            .read(true)
+            .access_mode(DELETE.0)
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(&path);

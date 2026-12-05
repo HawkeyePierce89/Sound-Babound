@@ -1,8 +1,9 @@
 //! The post-install note, persisted.
 //!
-//! Once an install from the window found its device, the window says how to
-//! use it ("choose CABLE Output as the microphone") until the user dismisses
-//! it. The state lives in the small `ui-state.toml` next to the config
+//! Once an install from the window found its device, or its setup exited
+//! cleanly but the device needs a restart of Windows, the window says how to
+//! use it ("choose CABLE Output as the microphone") while the device is
+//! there, until the user dismisses it. The state lives in the small `ui-state.toml` next to the config
 //! (`paths::ui_state_file()`), so the note survives a restart (Windows may
 //! need one to finish the install) and a dismissal is remembered. A device
 //! that was there before any install from the window shows no note.
@@ -23,8 +24,8 @@ pub enum NoteState {
     /// No install from the window armed it.
     #[default]
     None,
-    /// An install found its device: the note shows while the device is
-    /// present.
+    /// An install found its device or needs a restart for it: the note
+    /// shows while the device is present.
     Pending,
     /// The user dismissed it.
     Dismissed,
@@ -91,7 +92,8 @@ impl NoteStore {
         self.state == NoteState::Pending && presence == Presence::Present
     }
 
-    /// An install found its device: the note shows from now on.
+    /// An install found its device, or needs a restart for it: the note
+    /// shows whenever the device is there from now on.
     pub fn arm(&mut self) -> Result<()> {
         self.set(NoteState::Pending)
     }
@@ -189,6 +191,30 @@ mod tests {
 
         fs::write(&path, "this is [not toml").unwrap();
         assert_eq!(NoteStore::load(Some(path)).state(), NoteState::None);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_state_for_the_run() {
+        let tmp = TempDir::new("note-unwritable");
+        // A regular file where the directory should be: the write fails.
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "").unwrap();
+        let mut store = NoteStore::load(Some(blocker.join("ui-state.toml")));
+        assert!(store.arm().is_err());
+        assert_eq!(store.state(), NoteState::Pending);
+        assert!(store.shows(Presence::Present));
+    }
+
+    #[test]
+    fn a_malformed_file_is_replaced_by_the_next_write() {
+        let tmp = TempDir::new("note-malformed");
+        let path = tmp.path().join("ui-state.toml");
+        fs::write(&path, "this is [not toml").unwrap();
+        let mut store = NoteStore::load(Some(path.clone()));
+        store.dismiss().unwrap();
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[NOTE_KEY].as_str(), Some("dismissed"));
     }
 
     #[test]

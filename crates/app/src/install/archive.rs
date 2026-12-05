@@ -478,34 +478,16 @@ fn read_bounded(
     Ok(bytes)
 }
 
-/// Whether both readers give the same bytes to their ends.
-fn same_content(a: &mut impl Read, b: &mut impl Read) -> std::io::Result<bool> {
-    let mut left = vec![0u8; 64 * 1024];
-    let mut right = vec![0u8; 64 * 1024];
-    loop {
-        let n = read_full(a, &mut left)?;
-        let m = read_full(b, &mut right)?;
-        if n != m || left[..n] != right[..m] {
-            return Ok(false);
-        }
-        if n < left.len() {
-            return Ok(true);
-        }
-    }
-}
-
-/// Fills `buf` unless the reader ends first; gives the bytes read.
-fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
+/// Whether `file` holds exactly the bytes `packed` gives. The packed entry
+/// was bounded by the extraction; `file` is read at most one byte past it,
+/// so a file something grew is never read whole.
+fn same_content(file: &mut impl Read, packed: &mut impl Read) -> std::io::Result<bool> {
+    let mut expected = Vec::new();
+    packed.read_to_end(&mut expected)?;
+    let mut actual = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    Ok(actual == expected)
 }
 
 #[cfg(test)]
@@ -585,6 +567,25 @@ mod tests {
         let s = setup("archive-reject");
         let error = extract(&s.os, &pack(items), &s.dir, Limits::PACK).unwrap_err();
         pack_error(error)
+    }
+
+    #[test]
+    fn the_comparison_sees_every_byte_and_the_exact_length() {
+        use std::io::Cursor;
+        let same = |file: &[u8], packed: &[u8]| {
+            same_content(&mut Cursor::new(file), &mut Cursor::new(packed)).unwrap()
+        };
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        assert!(same(&[], &[]));
+        assert!(same(&big, &big));
+        let mut changed = big.clone();
+        changed[70_000] ^= 1;
+        assert!(!same(&changed, &big), "a difference past the start");
+        assert!(!same(&big[..big.len() - 1], &big), "a shorter file");
+        let mut longer = big.clone();
+        longer.extend_from_slice(&big[..65_536]);
+        assert!(!same(&longer, &big), "a longer file");
+        assert!(!same(&[0], &[]));
     }
 
     #[test]

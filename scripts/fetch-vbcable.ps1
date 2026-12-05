@@ -90,3 +90,6 @@ try {
 } finally {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
 }
+# An explicit exit sets $LASTEXITCODE for a caller under strict mode
+# (build-windows.ps1), which a script that just ends would leave unset.
+exit 0

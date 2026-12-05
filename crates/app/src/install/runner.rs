@@ -364,6 +364,24 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_is_not_ours_is_never_removed() {
+        let tmp = TempDir::new("runner-taken");
+        let os = FakeOs::new(tmp.path());
+        os.set_dir_taken(true);
+        let steps = steps(&os, &clean_pack(), 1);
+        assert!(
+            matches!(steps.as_slice(), [Step::Failed(reason)] if reason.contains("cannot create")),
+            "{steps:?}"
+        );
+        assert!(os.launches().is_empty());
+        assert!(os.removed().is_empty());
+        let dirs = attempt_dirs_of(&os);
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].join("theirs").exists());
+        assert!(!os.machine_locked());
+    }
+
+    #[test]
     fn a_leftover_in_use_launches_nothing() {
         let tmp = TempDir::new("runner-leftover");
         let os = FakeOs::new(tmp.path());

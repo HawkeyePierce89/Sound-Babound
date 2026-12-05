@@ -22,8 +22,8 @@
 //! what runs elevated is exactly the pinned vendor file, and a signer check
 //! would add nothing.
 //!
-//! Two known limits of the locking (the locking itself is not weakened for
-//! either):
+//! Three known limits of the locking (the locking itself is not weakened for
+//! any of them):
 //!
 //! - Nobody has verified that the vendor's setup can open its companion files
 //!   while we hold them. Our handles share reading only, so a file the setup
@@ -33,6 +33,13 @@
 //! - When the user quits the app during `Installing`, our handles close with
 //!   the process while the elevated setup may still read those files. For the
 //!   rest of that install the files are no longer protected against a swap.
+//! - Only the attempt directory and what is in it are locked; the setup is
+//!   started by path. A process of the same user that made the work root (or
+//!   a folder above it) a junction beforehand could point it elsewhere
+//!   between the check and the launch. That process could as well tamper
+//!   with the app itself (same user, same integrity level), so the locks are
+//!   defense in depth against the same user, and other users cannot write to
+//!   the local app data folder at all.
 
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -261,6 +268,27 @@ mod fetch_script_tests {
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("does not match"));
         assert_eq!(files_in(&dest), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_mismatching_file_already_there_is_refused_and_left_alone() {
+        let tmp = TempDir::new("fetch-existing");
+        let bytes = b"the pinned pack".to_vec();
+        let source = tmp.path().join("source.zip");
+        std::fs::write(&source, &bytes).unwrap();
+        let pin = write_pin(tmp.path(), &bytes);
+        let dest = tmp.path().join("vendor").join("vbcable");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("pack.zip"), b"something else").unwrap();
+
+        let out = fetch(&pin, &dest, &source);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("delete it"));
+        assert_eq!(
+            std::fs::read(dest.join("pack.zip")).unwrap(),
+            b"something else"
+        );
+        assert_eq!(files_in(&dest), ["pack.zip"]);
     }
 
     #[test]

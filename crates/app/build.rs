@@ -70,13 +70,10 @@ fn embed(manifest: &Path, out_dir: &Path, pin: &pin::Pin) -> Result<String, Stri
     match pin::check(bytes.as_deref(), pin) {
         pin::PackCheck::Embedded => {
             let copy = out_dir.join(&pin.file);
-            fs::copy(&source, &copy).map_err(|e| {
-                format!(
-                    "cannot copy {} to {}: {e}",
-                    source.display(),
-                    copy.display()
-                )
-            })?;
+            // The bytes that were checked, not a second read of the file.
+            let verified = bytes.as_deref().unwrap_or_default();
+            fs::write(&copy, verified)
+                .map_err(|e| format!("cannot write {}: {e}", copy.display()))?;
             // The pin allows only plain file names, so `{:?}` is the literal.
             Ok(format!(
                 "Some(&include_bytes!(concat!(env!(\"OUT_DIR\"), \"/\", {:?}))[..])",
