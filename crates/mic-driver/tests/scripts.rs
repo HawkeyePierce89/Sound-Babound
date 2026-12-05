@@ -4,7 +4,9 @@
 //! `restart_and_confirm` (with a fake clock that a stubbed `sleep` advances,
 //! fake `audio_server_pid` and `process_alive` timelines and fake restart
 //! commands), `macos_at_least` (with `sw_vers` stubbed) and the signature
-//! checks `is_ad_hoc` and `has_developer_id` (with `codesign` faked). Nothing
+//! checks `is_ad_hoc` and `has_developer_id` (with `codesign` faked), plus
+//! one run of `scripts/build-driver-macos.sh` (ad hoc) whose artifacts are
+//! checked for the install name, build machine paths and signatures. Nothing
 //! here restarts the audio server or runs the real listing tool.
 
 use std::fs;
@@ -537,5 +539,84 @@ fn signature_checks_match_under_pipefail_with_output_after_the_match() {
                 "{helper} {first}"
             );
         }
+    }
+}
+
+/// Whether `haystack` contains `needle` as bytes.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// `scripts/build-driver-macos.sh` (which only builds and signs, ad hoc here)
+/// in a target directory of its own under Cargo's test temp dir, kept between
+/// runs so only the first one builds from scratch. Checked independently of
+/// the script's own checks: the driver's install name is `@rpath/…` on every
+/// slice, neither artifact contains the checkout or the home directory, and
+/// both signatures verify.
+#[test]
+fn the_driver_build_leaves_no_build_machine_path_and_a_neutral_install_name() {
+    let repo = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("driver-build");
+    let output = Command::new("bash")
+        .arg(repo.join("scripts/build-driver-macos.sh"))
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("SOUND_BABOUND_SIGN_IDENTITY")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the build failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let release = target_dir.join("release");
+    let bundle = release.join("SoundBaboundMic.driver");
+    let driver = bundle.join("Contents/MacOS/SoundBaboundMic");
+    let tool = release.join("sound-babound-mic-list");
+
+    let ids = Command::new("otool")
+        .args(["-arch", "all", "-D"])
+        .arg(&driver)
+        .output()
+        .unwrap();
+    assert!(ids.status.success());
+    let ids = String::from_utf8(ids.stdout).unwrap();
+    let names: Vec<&str> = ids.lines().filter(|line| !line.ends_with(':')).collect();
+    assert!(!names.is_empty(), "{ids}");
+    assert!(
+        names.iter().all(|name| *name == "@rpath/SoundBaboundMic"),
+        "{ids}"
+    );
+
+    let home = std::env::var("HOME").unwrap();
+    let home = home.trim_end_matches('/');
+    let mut prefixes = vec![repo.to_str().unwrap().to_owned(), home.to_owned()];
+    if let Ok(physical) = fs::canonicalize(home) {
+        prefixes.push(physical.to_str().unwrap().to_owned());
+    }
+    for file in [&driver, &tool] {
+        let bytes = fs::read(file).unwrap();
+        for prefix in &prefixes {
+            assert!(
+                !contains_bytes(&bytes, prefix.as_bytes()),
+                "{} contains {prefix}",
+                file.display()
+            );
+        }
+    }
+
+    for artifact in [&bundle, &tool] {
+        let verified = Command::new("codesign")
+            .args(["--verify", "--strict"])
+            .arg(artifact)
+            .status()
+            .unwrap();
+        assert!(verified.success(), "{} does not verify", artifact.display());
     }
 }

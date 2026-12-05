@@ -329,15 +329,15 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 
 ### Task 10: Verify acceptance criteria
 
-- [ ] **Clean-start run.** On macOS, `CARGO_TARGET_DIR=$(mktemp -d) cargo test --workspace` must be the first Cargo operation in that directory. It must load the freshly built cdylib through `tests/bundle.rs`, including the `nm` export check and the SDK loader, with no skip.
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets` (zero warnings)
-- [ ] `cargo test --workspace`
-- [ ] `cargo check --workspace --target x86_64-pc-windows-msvc` (only the documented pack warning)
-- [ ] The driver gates: `RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom` and `RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic`
-- [ ] The Linux cross-check: `cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu` with the stub `PKG_CONFIG` and `PKG_CONFIG_ALLOW_CROSS=1`
-- [ ] The ad hoc driver build in an isolated target directory: `otool -D`, the binary scan of both artifacts, and both signature verifications. Run `bash -n` on every Bash script.
-- [ ] Check that every changed behaviour has a host-run regression test.
+- [x] **Clean-start run.** On macOS, `CARGO_TARGET_DIR=$(mktemp -d) cargo test --workspace` must be the first Cargo operation in that directory. It must load the freshly built cdylib through `tests/bundle.rs`, including the `nm` export check and the SDK loader, with no skip.
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy --workspace --all-targets` (zero warnings)
+- [x] `cargo test --workspace`
+- [x] `cargo check --workspace --target x86_64-pc-windows-msvc` (only the documented pack warning)
+- [x] The driver gates: `RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom` and `RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic`
+- [x] The Linux cross-check: `cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu` with the stub `PKG_CONFIG` and `PKG_CONFIG_ALLOW_CROSS=1`
+- [x] The ad hoc driver build in an isolated target directory: `otool -D`, the binary scan of both artifacts, and both signature verifications. Run `bash -n` on every Bash script.
+- [x] Check that every changed behaviour has a host-run regression test. The driver build script had none, so `tests/scripts.rs` now runs `scripts/build-driver-macos.sh` (ad hoc, in a target dir under `CARGO_TARGET_TMPDIR`) and checks the install name, both artifacts for the checkout and home paths, and both signatures on its own. The Windows OS calls and `build-windows.ps1` stay type-checked or reviewed only (Post-Completion).
 
 ### Task 11: Update documentation
 
