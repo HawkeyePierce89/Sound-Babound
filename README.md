@@ -62,7 +62,7 @@ On macOS the hotkeys use the Carbon hotkey API, so no Accessibility permission i
 
 The tray menu has, from top to bottom:
 
-- one item per configured sound, which plays it;
+- one item per sound, which plays it: the built-in sounds first, Rimshot first, whether or not the config lists them, then every other configured sound in file order. A sound that cannot play (an unknown `builtin:` name, or a file that is missing or cannot be decoded) is listed greyed out;
 - the virtual mic status line (greyed out, for reading only, see [Tray status](#tray-status));
 - "Mic to call: on" or "Mic to call: off", which turns the virtual microphone on or off and saves the choice to the config file;
 - "Stop all", "Settings…" (see [Settings window](#settings-window)), "Reload config", "Open config folder" and "Quit".
@@ -196,7 +196,7 @@ Path forms:
 - Absolute paths are used as they are.
 - Relative paths are resolved against the folder that contains `config.toml`.
 
-All sounds are decoded into memory when the config is loaded. A file that cannot be decoded is logged and left out of the menu. Gains outside [0, 4] are clamped, with a warning in the log.
+All sounds are decoded into memory when the config is loaded. A file that is missing or cannot be decoded, and an unknown `builtin:` name, are logged; the sound stays in the menu, greyed out. An unknown `builtin:` name never takes its hotkey, so a later sound can use it; a missing or undecodable file keeps its hotkey (a later sound with the same hotkey gets none), but the hotkey is not registered while the sound cannot play. When two entries name the same built-in sound, the first one sets its hotkey and gain, and the second is listed again under its own name. Gains outside [0, 4] are clamped, with a warning in the log.
 
 ## Virtual microphone
 

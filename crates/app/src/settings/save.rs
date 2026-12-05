@@ -562,10 +562,10 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         let added = resolved.sounds.last().unwrap();
         assert_eq!(added.name, "Demo chime");
-        assert_eq!(added.hotkey, None);
+        assert_eq!(added.hotkey, crate::config::HotkeyOutcome::None);
         assert!(matches!(
             added.source,
-            SoundSource::Builtin(entry) if entry.name == "demo"
+            Ok(SoundSource::Builtin(entry)) if entry.name == "demo"
         ));
     }
 

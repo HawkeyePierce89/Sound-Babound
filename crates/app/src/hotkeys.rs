@@ -6,7 +6,10 @@ use std::str::FromStr;
 
 use global_hotkey::hotkey::HotKey;
 
-use crate::config::{MicConfig, RawConfig, RawMic, ResolvedConfig, ResolvedSound, SoundSource};
+use crate::config::{
+    HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic, ResolvedConfig, ResolvedSound,
+    SoundSource,
+};
 use crate::platform;
 
 /// Lowest accepted gain (per-sound and master).
@@ -66,9 +69,10 @@ fn clamp_gain(value: f32, what: &str, warnings: &mut Vec<String>) -> f32 {
     clamped
 }
 
-/// Tracks hotkeys already taken, keyed by the hotkey's id.
+/// Tracks hotkeys already taken, keyed by the hotkey's id, with the owner's
+/// description (for warnings) and identity.
 struct HotkeyRegistry {
-    taken: HashMap<u32, String>,
+    taken: HashMap<u32, (String, HotkeyOwner)>,
 }
 
 impl HotkeyRegistry {
@@ -77,25 +81,31 @@ impl HotkeyRegistry {
     fn claim(
         &mut self,
         spec: Option<&str>,
-        owner: &str,
+        owner: (&str, HotkeyOwner),
         warnings: &mut Vec<String>,
-    ) -> Option<HotKey> {
-        let spec = hotkey_spec(spec)?;
+    ) -> HotkeyOutcome {
+        let (described, identity) = owner;
+        let Some(spec) = hotkey_spec(spec) else {
+            return HotkeyOutcome::None;
+        };
         let hotkey = match parse_hotkey(spec) {
             Ok(hotkey) => hotkey,
             Err(err) => {
-                warnings.push(format!("{owner}: {err}; hotkey skipped"));
-                return None;
+                warnings.push(format!("{described}: {err}; hotkey skipped"));
+                return HotkeyOutcome::Invalid;
             }
         };
-        if let Some(first) = self.taken.get(&hotkey.id()) {
+        if let Some((first, first_owner)) = self.taken.get(&hotkey.id()) {
             warnings.push(format!(
-                "{owner}: hotkey {spec:?} is already used by {first}; hotkey skipped"
+                "{described}: hotkey {spec:?} is already used by {first}; hotkey skipped"
             ));
-            return None;
+            return HotkeyOutcome::Duplicate {
+                owner: *first_owner,
+            };
         }
-        self.taken.insert(hotkey.id(), owner.to_string());
-        Some(hotkey)
+        self.taken
+            .insert(hotkey.id(), (described.to_string(), identity));
+        HotkeyOutcome::Claimed(hotkey)
     }
 }
 
@@ -127,11 +137,15 @@ pub fn resolve_mic(raw: &RawMic, warnings: &mut Vec<String>) -> MicConfig {
 
 /// Validates a raw config.
 ///
+/// - Every `[[sound]]` entry is kept, in file order. An entry whose path
+///   cannot be resolved stays as an unplayable entry with its reason (and a
+///   warning) and never claims a hotkey.
 /// - Hotkeys that fail to parse, and every repeat of a hotkey already taken
-///   (stop-all first, then sounds in file order), are skipped with a
-///   warning; the sound itself stays in the list so the tray can play it.
+///   (stop-all first, then the other entries in file order), are skipped
+///   with a warning; the sound itself stays in the list so the tray can
+///   play it. Each entry records its outcome ([`HotkeyOutcome`]). An entry
+///   that resolves but later fails to decode keeps its claim.
 /// - Gains (per-sound and master) are clamped to [`MIN_GAIN`, `MAX_GAIN`].
-/// - Entries whose path cannot be resolved are dropped with a warning.
 /// - The `[mic]` table is validated by [`resolve_mic`].
 pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<String>) {
     let mut warnings = Vec::new();
@@ -140,25 +154,32 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
     };
 
     let master_gain = clamp_gain(raw.master_gain, "master_gain", &mut warnings);
-    let stop_all_hotkey = registry.claim(
-        raw.stop_all_hotkey.as_deref(),
-        "stop_all_hotkey",
-        &mut warnings,
-    );
+    let stop_all_hotkey = registry
+        .claim(
+            raw.stop_all_hotkey.as_deref(),
+            ("stop_all_hotkey", HotkeyOwner::StopAll),
+            &mut warnings,
+        )
+        .claimed();
 
     let mut sounds = Vec::with_capacity(raw.sounds.len());
     for (index, entry) in raw.sounds.iter().enumerate() {
         let owner = format!("sound #{} {:?}", index + 1, entry.name);
-        let source = match SoundSource::resolve(&entry.path, config_dir) {
-            Ok(source) => source,
+        let source = SoundSource::resolve(&entry.path, config_dir);
+        let hotkey = match &source {
+            Ok(_) => registry.claim(
+                entry.hotkey.as_deref(),
+                (&owner, HotkeyOwner::Sound(index)),
+                &mut warnings,
+            ),
             Err(err) => {
-                warnings.push(format!("{owner}: {err}; entry skipped"));
-                continue;
+                warnings.push(format!("{owner}: {err}; the sound cannot play"));
+                HotkeyOutcome::None
             }
         };
-        let hotkey = registry.claim(entry.hotkey.as_deref(), &owner, &mut warnings);
         let gain = clamp_gain(entry.gain, &format!("{owner} gain"), &mut warnings);
         sounds.push(ResolvedSound {
+            index,
             name: entry.name.clone(),
             source,
             hotkey,
@@ -186,6 +207,10 @@ mod tests {
 
     use super::*;
     use crate::config::{self, DEFAULT_CONFIG, DEMO, RawSound};
+
+    fn claimed(spec: &str) -> HotkeyOutcome {
+        HotkeyOutcome::Claimed(parse_hotkey(spec).unwrap())
+    }
 
     fn sound(name: &str, path: &str, hotkey: Option<&str>, gain: f32) -> RawSound {
         RawSound {
@@ -312,7 +337,7 @@ mod tests {
         assert_eq!(resolved.sounds.len(), config::BUILTIN_SOUNDS.len() - 1);
         assert_eq!(resolved.sounds[0].name, "Rimshot");
         assert_eq!(
-            resolved.sounds[0].hotkey,
+            resolved.sounds[0].hotkey.claimed(),
             Some(HotKey::new(
                 Some(cmd_or_ctrl() | Modifiers::SHIFT),
                 Code::Digit1
@@ -321,8 +346,11 @@ mod tests {
         assert!(
             resolved.sounds[1..]
                 .iter()
-                .all(|sound| sound.hotkey.is_none())
+                .all(|sound| sound.hotkey == HotkeyOutcome::None)
         );
+        assert!(resolved.sounds.iter().all(|sound| sound.source.is_ok()));
+        let indices: Vec<usize> = resolved.sounds.iter().map(|sound| sound.index).collect();
+        assert_eq!(indices, (0..resolved.sounds.len()).collect::<Vec<_>>());
         assert_eq!(resolved.mic, MicConfig::default());
         assert!(resolved.minimize_to_tray);
     }
@@ -340,7 +368,7 @@ mod tests {
         assert!(warnings[1].contains("Ctrl+Banana"));
         assert_eq!(resolved.stop_all_hotkey, None);
         assert_eq!(resolved.sounds.len(), 1);
-        assert_eq!(resolved.sounds[0].hotkey, None);
+        assert_eq!(resolved.sounds[0].hotkey, HotkeyOutcome::Invalid);
     }
 
     #[test]
@@ -361,8 +389,22 @@ mod tests {
         assert!(warnings[0].contains("\"b\"") && warnings[0].contains("\"a\""));
         assert!(warnings[1].contains("\"c\"") && warnings[1].contains("stop_all_hotkey"));
         assert!(warnings[2].contains("\"d\""));
-        let hotkeys: Vec<_> = resolved.sounds.iter().map(|s| s.hotkey.is_some()).collect();
-        assert_eq!(hotkeys, [true, false, false, false]);
+        let hotkeys: Vec<_> = resolved.sounds.iter().map(|s| s.hotkey).collect();
+        assert_eq!(
+            hotkeys,
+            [
+                claimed("Ctrl+Shift+1"),
+                HotkeyOutcome::Duplicate {
+                    owner: HotkeyOwner::Sound(0)
+                },
+                HotkeyOutcome::Duplicate {
+                    owner: HotkeyOwner::StopAll
+                },
+                HotkeyOutcome::Duplicate {
+                    owner: HotkeyOwner::Sound(0)
+                },
+            ]
+        );
         assert!(resolved.stop_all_hotkey.is_some());
     }
 
@@ -379,7 +421,12 @@ mod tests {
         let (resolved, warnings) = resolve(&raw, Path::new("/cfg"));
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(resolved.stop_all_hotkey, None);
-        assert!(resolved.sounds.iter().all(|s| s.hotkey.is_none()));
+        assert!(
+            resolved
+                .sounds
+                .iter()
+                .all(|s| s.hotkey == HotkeyOutcome::None)
+        );
     }
 
     #[test]
@@ -402,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn unresolvable_path_drops_the_entry_without_claiming_its_hotkey() {
+    fn an_unresolvable_path_is_kept_unplayable_without_claiming_its_hotkey() {
         let raw = RawConfig {
             sounds: vec![
                 sound("bad", "builtin:nope", Some("Ctrl+1"), 1.0),
@@ -414,14 +461,49 @@ mod tests {
         let (resolved, warnings) = resolve(&raw, dir);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("builtin:nope"));
-        assert_eq!(resolved.sounds.len(), 1);
-        assert_eq!(resolved.sounds[0].name, "good");
+        assert_eq!(resolved.sounds.len(), 2);
+        let bad = &resolved.sounds[0];
+        assert_eq!((bad.index, bad.name.as_str()), (0, "bad"));
+        assert!(bad.source.as_ref().unwrap_err().contains("builtin:nope"));
+        assert_eq!(bad.hotkey, HotkeyOutcome::None);
+        let good = &resolved.sounds[1];
+        assert_eq!((good.index, good.name.as_str()), (1, "good"));
+        assert_eq!(good.source, Ok(SoundSource::File(dir.join("a.wav"))));
+        // The unplayable entry did not claim its hotkey.
+        assert_eq!(good.hotkey, claimed("Ctrl+1"));
+    }
+
+    #[test]
+    fn an_entry_that_resolves_keeps_its_claim_even_if_it_cannot_decode() {
+        // Resolution never decodes: a missing or undecodable file resolves,
+        // so it keeps its claim and a later entry is a duplicate.
+        let raw = RawConfig {
+            stop_all_hotkey: Some("Ctrl+0".into()),
+            sounds: vec![
+                sound("junk", "junk.wav", Some("Ctrl+2"), 1.0),
+                sound("unknown", "builtin:nope", Some("Ctrl+3"), 1.0),
+                sound("later", DEMO.path, Some("Ctrl+2"), 1.0),
+                sound("free", DEMO.path, Some("Ctrl+3"), 1.0),
+            ],
+            ..RawConfig::default()
+        };
+        let (resolved, _) = resolve(&raw, Path::new("/cfg"));
+        let hotkeys: Vec<_> = resolved.sounds.iter().map(|s| s.hotkey).collect();
         assert_eq!(
-            resolved.sounds[0].source,
-            SoundSource::File(dir.join("a.wav"))
+            hotkeys,
+            [
+                claimed("Ctrl+2"),
+                HotkeyOutcome::None,
+                HotkeyOutcome::Duplicate {
+                    owner: HotkeyOwner::Sound(0)
+                },
+                claimed("Ctrl+3"),
+            ]
         );
-        // The dropped entry did not claim its hotkey.
-        assert!(resolved.sounds[0].hotkey.is_some());
+        assert_eq!(
+            resolved.stop_all_hotkey,
+            Some(parse_hotkey("Ctrl+0").unwrap())
+        );
     }
 
     #[test]
@@ -442,9 +524,9 @@ mod tests {
         assert_eq!(
             sources,
             [
-                SoundSource::Builtin(DEMO),
-                SoundSource::File(abs),
-                SoundSource::File(dir.join("sounds/rel.wav")),
+                Ok(SoundSource::Builtin(DEMO)),
+                Ok(SoundSource::File(abs)),
+                Ok(SoundSource::File(dir.join("sounds/rel.wav"))),
             ]
         );
     }

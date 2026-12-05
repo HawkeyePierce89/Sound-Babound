@@ -11,6 +11,7 @@ mod paths;
 mod platform;
 mod settings;
 mod settings_process;
+mod sound_list;
 #[cfg(test)]
 mod test_support;
 mod tray_app;

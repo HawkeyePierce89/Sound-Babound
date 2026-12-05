@@ -52,6 +52,12 @@ impl PartialEq for BuiltinSound {
 
 impl Eq for BuiltinSound {}
 
+impl std::hash::Hash for BuiltinSound {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
 macro_rules! builtin_sound {
     ($name:literal, $label:literal, $file:expr) => {
         BuiltinSound {
@@ -92,6 +98,12 @@ pub static DEMO: &BuiltinSound = &BUILTIN_SOUNDS[0];
 
 /// Rimshot, the sound the headless `play` plays without an argument.
 pub static DEFAULT_SOUND: &BuiltinSound = &BUILTIN_SOUNDS[1];
+
+/// The built-in sounds the main list always shows, in display order: every
+/// registry entry except the demo chime.
+pub fn listed_builtins() -> &'static [BuiltinSound] {
+    BUILTIN_SOUNDS.get(1..).unwrap_or_default()
+}
 
 /// Looks a built-in sound up by name (the part after `builtin:`), ignoring case.
 pub fn builtin(name: &str) -> Option<&'static BuiltinSound> {
@@ -306,7 +318,7 @@ pub fn load(path: &Path) -> Result<RawConfig> {
 }
 
 /// Where a sound's audio comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SoundSource {
     /// A sound embedded in the app.
     Builtin(&'static BuiltinSound),
@@ -356,13 +368,53 @@ impl SoundSource {
     }
 }
 
-/// A validated sound entry.
+/// Who holds a hotkey another entry also asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyOwner {
+    /// `stop_all_hotkey`.
+    StopAll,
+    /// The `[[sound]]` entry at this index of the file.
+    Sound(usize),
+}
+
+/// What became of a sound entry's hotkey during validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyOutcome {
+    /// No hotkey (missing or blank), or the entry's path does not resolve,
+    /// so it claims none.
+    None,
+    /// The entry holds this hotkey.
+    Claimed(HotKey),
+    /// The hotkey text does not parse.
+    Invalid,
+    /// An earlier owner already holds the same hotkey.
+    Duplicate {
+        #[allow(dead_code)] // wired in task 12
+        owner: HotkeyOwner,
+    },
+}
+
+impl HotkeyOutcome {
+    /// The hotkey this entry holds, if it claimed one.
+    pub fn claimed(self) -> Option<HotKey> {
+        match self {
+            HotkeyOutcome::Claimed(hotkey) => Some(hotkey),
+            _ => None,
+        }
+    }
+}
+
+/// A validated sound entry. Every `[[sound]]` entry of the file has one, in
+/// file order, including those whose path does not resolve.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSound {
+    /// The entry's index in the file's `[[sound]]` array.
+    pub index: usize,
     pub name: String,
-    pub source: SoundSource,
-    /// `None` when the entry has no hotkey or its hotkey was skipped.
-    pub hotkey: Option<HotKey>,
+    /// `Err(reason)` when the path does not resolve (an unknown built-in or
+    /// an empty path); such an entry is listed but cannot play.
+    pub source: Result<SoundSource, String>,
+    pub hotkey: HotkeyOutcome,
     /// Clamped to [`crate::hotkeys::MIN_GAIN`, `crate::hotkeys::MAX_GAIN`].
     pub gain: f32,
 }

@@ -90,28 +90,28 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 - Modify: `crates/app/src/hotkeys.rs`, `crates/app/src/actions.rs`, `crates/app/src/config.rs`, `crates/app/src/main.rs` (declare the module)
 - Adapt (old tray): `crates/app/src/tray_app.rs`: build the sound menu from the sound list in display order with `sound-<id>` ids, map hotkey events to `SoundId`, show unplayable entries disabled, keep its existing tests passing on the new types. The old dialog does not use any API this task changes and is left as is.
 
-- [ ] Change `hotkeys::resolve` to keep every entry in file order. An entry whose path does not resolve becomes an unplayable entry with its reason and never claims a hotkey. The other entries keep today's precedence: Stop all claims first, then the rest in file order, and an entry that resolves but fails to decode keeps its claim. Each entry records its hotkey outcome: claimed, invalid, or a duplicate of an owner.
-- [ ] Pure `SoundList::compose(raw, resolved)` (display order):
+- [x] Change `hotkeys::resolve` to keep every entry in file order. An entry whose path does not resolve becomes an unplayable entry with its reason and never claims a hotkey. The other entries keep today's precedence: Stop all claims first, then the rest in file order, and an entry that resolves but fails to decode keeps its claim. Each entry records its hotkey outcome: claimed, invalid, or a duplicate of an owner.
+- [x] Pure `SoundList::compose(raw, resolved)` (display order):
   - one canonical row per non-demo built-in, in registry order. The first configured entry that resolves to it supplies the hotkey and gain and its file index; a built-in with no entry has none.
   - then every other entry in file order: `builtin:demo` entries, later duplicates of a built-in, user files and unresolvable entries.
   - Canonical rows show the built-in's label and cannot be removed. Other rows keep their stored names.
-- [ ] Add `SoundId(u64)` from a counter in the board.
+- [x] Add `SoundId(u64)` from a counter in the board.
   - An edit that adds or removes no entry keeps every id.
   - A removal keeps the ids of the remaining rows and retires the removed one.
   - An added entry gets a new id.
   - A reload allocates fresh ids.
-- [ ] Rework `ActionMap` and `Soundboard`:
+- [x] Rework `ActionMap` and `Soundboard`:
   - `Action::Play(SoundId)`; menu ids `sound-<id>`; the hotkey map to `SoundId`.
   - Unplayable rows are listed with their reason (unknown built-in, missing or undecodable file) and are never dropped.
   - Decoded sounds come from a `DecodeCache` keyed by the resolved source. A rebuild for a metadata edit decodes only new sources; a reload clears the cache.
-- [ ] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): the row fields only the window reads (`removable`, the hotkey outcome's duplicate owner) and the id-preserving rebuild entry points for an add and a removal.
-- [ ] Tests:
+- [x] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): the row fields only the window reads (`removable`, the hotkey outcome's duplicate owner) and the id-preserving rebuild entry points for an add and a removal. In the code: `SoundRow::removable`, the `owner` field of `HotkeyOutcome::Duplicate`, `ListChange`, `SoundList::recompose` and `Soundboard::rebuild` (one entry point for a metadata edit, an add and a removal; the controller of task 5 calls it). `SoundList::compose` takes `(resolved, ids)`: every `ResolvedSound` carries its file index, so the raw config is not needed.
+- [x] Tests:
   - list composition for: no file; the new template; a file with only the old demo entry (thirteen rows, bytes unchanged); a renamed demo entry; two differently named and differently gained entries for one built-in, matched case-insensitively; an unknown `builtin:` name; a missing file;
   - hotkey precedence: an unknown `builtin:` entry and an undecodable file, each sharing a hotkey with a later playable row;
   - id stability across a metadata edit, a removal and a reload;
   - the decode cache is not re-run for a metadata rebuild;
   - the adapted `tray_app.rs` tests (menu ids and order from the list).
-- [ ] Run the project test suite. It must pass before task 4.
+- [x] Run the project test suite. It must pass before task 4.
 
 ### Task 4: One typed edit path, and removal of the old dialog
 

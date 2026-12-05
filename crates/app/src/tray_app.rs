@@ -203,13 +203,8 @@ fn build_menu(map: &ActionMap, mic_label: &str) -> Result<(Menu, MicItems)> {
     if map.sound_items().is_empty() {
         menu.append(&MenuItem::new("No sounds configured", false, None))?;
     }
-    for item in map.sound_items() {
-        menu.append(&MenuItem::with_id(
-            item.menu_id.as_str(),
-            &item.label,
-            true,
-            None,
-        ))?;
+    for (id, label, enabled) in sound_entries(map) {
+        menu.append(&MenuItem::with_id(id, label, enabled, None))?;
     }
     menu.append(&PredefinedMenuItem::separator())?;
     let mic = MicItems {
@@ -235,6 +230,21 @@ fn build_menu(map: &ActionMap, mic_label: &str) -> Result<(Menu, MicItems)> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&MenuItem::with_id(MENU_QUIT, "Quit", true, None))?;
     Ok((menu, mic))
+}
+
+/// The sound items of the menu, in display order: `(menu id, label,
+/// enabled)`. A sound that cannot play is listed disabled. Pure.
+fn sound_entries(map: &ActionMap) -> Vec<(&str, &str, bool)> {
+    map.sound_items()
+        .iter()
+        .map(|item| {
+            (
+                item.menu_id.as_str(),
+                item.label.as_str(),
+                item.unplayable.is_none(),
+            )
+        })
+        .collect()
 }
 
 /// What [`Hotkeys`] needs from the OS hotkey manager. A recording fake
@@ -431,9 +441,9 @@ impl TrayApp {
     fn dispatch(&mut self, action: Action, control_flow: &mut ControlFlow) {
         tracing::debug!(?action, "action");
         match action {
-            Action::Play(index) => {
+            Action::Play(id) => {
                 if let Some(audio) = &self.audio {
-                    self.board.play(index, audio);
+                    self.board.play(id, audio);
                 }
             }
             Action::StopAll => {
@@ -474,7 +484,7 @@ impl TrayApp {
         let capture = |mic: &_| capture_gate.capture(platform::microphone_access(), mic);
         // `apply_config` inside `reload` diffs the mic settings: the monitor
         // keeps playing, and the mic path restarts only if its device changed.
-        let result = actions::reload(audio, &path, capture, |board| {
+        let result = actions::reload(audio, &self.board, &path, capture, |board| {
             let (menu, mic_items) = build_menu(board.map(), mic_label)?;
             hotkeys.replace(board.map().hotkeys());
             if let Some(tray) = tray {
@@ -896,5 +906,40 @@ mod tests {
         assert!(hotkeys.registered.is_empty());
         hotkeys.replace(&[key(Code::Digit2)]);
         assert!(hotkeys.registered.is_empty());
+    }
+
+    #[test]
+    fn the_menu_lists_the_sound_list_by_id_with_unplayable_sounds_disabled() {
+        let raw = crate::config::parse(
+            "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n\
+             [[sound]]\nname = \"Bell\"\npath = \"builtin:bell\"\nhotkey = \"Shift+1\"\n\
+             [[sound]]\nname = \"Chime\"\npath = \"builtin:demo\"\n",
+        )
+        .unwrap();
+        let board = Soundboard::load(&raw, std::path::Path::new("/cfg"));
+        let map = board.map();
+        let entries = sound_entries(map);
+        let labels: Vec<&str> = entries.iter().map(|(_, label, _)| *label).collect();
+        let mut expected: Vec<&str> = crate::config::listed_builtins()
+            .iter()
+            .map(|builtin| builtin.label)
+            .collect();
+        expected.extend(["Gone", "Chime"]);
+        assert_eq!(labels, expected);
+        for ((id, _, enabled), item) in entries.iter().zip(map.sound_items()) {
+            assert_eq!(*id, format!("sound-{}", item.id));
+            assert_eq!(map.for_menu_id(id), Some(Action::Play(item.id)));
+            assert_eq!(*enabled, item.label != "Gone", "{}", item.label);
+        }
+        // The canonical Bell row holds the entry's hotkey.
+        let bell = map
+            .sound_items()
+            .iter()
+            .find(|item| item.label == "Bell")
+            .unwrap();
+        assert_eq!(
+            map.for_hotkey(key(Code::Digit1).id()),
+            Some(Action::Play(bell.id))
+        );
     }
 }

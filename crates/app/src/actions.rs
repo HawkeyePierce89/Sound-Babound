@@ -14,13 +14,14 @@ use global_hotkey::hotkey::HotKey;
 
 use crate::config::{self, DEFAULT_CONFIG, MicConfig, RawConfig, ResolvedConfig};
 use crate::platform::MicrophoneAccess;
+use crate::sound_list::{self, DecodeCache, IdCounter, SoundId, SoundList};
 use crate::{hotkeys, platform};
 
 /// Something the tray can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Play the sound at this index of the [`ActionMap`]'s sound list.
-    Play(usize),
+    /// Play this sound of the board's list.
+    Play(SoundId),
     StopAll,
     /// Turn the virtual mic on or off, and save that to the config.
     ToggleMic,
@@ -44,16 +45,40 @@ pub const MENU_OPEN_CONFIG: &str = "open-config";
 /// Menu id of the "Quit" item.
 pub const MENU_QUIT: &str = "quit";
 
-/// Menu id of the sound at `index`.
-pub fn sound_menu_id(index: usize) -> String {
-    format!("sound-{index}")
+/// Menu id of the sound `id`.
+pub fn sound_menu_id(id: SoundId) -> String {
+    format!("sound-{id}")
 }
 
 /// A sound as listed in the tray menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoundItem {
+    pub id: SoundId,
     pub menu_id: String,
     pub label: String,
+    /// The hotkey to register for it: the one it claimed, and only if it can
+    /// play.
+    pub hotkey: Option<HotKey>,
+    /// Why it cannot play (an unknown built-in, or a missing or undecodable
+    /// file); `None` if it can.
+    pub unplayable: Option<String>,
+}
+
+impl SoundItem {
+    pub fn new(
+        id: SoundId,
+        label: &str,
+        hotkey: Option<HotKey>,
+        unplayable: Option<String>,
+    ) -> SoundItem {
+        SoundItem {
+            id,
+            menu_id: sound_menu_id(id),
+            label: label.to_owned(),
+            hotkey,
+            unplayable,
+        }
+    }
 }
 
 /// Maps menu item ids and hotkey ids to actions for one config.
@@ -68,24 +93,19 @@ pub struct ActionMap {
 }
 
 impl ActionMap {
-    /// Builds the map. Sound `i` of `config` becomes [`Action::Play`]`(i)`.
+    /// Builds the map from `config`'s gain, mic and stop-all hotkey and
+    /// the sounds in display order. Item `id` becomes [`Action::Play`]`(id)`.
     /// Every sound gets a menu item, including those whose hotkey was
-    /// skipped during validation.
-    pub fn new(config: &ResolvedConfig) -> ActionMap {
+    /// skipped during validation and those that cannot play.
+    pub fn new(config: &ResolvedConfig, sound_items: Vec<SoundItem>) -> ActionMap {
         let mut menu = HashMap::new();
         let mut hotkeys = HashMap::new();
         let mut hotkey_list = Vec::new();
-        let mut sound_items = Vec::with_capacity(config.sounds.len());
 
-        for (index, sound) in config.sounds.iter().enumerate() {
-            let menu_id = sound_menu_id(index);
-            menu.insert(menu_id.clone(), Action::Play(index));
-            sound_items.push(SoundItem {
-                menu_id,
-                label: sound.name.clone(),
-            });
-            if let Some(hotkey) = sound.hotkey {
-                hotkeys.insert(hotkey.id(), Action::Play(index));
+        for item in &sound_items {
+            menu.insert(item.menu_id.clone(), Action::Play(item.id));
+            if let Some(hotkey) = item.hotkey {
+                hotkeys.insert(hotkey.id(), Action::Play(item.id));
                 hotkey_list.push(hotkey);
             }
         }
@@ -124,7 +144,7 @@ impl ActionMap {
         self.hotkeys.get(&id).copied()
     }
 
-    /// The sounds in menu order.
+    /// The sounds in display order.
     pub fn sound_items(&self) -> &[SoundItem] {
         &self.sound_items
     }
@@ -373,48 +393,113 @@ struct LoadedSound {
     gain: f32,
 }
 
-/// The decoded sounds of one config and its [`ActionMap`].
-#[derive(Debug, Clone)]
+/// The sound list of one config, its decoded sounds and its [`ActionMap`].
+#[derive(Debug)]
 pub struct Soundboard {
     map: ActionMap,
-    sounds: Vec<LoadedSound>,
+    list: SoundList,
+    /// Every row's sound, or why it cannot play.
+    sounds: HashMap<SoundId, Result<LoadedSound, String>>,
+    ids: IdCounter,
+    cache: DecodeCache,
 }
 
 impl Soundboard {
-    /// Decodes every sound of `config` synchronously. An entry that fails to
-    /// decode is logged and dropped, so indices in the resulting map only
-    /// refer to playable sounds.
-    pub fn load(mut config: ResolvedConfig) -> Soundboard {
-        let mut sounds = Vec::with_capacity(config.sounds.len());
-        config.sounds.retain(|entry| match entry.source.load() {
-            Ok(sound) => {
-                tracing::debug!(name = %entry.name, frames = sound.frames(), "sound decoded");
-                sounds.push(LoadedSound {
+    /// Builds the board of `resolved` with fresh ids from `ids`, decoding
+    /// its sources synchronously (each once, through `cache`). A row that
+    /// does not resolve or fails to decode stays listed with its reason.
+    fn new(resolved: &ResolvedConfig, mut ids: IdCounter, cache: DecodeCache) -> Soundboard {
+        let list = SoundList::compose(resolved, &mut ids);
+        Soundboard::assemble(resolved, list, ids, cache)
+    }
+
+    fn assemble(
+        resolved: &ResolvedConfig,
+        list: SoundList,
+        ids: IdCounter,
+        mut cache: DecodeCache,
+    ) -> Soundboard {
+        let mut sounds = HashMap::with_capacity(list.rows().len());
+        let mut items = Vec::with_capacity(list.rows().len());
+        for row in list.rows() {
+            let loaded = match &row.source {
+                Ok(source) => cache.get(source, &row.name).map(|sound| LoadedSound {
                     sound,
-                    gain: entry.gain,
-                });
-                true
-            }
-            Err(err) => {
-                tracing::warn!(name = %entry.name, "{err}; sound skipped");
-                false
-            }
-        });
-        Soundboard {
-            map: ActionMap::new(&config),
-            sounds,
+                    gain: row.gain,
+                }),
+                Err(reason) => Err(reason.clone()),
+            };
+            // An unplayable row keeps its claim but registers nothing, so
+            // its hotkey stays free for other apps.
+            let hotkey = row.hotkey.claimed().filter(|_| loaded.is_ok());
+            items.push(SoundItem::new(
+                row.id,
+                &row.name,
+                hotkey,
+                loaded.as_ref().err().cloned(),
+            ));
+            sounds.insert(row.id, loaded);
         }
+        cache.retain_used(&list);
+        Soundboard {
+            map: ActionMap::new(resolved, items),
+            list,
+            sounds,
+            ids,
+            cache,
+        }
+    }
+
+    /// The board of `raw`, a config living in `config_dir`, with ids from 0
+    /// and an empty decode cache. Logs the validation warnings.
+    pub fn load(raw: &RawConfig, config_dir: &Path) -> Soundboard {
+        Soundboard::new(
+            &resolve_logged(raw, config_dir),
+            IdCounter::default(),
+            DecodeCache::default(),
+        )
+    }
+
+    /// The board of a reloaded config: fresh ids that never repeat one of
+    /// this board's, and an empty decode cache, so changed files are read
+    /// again.
+    pub fn reloaded(&self, raw: &RawConfig, config_dir: &Path) -> Soundboard {
+        Soundboard::new(
+            &resolve_logged(raw, config_dir),
+            self.ids.continued(),
+            DecodeCache::default(),
+        )
+    }
+
+    /// Rebuilds the board for `raw` after an edit that changed the entries
+    /// by `change`: every row still there keeps its id, and only sources
+    /// this board has not decoded are decoded.
+    #[allow(dead_code)] // wired in task 12
+    pub fn rebuild(&mut self, raw: &RawConfig, config_dir: &Path, change: sound_list::ListChange) {
+        let resolved = resolve_logged(raw, config_dir);
+        let mut ids = std::mem::take(&mut self.ids);
+        let list = self.list.recompose(&resolved, change, &mut ids);
+        let cache = std::mem::take(&mut self.cache);
+        *self = Soundboard::assemble(&resolved, list, ids, cache);
     }
 
     pub fn map(&self) -> &ActionMap {
         &self.map
     }
 
-    /// Plays sound `index` at its gain. Unknown indices are ignored.
-    pub fn play(&self, index: usize, control: &impl AudioControl) {
-        let Some(entry) = self.sounds.get(index) else {
-            tracing::warn!(index, "no sound at this index");
-            return;
+    /// Plays sound `id` at its gain. An unknown id or an unplayable sound is
+    /// logged and ignored.
+    pub fn play(&self, id: SoundId, control: &impl AudioControl) {
+        let entry = match self.sounds.get(&id) {
+            Some(Ok(entry)) => entry,
+            Some(Err(reason)) => {
+                tracing::warn!(%id, "{reason}; the sound cannot play");
+                return;
+            }
+            None => {
+                tracing::warn!(%id, "no such sound");
+                return;
+            }
         };
         if !control.play(&entry.sound, entry.gain) {
             tracing::warn!(
@@ -425,19 +510,19 @@ impl Soundboard {
     }
 }
 
-/// Validates `raw` as a config living in `config_dir`, logs the warnings
-/// and decodes the sounds.
-fn board_from_raw(raw: &RawConfig, config_dir: &Path) -> Soundboard {
+/// Validates `raw` as a config living in `config_dir` and logs the
+/// warnings.
+fn resolve_logged(raw: &RawConfig, config_dir: &Path) -> ResolvedConfig {
     let (resolved, warnings) = hotkeys::resolve(raw, config_dir);
     for warning in &warnings {
         tracing::warn!("{warning}");
     }
-    Soundboard::load(resolved)
+    resolved
 }
 
 /// Parses `text` and builds its board, see [`board_from_raw`].
 fn board_from_text(text: &str, config_dir: &Path) -> Result<Soundboard> {
-    Ok(board_from_raw(&config::parse(text)?, config_dir))
+    Ok(Soundboard::load(&config::parse(text)?, config_dir))
 }
 
 fn config_dir_of(path: &Path) -> &Path {
@@ -445,9 +530,10 @@ fn config_dir_of(path: &Path) -> &Path {
 }
 
 /// Reads, validates and decodes the config at `path`.
+#[cfg(test)]
 pub fn load_board(path: &Path) -> Result<Soundboard> {
     let raw = config::load(path)?;
-    Ok(board_from_raw(&raw, config_dir_of(path)))
+    Ok(Soundboard::load(&raw, config_dir_of(path)))
 }
 
 /// The board of the built-in default config (the built-in sound set).
@@ -486,20 +572,23 @@ pub fn startup_board(path: Option<&Path>) -> Result<Soundboard> {
     }
 }
 
-/// Reloads the config at `path`.
+/// Reloads the config at `path` in place of `current`.
 ///
-/// On success `install` receives the new board (to swap hotkeys and the
+/// The new board has fresh ids and decodes every sound again. On success
+/// `install` receives the new board (to swap hotkeys and the
 /// menu), then [`apply_config`] sends the new master gain and mic settings to
 /// `control`, and the board is returned for the caller to keep. `capture`
 /// decides the capture flag from the new `[mic]` config. If loading or
 /// `install` fails, `control` is not touched and the error is returned.
 pub fn reload(
     control: &mut impl AudioControl,
+    current: &Soundboard,
     path: &Path,
     capture: impl FnOnce(&MicConfig) -> bool,
     install: impl FnOnce(&Soundboard) -> Result<()>,
 ) -> Result<Soundboard> {
-    let board = load_board(path)?;
+    let raw = config::load(path)?;
+    let board = current.reloaded(&raw, config_dir_of(path));
     install(&board)?;
     let capture = capture(board.map().mic());
     apply_config(control, board.map(), capture);
@@ -514,7 +603,7 @@ mod tests {
     use global_hotkey::hotkey::{Code, Modifiers};
 
     use super::*;
-    use crate::config::{ResolvedSound, SoundSource};
+    use crate::config::DEMO;
     use crate::test_support::TempDir;
 
     /// Records every call; `accept` decides the return value of the queue
@@ -565,28 +654,39 @@ mod tests {
         HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), code)
     }
 
-    fn entry(name: &str, hotkey: Option<HotKey>) -> ResolvedSound {
-        ResolvedSound {
-            name: name.into(),
-            source: SoundSource::Builtin(crate::config::DEMO),
-            hotkey,
-            gain: 1.0,
-        }
-    }
-
     fn sample_config() -> ResolvedConfig {
         ResolvedConfig {
             master_gain: 0.75,
             stop_all_hotkey: Some(hk(Code::Digit0)),
-            sounds: vec![
-                entry("one", Some(hk(Code::Digit1))),
-                // Hotkey skipped during validation: still in the menu.
-                entry("no hotkey", None),
-                entry("three", Some(hk(Code::Digit3))),
-            ],
+            sounds: Vec::new(),
             mic: MicConfig::default(),
             minimize_to_tray: true,
         }
+    }
+
+    /// Three sounds with ids out of order (ids follow the board, not the
+    /// position); the second's hotkey was skipped during validation, and
+    /// the fourth cannot play.
+    fn sample_items() -> Vec<SoundItem> {
+        vec![
+            SoundItem::new(SoundId(7), "one", Some(hk(Code::Digit1)), None),
+            SoundItem::new(SoundId(3), "no hotkey", None, None),
+            SoundItem::new(SoundId(12), "three", Some(hk(Code::Digit3)), None),
+            SoundItem::new(SoundId(5), "gone", None, Some("missing".into())),
+        ]
+    }
+
+    fn sample_map() -> ActionMap {
+        ActionMap::new(&sample_config(), sample_items())
+    }
+
+    /// The board a reload replaces, when the test does not care which.
+    fn empty_board() -> Soundboard {
+        Soundboard::load(&RawConfig::default(), Path::new("."))
+    }
+
+    fn map_of(config: &ResolvedConfig) -> ActionMap {
+        ActionMap::new(config, Vec::new())
     }
 
     fn mic_on(device: &str) -> MicConfig {
@@ -606,21 +706,28 @@ mod tests {
     }
 
     #[test]
-    fn sounds_map_to_play_indices_in_order() {
-        let map = ActionMap::new(&sample_config());
+    fn sounds_map_to_their_ids_in_display_order() {
+        let map = sample_map();
         let labels: Vec<_> = map.sound_items().iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, ["one", "no hotkey", "three"]);
-        for (index, item) in map.sound_items().iter().enumerate() {
-            assert_eq!(item.menu_id, sound_menu_id(index));
-            assert_eq!(map.for_menu_id(&item.menu_id), Some(Action::Play(index)));
+        assert_eq!(labels, ["one", "no hotkey", "three", "gone"]);
+        for item in map.sound_items() {
+            assert_eq!(item.menu_id, format!("sound-{}", item.id.0));
+            assert_eq!(map.for_menu_id(&item.menu_id), Some(Action::Play(item.id)));
         }
+        assert_eq!(map.for_menu_id("sound-0"), None);
     }
 
     #[test]
     fn hotkeys_map_to_actions() {
-        let map = ActionMap::new(&sample_config());
-        assert_eq!(map.for_hotkey(hk(Code::Digit1).id()), Some(Action::Play(0)));
-        assert_eq!(map.for_hotkey(hk(Code::Digit3).id()), Some(Action::Play(2)));
+        let map = sample_map();
+        assert_eq!(
+            map.for_hotkey(hk(Code::Digit1).id()),
+            Some(Action::Play(SoundId(7)))
+        );
+        assert_eq!(
+            map.for_hotkey(hk(Code::Digit3).id()),
+            Some(Action::Play(SoundId(12)))
+        );
         assert_eq!(map.for_hotkey(hk(Code::Digit0).id()), Some(Action::StopAll));
         assert_eq!(map.for_hotkey(hk(Code::Digit9).id()), None);
         assert_eq!(
@@ -631,7 +738,7 @@ mod tests {
 
     #[test]
     fn fixed_menu_items_map_to_actions() {
-        let map = ActionMap::new(&sample_config());
+        let map = sample_map();
         assert_eq!(map.for_menu_id(MENU_STOP_ALL), Some(Action::StopAll));
         assert_eq!(map.for_menu_id(MENU_SETTINGS), Some(Action::OpenSettings));
         assert_eq!(map.for_menu_id(MENU_RELOAD), Some(Action::Reload));
@@ -646,7 +753,7 @@ mod tests {
 
     #[test]
     fn empty_config_has_only_fixed_items() {
-        let map = ActionMap::new(&ResolvedConfig {
+        let map = map_of(&ResolvedConfig {
             master_gain: 1.0,
             stop_all_hotkey: None,
             sounds: Vec::new(),
@@ -660,20 +767,20 @@ mod tests {
 
     #[test]
     fn master_gain_is_carried_from_the_config() {
-        assert_eq!(ActionMap::new(&sample_config()).master_gain(), 0.75);
+        assert_eq!(sample_map().master_gain(), 0.75);
     }
 
     #[test]
     fn master_gain_is_carried_after_clamping() {
         let raw = config::parse("master_gain = 9.0\n").unwrap();
         let (resolved, _) = hotkeys::resolve(&raw, Path::new("/cfg"));
-        assert_eq!(ActionMap::new(&resolved).master_gain(), hotkeys::MAX_GAIN);
+        assert_eq!(map_of(&resolved).master_gain(), hotkeys::MAX_GAIN);
     }
 
     #[test]
     fn apply_config_sets_master_gain() {
         let mut fake = FakeAudio::new();
-        apply_config(&mut fake, &ActionMap::new(&sample_config()), true);
+        apply_config(&mut fake, &sample_map(), true);
         assert_eq!(*fake.gains.borrow(), [0.75]);
         assert!(fake.plays.borrow().is_empty());
     }
@@ -684,7 +791,7 @@ mod tests {
             accept: false,
             ..FakeAudio::new()
         };
-        apply_config(&mut fake, &ActionMap::new(&sample_config()), true);
+        apply_config(&mut fake, &sample_map(), true);
         assert_eq!(*fake.gains.borrow(), [0.75]);
     }
 
@@ -721,8 +828,9 @@ mod tests {
         let board = fallback_board().unwrap();
         let map = board.map();
         assert_eq!(item_labels(&board), template_labels());
-        for (index, item) in map.sound_items().iter().enumerate() {
-            assert_eq!(map.for_menu_id(&item.menu_id), Some(Action::Play(index)));
+        for item in map.sound_items() {
+            assert_eq!(map.for_menu_id(&item.menu_id), Some(Action::Play(item.id)));
+            assert_eq!(item.unplayable, None);
         }
         assert_eq!(map.hotkeys().len(), 2);
         let actions: Vec<Option<Action>> = map
@@ -732,7 +840,11 @@ mod tests {
             .collect();
         assert!(actions.contains(&Some(Action::StopAll)), "{actions:?}");
         // Rimshot is the first sound.
-        assert!(actions.contains(&Some(Action::Play(0))), "{actions:?}");
+        let rimshot = map.sound_items()[0].id;
+        assert!(
+            actions.contains(&Some(Action::Play(rimshot))),
+            "{actions:?}"
+        );
     }
 
     #[test]
@@ -775,6 +887,7 @@ mod tests {
         let mut installed = Vec::new();
         let board = reload(
             &mut fake,
+            &empty_board(),
             &path,
             |_| true,
             |board| {
@@ -783,7 +896,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(installed, ["fixed"]);
+        assert_eq!(installed.len(), 13);
+        assert_eq!(installed.last().map(String::as_str), Some("fixed"));
         assert_eq!(board.map().master_gain(), 0.5);
         assert_eq!(*fake.gains.borrow(), [1.0, 0.5]);
     }
@@ -803,6 +917,7 @@ mod tests {
         let mut installed = Vec::new();
         let board = reload(
             &mut fake,
+            &empty_board(),
             &path,
             |_| true,
             |board| {
@@ -811,7 +926,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(installed, [1]);
+        assert_eq!(installed, [13]);
         assert_eq!(board.map().master_gain(), 2.5);
         assert_eq!(*fake.gains.borrow(), [1.0, 2.5]);
     }
@@ -824,6 +939,7 @@ mod tests {
         let mut installed = false;
         let err = reload(
             &mut fake,
+            &empty_board(),
             &path,
             |_| true,
             |_| {
@@ -842,6 +958,7 @@ mod tests {
         assert!(
             reload(
                 &mut fake,
+                &empty_board(),
                 &path,
                 |_| true,
                 |_| {
@@ -861,35 +978,191 @@ mod tests {
         let dir = TempDir::new("actions-install-bad");
         let path = write_config(&dir, "master_gain = 0.25\n");
         let mut fake = FakeAudio::new();
-        let err = reload(&mut fake, &path, |_| true, |_| anyhow::bail!("menu failed")).unwrap_err();
+        let err = reload(
+            &mut fake,
+            &empty_board(),
+            &path,
+            |_| true,
+            |_| anyhow::bail!("menu failed"),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("menu failed"));
         assert!(fake.gains.borrow().is_empty());
         assert!(fake.mics.is_empty());
     }
 
+    fn ids_by_label(board: &Soundboard) -> HashMap<String, SoundId> {
+        board
+            .map()
+            .sound_items()
+            .iter()
+            .map(|item| (item.label.clone(), item.id))
+            .collect()
+    }
+
+    fn item<'a>(board: &'a Soundboard, label: &str) -> &'a SoundItem {
+        board
+            .map()
+            .sound_items()
+            .iter()
+            .find(|item| item.label == label)
+            .unwrap()
+    }
+
     #[test]
-    fn undecodable_sounds_are_dropped_and_indices_stay_dense() {
+    fn unplayable_sounds_are_listed_with_their_reason_and_register_no_hotkey() {
         let dir = TempDir::new("actions-decode");
         fs::write(dir.path().join("junk.wav"), b"not audio").unwrap();
         let path = write_config(
             &dir,
             "[[sound]]\nname = \"a\"\npath = \"builtin:demo\"\n\
              [[sound]]\nname = \"junk\"\npath = \"junk.wav\"\nhotkey = \"Ctrl+Shift+2\"\n\
-             [[sound]]\nname = \"c\"\npath = \"builtin:demo\"\ngain = 0.5\n",
+             [[sound]]\nname = \"gone\"\npath = \"builtin:nope\"\nhotkey = \"Ctrl+Shift+3\"\n\
+             [[sound]]\nname = \"missing\"\npath = \"missing.wav\"\n\
+             [[sound]]\nname = \"c\"\npath = \"builtin:demo\"\ngain = 0.5\n\
+             hotkey = \"Ctrl+Shift+2\"\n\
+             [[sound]]\nname = \"d\"\npath = \"builtin:demo\"\nhotkey = \"Ctrl+Shift+3\"\n",
         );
         let board = load_board(&path).unwrap();
-        let labels: Vec<_> = board.map().sound_items().iter().map(|i| &i.label).collect();
-        assert_eq!(labels, ["a", "c"]);
-        // The dropped entry's hotkey is not registered.
-        assert!(board.map().hotkeys().is_empty());
+        let labels: Vec<_> = board.map().sound_items()[12..]
+            .iter()
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(labels, ["a", "junk", "gone", "missing", "c", "d"]);
+        for (label, playable) in [
+            ("a", true),
+            ("junk", false),
+            ("gone", false),
+            ("missing", false),
+            ("c", true),
+            ("d", true),
+        ] {
+            assert_eq!(
+                item(&board, label).unplayable.is_none(),
+                playable,
+                "{label}"
+            );
+        }
+        assert!(
+            item(&board, "gone")
+                .unplayable
+                .as_ref()
+                .unwrap()
+                .contains("builtin:nope")
+        );
+
+        // The undecodable file keeps its claim on Ctrl+Shift+2 without
+        // registering it, so "c" has no hotkey; the unknown built-in never
+        // claims Ctrl+Shift+3, so "d" holds it.
+        let ctrl_shift = |code| HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), code);
+        assert_eq!(item(&board, "junk").hotkey, None);
+        assert_eq!(item(&board, "c").hotkey, None);
+        assert_eq!(item(&board, "d").hotkey, Some(ctrl_shift(Code::Digit3)));
+        assert_eq!(board.map().hotkeys(), [ctrl_shift(Code::Digit3)]);
 
         let fake = FakeAudio::new();
-        board.play(1, &fake);
-        board.play(7, &fake);
-        assert_eq!(
-            *fake.plays.borrow(),
-            [(crate::config::DEMO.path.to_string(), 0.5)]
+        let ids = ids_by_label(&board);
+        board.play(ids["junk"], &fake);
+        board.play(ids["gone"], &fake);
+        board.play(SoundId(999), &fake);
+        assert!(fake.plays.borrow().is_empty());
+        board.play(ids["c"], &fake);
+        assert_eq!(*fake.plays.borrow(), [(DEMO.path.to_string(), 0.5)]);
+    }
+
+    #[test]
+    fn loading_an_old_demo_only_file_lists_thirteen_rows_and_leaves_it_alone() {
+        let dir = TempDir::new("actions-demo-only");
+        let text = "# mine\n[[sound]]\nname = \"Demo\"\npath = \"builtin:demo\"\n";
+        let path = write_config(&dir, text);
+        let board = load_board(&path).unwrap();
+        assert_eq!(board.map().sound_items().len(), 13);
+        assert_eq!(board.map().sound_items()[12].label, "Demo");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    const EDITABLE: &str = "[[sound]]\nname = \"a\"\npath = \"builtin:demo\"\n\
+         [[sound]]\nname = \"b\"\npath = \"builtin:demo\"\nhotkey = \"Ctrl+Shift+4\"\n\
+         [[sound]]\nname = \"c\"\npath = \"builtin:demo\"\n";
+
+    #[test]
+    fn a_metadata_rebuild_keeps_the_ids_and_decodes_nothing() {
+        let dir = Path::new("/cfg");
+        let mut board = Soundboard::load(&config::parse(EDITABLE).unwrap(), dir);
+        let before = ids_by_label(&board);
+        let decodes = board.cache.decodes();
+        assert_eq!(decodes, 13);
+
+        let renamed = EDITABLE
+            .replace("name = \"b\"", "name = \"bee\"")
+            .replace("Ctrl+Shift+4", "Ctrl+Shift+5");
+        board.rebuild(
+            &config::parse(&renamed).unwrap(),
+            dir,
+            sound_list::ListChange::Metadata,
         );
+        assert_eq!(board.cache.decodes(), decodes);
+        let after = ids_by_label(&board);
+        assert_eq!(after["bee"], before["b"]);
+        for label in ["a", "c", "Rimshot", "Bell"] {
+            assert_eq!(after[label], before[label], "{label}");
+        }
+        let bee = after["bee"];
+        let new_key = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Digit5);
+        assert_eq!(
+            board.map().for_hotkey(new_key.id()),
+            Some(Action::Play(bee))
+        );
+    }
+
+    #[test]
+    fn a_removal_and_an_add_keep_the_other_ids_and_a_reload_renews_them_all() {
+        let dir = Path::new("/cfg");
+        let mut board = Soundboard::load(&config::parse(EDITABLE).unwrap(), dir);
+        let before = ids_by_label(&board);
+
+        let removed = EDITABLE.replace(
+            "[[sound]]\nname = \"b\"\npath = \"builtin:demo\"\nhotkey = \"Ctrl+Shift+4\"\n",
+            "",
+        );
+        board.rebuild(
+            &config::parse(&removed).unwrap(),
+            dir,
+            sound_list::ListChange::Removed(1),
+        );
+        let after = ids_by_label(&board);
+        assert!(!after.contains_key("b"));
+        assert_eq!(after["a"], before["a"]);
+        assert_eq!(after["c"], before["c"]);
+        assert!(board.map().hotkeys().is_empty());
+        assert!(!board.sounds.contains_key(&before["b"]));
+
+        let added = format!("{removed}[[sound]]\nname = \"d\"\npath = \"builtin:demo\"\n");
+        board.rebuild(
+            &config::parse(&added).unwrap(),
+            dir,
+            sound_list::ListChange::Added,
+        );
+        let with_d = ids_by_label(&board);
+        assert_eq!(with_d["a"], before["a"]);
+        assert!(!before.values().any(|id| *id == with_d["d"]));
+        // The demo was decoded once, for the first load.
+        assert_eq!(board.cache.decodes(), 13);
+
+        let reloaded = board.reloaded(&config::parse(&added).unwrap(), dir);
+        let fresh = ids_by_label(&reloaded);
+        assert!(
+            fresh
+                .values()
+                .all(|id| !with_d.values().any(|old| old == id))
+        );
+        assert!(
+            fresh
+                .values()
+                .all(|id| !before.values().any(|old| old == id))
+        );
+        // A reload decodes everything again.
+        assert_eq!(reloaded.cache.decodes(), 13);
     }
 
     #[test]
@@ -899,14 +1172,14 @@ mod tests {
             accept: false,
             ..FakeAudio::new()
         };
-        board.play(0, &fake);
+        board.play(board.map().sound_items()[0].id, &fake);
         assert_eq!(fake.plays.borrow().len(), 1);
     }
 
     #[test]
     fn apply_config_turns_the_mic_off_when_disabled() {
         let mut fake = FakeAudio::new();
-        apply_config(&mut fake, &ActionMap::new(&sample_config()), true);
+        apply_config(&mut fake, &sample_map(), true);
         assert_eq!(fake.mics, [None]);
     }
 
@@ -947,7 +1220,7 @@ mod tests {
             ..sample_config()
         };
         let mut fake = FakeAudio::new();
-        apply_config(&mut fake, &ActionMap::new(&config), false);
+        apply_config(&mut fake, &map_of(&config), false);
         assert_eq!(*fake.gains.borrow(), [0.75]);
         assert_eq!(fake.mics, [mic_settings(&config.mic, false)]);
         let sent = fake.mics[0].as_ref().unwrap();
@@ -965,7 +1238,7 @@ mod tests {
             fail_mic: true,
             ..FakeAudio::new()
         };
-        apply_config(&mut fake, &ActionMap::new(&config), true);
+        apply_config(&mut fake, &map_of(&config), true);
         assert_eq!(*fake.gains.borrow(), [0.75]);
         assert_eq!(fake.mics.len(), 1);
     }
@@ -982,7 +1255,7 @@ mod tests {
             "[mic]\nenabled = true\nvirtual_device = \"Cable\"\nmic_gain = 0.25\n",
         )
         .unwrap();
-        let board = reload(&mut fake, &path, |_| true, |_| Ok(())).unwrap();
+        let board = reload(&mut fake, &empty_board(), &path, |_| true, |_| Ok(())).unwrap();
         assert!(board.map().mic().enabled);
         assert_eq!(fake.mics.len(), 2);
         assert_eq!(fake.mics[0], None);
@@ -994,7 +1267,7 @@ mod tests {
 
         // Turning it off again in the file turns the mic path off.
         fs::write(&path, "[mic]\nenabled = false\n").unwrap();
-        reload(&mut fake, &path, |_| true, |_| Ok(())).unwrap();
+        reload(&mut fake, &empty_board(), &path, |_| true, |_| Ok(())).unwrap();
         assert_eq!(fake.mics.last(), Some(&None));
     }
 
@@ -1096,6 +1369,7 @@ mod tests {
         let mut seen = None;
         reload(
             &mut fake,
+            &empty_board(),
             &path,
             |mic| {
                 seen = Some(mic.clone());
@@ -1112,7 +1386,7 @@ mod tests {
 
     #[test]
     fn the_mic_toggle_maps_to_its_action() {
-        let map = ActionMap::new(&sample_config());
+        let map = sample_map();
         assert_eq!(map.for_menu_id(MENU_TOGGLE_MIC), Some(Action::ToggleMic));
     }
 
@@ -1279,6 +1553,7 @@ mod tests {
         let mut installed = None;
         let after = reload(
             &mut fake,
+            &before,
             &path,
             |_| true,
             |board| {
@@ -1292,7 +1567,16 @@ mod tests {
         .unwrap();
         let (hotkeys, sounds) = installed.unwrap();
         assert_eq!(hotkeys, before.map().hotkeys());
-        assert_eq!(sounds, before.map().sound_items());
+        // The same sounds, under fresh ids.
+        let same = |items: &[SoundItem]| -> Vec<(String, Option<HotKey>, bool)> {
+            items
+                .iter()
+                .map(|item| (item.label.clone(), item.hotkey, item.unplayable.is_none()))
+                .collect()
+        };
+        assert_eq!(same(&sounds), same(before.map().sound_items()));
+        let before_ids: Vec<SoundId> = before.map().sound_items().iter().map(|i| i.id).collect();
+        assert!(sounds.iter().all(|item| !before_ids.contains(&item.id)));
         assert_eq!(fake.mics.len(), 2);
         assert_eq!(fake.mics[0].as_ref().unwrap().mic_gain, 1.0);
         assert_eq!(fake.mics[1].as_ref().unwrap().mic_gain, 0.5);

@@ -1361,7 +1361,7 @@ mod tests {
             mic: mic_on("Cable"),
             ..sample_config()
         };
-        apply_config(&mut audio, &ActionMap::new(&config), true);
+        apply_config(&mut audio, &ActionMap::new(&config, Vec::new()), true);
         run(&mut audio, &mut host);
         assert_eq!(*log.borrow(), ["gain", "device created", "mic on"]);
     }
