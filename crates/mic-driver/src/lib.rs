@@ -24,6 +24,7 @@
 //! copied or translated from any of them.
 
 pub mod clock;
+pub mod device;
 pub mod ids;
 pub mod ring;
 mod sync;

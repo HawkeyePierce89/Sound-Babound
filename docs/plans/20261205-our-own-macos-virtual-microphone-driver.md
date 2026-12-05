@@ -333,33 +333,33 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 **Files:**
 
 - Create: `crates/mic-driver/src/device.rs`
-- [ ] The `Host` trait: `properties_changed(object, &[AudioObjectPropertyAddress]) -> Status`, `request_config_change(device, action: u64) -> Status`.
-- [ ] `Worker`: a thread owning a `Box<dyn Host>` that runs `HostCall`s from an mpsc channel in order, with no lock held. `send` reports a queue failure. `shutdown` (tests) closes the channel and joins.
-- [ ] `DeviceCore`, holding:
+- [x] The `Host` trait: `properties_changed(object, &[AudioObjectPropertyAddress]) -> Status`, `request_config_change(device, action: u64) -> Status`.
+- [x] `Worker`: a thread owning a `Box<dyn Host>` that runs `HostCall`s from an mpsc channel in order, with no lock held. `send` reports a queue failure. `shutdown` (tests) closes the channel and joins.
+- [x] `DeviceCore`, holding:
   - the `Ring` and the `TimelineCell`;
   - the clock (`&'static dyn HostClock`);
   - `Mutex<State { start_count, rate, initialized }>`, which realtime code never touches and which is never held across a host call; a poisoned lock is recovered with `PoisonError::into_inner`;
   - `Option<Worker>`, set once by `initialize(host)`. A second `initialize` is an error.
-- [ ] `start_io` and `stop_io`:
+- [x] `start_io` and `stop_io`:
   - On 0→1, under the lock: publish a new timeline (anchor = now, next seed, ratio for the current rate) and `ring.invalidate()`. Then, after the lock, queue `PropertiesChanged(device, [goin])`.
   - On 1→0, queue the same notification.
   - Other starts and stops only change the count.
   - A stop at 0 returns `kAudioHardwareIllegalOperationError` and changes nothing.
-- [ ] `request_rate(rate)`:
+- [x] `request_rate(rate)`:
   - an unsupported rate is an error;
   - the current rate returns Ok and does nothing;
   - otherwise queue `RequestConfigChange(action = rate as u64)` and return Ok, or the unspecified error if queuing fails.
 
   It never waits for the worker or the host. No shared pending rate exists.
 
-- [ ] `perform_change(action)`:
+- [x] `perform_change(action)`:
   - validate `action` again (a supported rate, else an error);
   - under the lock, set the rate and publish a new timeline (anchor = now, next seed, new ratio), whether running or not;
   - `ring.invalidate()`.
 
   Both stream formats derive from the one rate, so they are always in sync. `abort_change(action)` applies nothing.
 
-- [ ] Tests with a `FakeClock` and a `FakeHost` that records calls (optionally calling `perform_change` synchronously from inside `request_config_change`):
+- [x] Tests with a `FakeClock` and a `FakeHost` that records calls (optionally calling `perform_change` synchronously from inside `request_config_change`):
   - several clients; the anchor is set only on the first start; the range is reset on the first start;
   - stop underflow;
   - the `goin` notification exactly on 0↔1;
@@ -371,7 +371,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
   - an immediate host failure leaves the state unchanged;
   - a closed queue returns the error;
   - the current rate and an unsupported rate.
-- [ ] Run the project test suite and the driver checks; they must pass before task 4.
+- [x] Run the project test suite and the driver checks; they must pass before task 4.
 
 ### Task 4: The property table
 
