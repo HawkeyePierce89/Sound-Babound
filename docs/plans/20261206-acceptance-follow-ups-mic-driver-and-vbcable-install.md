@@ -341,7 +341,7 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 
 ### Task 11: Update documentation
 
-- [ ] **`CLAUDE.md`, descriptions to update:**
+- [x] **`CLAUDE.md`, descriptions to update:**
   - the `QueryInterface` failure codes (`E_POINTER`, `E_UNEXPECTED`, `out` cleared) and `E_UNEXPECTED` in the ABI check;
   - the crate types (`cdylib` + `rlib`, and why);
   - the read rejection above `MAX_IO_FRAMES`;
@@ -356,11 +356,11 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
   - `build-windows.ps1`'s target and variable restore;
   - `schedule_background`;
   - the new texts.
-- [ ] **`CLAUDE.md`, corrections:**
+- [x] **`CLAUDE.md`, corrections:**
   - The realtime description of `ring.rs`: checked splits and zipped slices there; `as_chunks` only in its tests and in the property code.
   - Add `tests/scripts.rs` to the files gated with `#![cfg(target_os = "macos")]`.
-- [ ] `docs/plans/completed/20261205-our-own-macos-virtual-microphone-driver.md`: correct the loom count to three protocol models plus two litmus tests. Both original manual checklists stay open.
-- [ ] `README.md`: only the user-visible and release changes:
+- [x] `docs/plans/completed/20261205-our-own-macos-virtual-microphone-driver.md`: correct the loom count to three protocol models plus two litmus tests. Both original manual checklists stay open.
+- [x] `README.md`: only the user-visible and release changes:
   - the Windows release output path and the scoped variable;
   - what the driver install and uninstall scripts report when the restart cannot be confirmed;
   - the install block's restart and long-setup texts, if the README describes them.
