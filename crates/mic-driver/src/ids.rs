@@ -119,6 +119,40 @@ mod tests {
         .join("-")
     }
 
+    /// The value of `<name>="<value>"` in `scripts/driver-common.sh`.
+    fn script_constant(name: &str) -> &'static str {
+        const COMMON: &str = include_str!("../../../scripts/driver-common.sh");
+        let prefix = format!("\n{name}=\"");
+        let start = COMMON
+            .find(&prefix)
+            .unwrap_or_else(|| panic!("no {name} in scripts/driver-common.sh"))
+            + prefix.len();
+        let len = COMMON[start..].find('"').unwrap();
+        &COMMON[start..start + len]
+    }
+
+    #[test]
+    fn the_driver_scripts_use_these_identifiers() {
+        assert_eq!(
+            script_constant("DRIVER_BUNDLE"),
+            format!("{EXECUTABLE}.driver")
+        );
+        assert_eq!(script_constant("DRIVER_EXECUTABLE"), EXECUTABLE);
+        assert_eq!(script_constant("DEVICE_UID"), DEVICE_UID);
+        assert_eq!(script_constant("FACTORY_UUID"), FACTORY_UUID);
+        assert_eq!(script_constant("FACTORY_SYMBOL"), FACTORY_SYMBOL);
+        assert_eq!(
+            script_constant("PLUGIN_TYPE_UUID"),
+            uuid_string(crate::abi::PLUGIN_TYPE_UUID)
+        );
+        assert_eq!(script_constant("LIST_TOOL"), "sound-babound-mic-list");
+        assert!(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/bin/sound-babound-mic-list.rs")
+                .is_file()
+        );
+    }
+
     #[test]
     fn the_info_plist_lints() {
         let output = std::process::Command::new("/usr/bin/plutil")

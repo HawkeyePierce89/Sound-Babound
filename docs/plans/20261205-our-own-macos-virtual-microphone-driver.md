@@ -517,7 +517,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 **Files:**
 
 - Create: `crates/mic-driver/src/bin/sound-babound-mic-list.rs`, `scripts/{build-driver-macos,install-driver-macos,uninstall-driver-macos,notarize-driver-macos,driver-common}.sh`
-- [ ] `sound-babound-mic-list`:
+- [x] `sound-babound-mic-list`:
   - its CoreAudio code (the HAL queries, the CFString conversion and every use of `objc2-core-audio` and `objc2-core-foundation`) sits in a `#[cfg(target_os = "macos")]` module, and those crates are only in the macOS dependency table;
   - on macOS it reads `kAudioHardwarePropertyDevices`, then each device's `kAudioDevicePropertyDeviceUID` and name, and prints `<UID>\t<name>` lines, with tabs and newlines in names replaced by spaces through a pure `format_line` (not cfg-gated, so it is tested on every OS);
   - any HAL error exits 1 with a message;
@@ -525,7 +525,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
   Test `format_line` only.
 
-- [ ] `scripts/build-driver-macos.sh` (macOS only):
+- [x] `scripts/build-driver-macos.sh` (macOS only):
   1. Read the version with `cargo pkgid -p sound-babound-mic`.
   2. Build with `MACOSX_DEPLOYMENT_TARGET=11.0`. When `rustup target list --installed` has both `aarch64-apple-darwin` and `x86_64-apple-darwin`, build both and `lipo -create` the library and the tool, then verify with `lipo -archs` that both are present. Otherwise build for the host and print a note naming the missing target.
   3. Assemble `target/release/SoundBaboundMic.driver`: remove the old one, substitute `@VERSION@`, `plutil -lint`, and check the factory and type keys with `plutil -extract`. Copy `sound-babound-mic-list` to `target/release/`.
@@ -534,7 +534,7 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
      - with `SOUND_BABOUND_SIGN_IDENTITY` set: `codesign --force --options runtime --timestamp --sign "$id"`;
      - otherwise ad hoc (`--sign -`), with a "for local testing only" note.
   6. `codesign --verify --strict` both.
-- [ ] `scripts/install-driver-macos.sh` (`sudo`, human only):
+- [x] `scripts/install-driver-macos.sh` (`sudo`, human only):
   - Refuse unless macOS and root.
   - Locate the bundle and the tool: an argument, else next to the script (the DMG), else `<repo>/target/release`.
   - Verify the source signature (`codesign --verify --strict`, plus a warning if it is ad hoc) before touching anything.
@@ -544,11 +544,11 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
   - Restart the audio server: `killall coreaudiod` on macOS ≥ 14.4 (from `sw_vers -productVersion`), else `launchctl kickstart -k system/com.apple.audio.coreaudiod`, with the other as a fallback.
   - Poll the tool every second for up to 30 s, until a run exits 0 and has a line whose first field is exactly the device UID (`awk -F'\t'`). Fail on timeout.
   - Finally say that apps already running may need a restart to see the device.
-- [ ] `scripts/uninstall-driver-macos.sh` (`sudo`, human only):
+- [x] `scripts/uninstall-driver-macos.sh` (`sudo`, human only):
   - Remove `/Library/Audio/Plug-Ins/HAL/SoundBaboundMic.driver`.
   - Restart the audio server the same way. The restart and poll helpers are shared through a small `scripts/driver-common.sh` that both scripts source.
   - Confirm removal only from a listing that exited 0 and lacks the UID. A failed listing never counts. A timeout reports "not confirmed".
-- [ ] `scripts/notarize-driver-macos.sh` (human only):
+- [x] `scripts/notarize-driver-macos.sh` (human only):
   1. Require `SOUND_BABOUND_SIGN_IDENTITY` and `SOUND_BABOUND_NOTARY_PROFILE`, and refuse an ad hoc bundle (`codesign -dv` must show a Developer ID Application authority).
   2. Stage the bundle, the tool and the install and uninstall scripts (with `driver-common.sh`).
   3. Create the DMG with `hdiutil create -format UDZO` and sign it with `--timestamp`.
@@ -557,9 +557,9 @@ RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --ta
 
   No credentials live in the repository.
 
-- [ ] Run `scripts/build-driver-macos.sh` (ad hoc) and `codesign --verify --strict target/release/SoundBaboundMic.driver`. Check the three human-only scripts and `driver-common.sh` with `bash -n` only.
-- [ ] Run the Windows check (plain and `--all-targets`) and the Linux stub cross-check (`--all-targets`), confirming the binary builds as the stub there with no warnings.
-- [ ] Run the project test suite and the driver checks; they must pass before task 8.
+- [x] Run `scripts/build-driver-macos.sh` (ad hoc) and `codesign --verify --strict target/release/SoundBaboundMic.driver`. Check the three human-only scripts and `driver-common.sh` with `bash -n` only. (Done; `shellcheck -x` is clean on all five too. Only `x86_64-apple-darwin` is missing here, so the build was host-only (arm64, `minos 11.0`) with the note; the universal branch was not exercised.)
+- [x] Run the Windows check (plain and `--all-targets`) and the Linux stub cross-check (`--all-targets`), confirming the binary builds as the stub there with no warnings.
+- [x] Run the project test suite and the driver checks; they must pass before task 8. (All pass. A test in `ids.rs` checks that `driver-common.sh`'s constants match `ids.rs`.)
 
 ### Task 8: The app's switch to "Sound-Babound Mic"
 
