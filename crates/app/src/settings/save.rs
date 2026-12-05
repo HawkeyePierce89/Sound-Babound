@@ -304,7 +304,7 @@ mod tests {
     }
 
     /// The template's first entry.
-    const FIRST_ENTRY: &str = "[[sound]]\nname = \"Air horn\"\npath = \"builtin:airhorn\"\n";
+    const FIRST_ENTRY: &str = "[[sound]]\nname = \"Rimshot\"\npath = \"builtin:rimshot\"\nhotkey = \"CmdOrCtrl+Shift+1\"\n";
 
     #[test]
     fn unchanged_rows_keep_the_file_byte_identical() {
@@ -340,17 +340,17 @@ mod tests {
             DEFAULT_CONFIG.replace(LAST_ENTRY, &format!("{LAST_ENTRY}{horn}")),
         );
 
-        // Rename the first sound and give it a hotkey, change the horn's
+        // Rename the first sound and change its hotkey, change the horn's
         // hotkey, add a sound without one.
         let (loaded, mut rows) = rows_of(&added);
         rows[0].name = "Klaxon".to_owned();
-        rows[0].hotkey = Some("CmdOrCtrl+Shift+1".to_owned());
+        rows[0].hotkey = Some("CmdOrCtrl+Shift+3".to_owned());
         rows[count].hotkey = Some("Ctrl+Alt+F5".to_owned());
         rows.push(new_row("Bell", "/sounds/bell.ogg", None));
         save_sounds(&path, &loaded, &rows).unwrap();
         let edited = fs::read_to_string(&path).unwrap();
-        let klaxon = "[[sound]]\nname = \"Klaxon\"\npath = \"builtin:airhorn\"\n\
-                      hotkey = \"CmdOrCtrl+Shift+1\"\n";
+        let klaxon = "[[sound]]\nname = \"Klaxon\"\npath = \"builtin:rimshot\"\n\
+                      hotkey = \"CmdOrCtrl+Shift+3\"\n";
         let expected = DEFAULT_CONFIG.replace(FIRST_ENTRY, klaxon).replace(
             LAST_ENTRY,
             &format!(
@@ -384,8 +384,8 @@ mod tests {
             sounds[0],
             (
                 "Klaxon".into(),
-                "builtin:airhorn".into(),
-                Some("CmdOrCtrl+Shift+1".into()),
+                "builtin:rimshot".into(),
+                Some("CmdOrCtrl+Shift+3".into()),
                 1.0
             )
         );
@@ -539,7 +539,7 @@ mod tests {
             out,
             DEFAULT_CONFIG
                 .replace("enabled = false", "enabled = true")
-                .replace("name = \"Air horn\"", "name = \"Chime\"")
+                .replace("name = \"Rimshot\"", "name = \"Chime\"")
         );
     }
 
@@ -646,7 +646,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
-            DEFAULT_CONFIG.replace("name = \"Air horn\"", "name = \"Chime\"")
+            DEFAULT_CONFIG.replace("name = \"Rimshot\"", "name = \"Chime\"")
         );
     }
 }

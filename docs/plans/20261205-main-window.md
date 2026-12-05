@@ -66,22 +66,22 @@ Replace the tray-plus-dialog setup (a tao tray process that spawns an eframe `se
 **Files:**
 - Modify: `crates/app/src/config.rs`, `crates/app/src/cli.rs`, `crates/app/src/hotkeys.rs`
 
-- [ ] Reorder `BUILTIN_SOUNDS`: `demo` first, then `rimshot`, then the rest in their current order. Add `DEFAULT_SOUND` (Rimshot), and make `play` with no argument resolve to it (`play_source`, the clap help, the module docs). `DEMO` stays for existing configs.
-- [ ] Rewrite `DEFAULT_CONFIG`:
+- [x] Reorder `BUILTIN_SOUNDS`: `demo` first, then `rimshot`, then the rest in their current order. Add `DEFAULT_SOUND` (Rimshot), and make `play` with no argument resolve to it (`play_source`, the clap help, the module docs). `DEMO` stays for existing configs.
+- [x] Rewrite `DEFAULT_CONFIG`:
   - the twelve non-demo built-ins in display order, Rimshot with `hotkey = "CmdOrCtrl+Shift+1"`, the others without a hotkey;
   - `stop_all_hotkey` unchanged;
   - a commented `minimize_to_tray = true`;
   - comments that describe the main window instead of "Settings…" and "Add built-in…".
-- [ ] Add `minimize_to_tray: bool` to `RawConfig` (serde default `true`) and to `ResolvedConfig`.
-- [ ] Change the credits test to compare `SOURCES.md` and `assets/sounds/*.ogg` with the registry by membership, not by order.
-- [ ] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): the field `ResolvedConfig::minimize_to_tray` (read only by the close decision in the shell).
-- [ ] Tests:
+- [x] Add `minimize_to_tray: bool` to `RawConfig` (serde default `true`) and to `ResolvedConfig`.
+- [x] Change the credits test to compare `SOURCES.md` and `assets/sounds/*.ogg` with the registry by membership, not by order.
+- [x] **Not yet wired** (`#[allow(dead_code)] // wired in task 12`): the field `ResolvedConfig::minimize_to_tray` (read only by the close decision in the shell).
+- [x] Tests:
   - the new template resolves without warnings, and only Rimshot has a sound hotkey (`CmdOrCtrl+Shift+1`);
   - Stop all is `CmdOrCtrl+Shift+0`;
   - a missing `minimize_to_tray` means true, and both explicit values parse;
   - `play` with no argument resolves to Rimshot;
   - update the registry tests (demo first, total size, durations).
-- [ ] Run the project test suite. It must pass before task 3.
+- [x] Run the project test suite. It must pass before task 3.
 
 ### Task 3: The sound list and a board keyed by sound, not by index
 

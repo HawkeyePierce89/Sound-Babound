@@ -66,16 +66,16 @@ macro_rules! builtin_sound {
     };
 }
 
-/// Every built-in sound: the demo chime first, then the CC0 set in the order of
-/// `scripts/convert-sounds.sh`'s `sources.txt` (credits in
-/// `assets/sounds/SOURCES.md`).
+/// Every built-in sound: the demo chime first, then the CC0 set in display
+/// order, Rimshot first (credits in `assets/sounds/SOURCES.md`, which follows
+/// `scripts/convert-sounds.sh`'s `sources.txt` order).
 pub static BUILTIN_SOUNDS: &[BuiltinSound] = &[
     builtin_sound!("demo", "Demo chime", "demo.wav"),
+    builtin_sound!("rimshot", "Rimshot"),
     builtin_sound!("airhorn", "Air horn"),
     builtin_sound!("drumroll", "Drum roll"),
     builtin_sound!("crickets", "Crickets"),
     builtin_sound!("applause", "Applause"),
-    builtin_sound!("rimshot", "Rimshot"),
     builtin_sound!("sad-trombone", "Sad trombone"),
     builtin_sound!("bell", "Bell"),
     builtin_sound!("buzzer", "Buzzer"),
@@ -85,8 +85,13 @@ pub static BUILTIN_SOUNDS: &[BuiltinSound] = &[
     builtin_sound!("slide-whistle", "Slide whistle"),
 ];
 
-/// The demo chime, the default of the headless `play`.
+/// The demo chime. It stays in the registry so existing configs that name
+/// `builtin:demo` keep working; the default template no longer lists it.
+#[cfg(test)]
 pub static DEMO: &BuiltinSound = &BUILTIN_SOUNDS[0];
+
+/// Rimshot, the sound the headless `play` plays without an argument.
+pub static DEFAULT_SOUND: &BuiltinSound = &BUILTIN_SOUNDS[1];
 
 /// Looks a built-in sound up by name (the part after `builtin:`), ignoring case.
 pub fn builtin(name: &str) -> Option<&'static BuiltinSound> {
@@ -98,9 +103,10 @@ pub fn builtin(name: &str) -> Option<&'static BuiltinSound> {
 /// Commented config template written on first start.
 pub const DEFAULT_CONFIG: &str = r#"# Sound-Babound configuration.
 #
-# Edit this file, then choose "Reload config" in the tray menu.
-# "Settings…" in the tray menu adds, removes and renames sounds and sets
-# their hotkeys; it keeps the comments and every other key in this file.
+# The main window lists the sounds, plays each one and sets its hotkey; it
+# adds sound files and removes them. Every change there is saved here at
+# once, keeping the comments and every other key in this file. If you edit
+# this file by hand, choose "Reload config" in the tray menu.
 #
 # Hotkey syntax: modifiers and one key joined with "+", for example
 #   "CmdOrCtrl+Shift+1", "Ctrl+Alt+F5", "Cmd+Shift+A", "Alt+Space".
@@ -111,7 +117,8 @@ pub const DEFAULT_CONFIG: &str = r#"# Sound-Babound configuration.
 #   Num0-Num9 (numpad), and punctuation such as Minus, Equal, Comma, Period,
 #   Slash, Semicolon, Quote, Backquote, BracketLeft, BracketRight, Backslash.
 # Names are case-insensitive. An invalid or duplicate hotkey is skipped with
-# a warning in the log; the sound stays playable from the tray menu.
+# a warning in the log; the sound stays playable from the window and the
+# tray menu.
 
 # Overall volume applied to every sound, from 0.0 (silent) to 4.0.
 # Default: 1.0.
@@ -119,6 +126,11 @@ master_gain = 1.0
 
 # Hotkey that stops every sound that is playing. Optional.
 stop_all_hotkey = "CmdOrCtrl+Shift+0"
+
+# What closing the main window does ("Minimize to tray" in the window): true
+# hides it and keeps the app running in the tray (the hotkeys keep working),
+# false quits the app. Default: true.
+# minimize_to_tray = true
 
 # Mic to call: send the sounds, mixed with your microphone, into a voice or
 # video call through a virtual audio cable. Off by default. The tray item
@@ -140,18 +152,23 @@ enabled = false
 sound_gain = 1.0
 mic_gain = 1.0
 
-# One [[sound]] block per sound.
-#   name   - label shown in the tray menu (required)
+# One [[sound]] block per sound, in the order the main window shows them.
+#   name   - label shown in the main window and the tray menu (required)
 #   path   - audio file (WAV, FLAC, OGG Vorbis or MP3), required. Absolute
 #            paths are used as-is; relative paths are resolved against the
 #            folder this file lives in. "builtin:<name>" plays a sound
 #            embedded in the app. The built-in sounds are listed below; their
 #            credits are in SOURCES.md (crates/app/assets/sounds/ in the
-#            source), and "Add built-in…" in the settings window adds them.
-#   hotkey - global hotkey that plays the sound (optional). The built-in
-#            sounds have none: set one in the settings window, or add a
-#            hotkey line here.
+#            source). The main window always lists every built-in sound,
+#            with or without an entry here.
+#   hotkey - global hotkey that plays the sound (optional). Set one in the
+#            main window, or add a hotkey line here.
 #   gain   - per-sound volume from 0.0 to 4.0 (optional, default 1.0)
+[[sound]]
+name = "Rimshot"
+path = "builtin:rimshot"
+hotkey = "CmdOrCtrl+Shift+1"
+
 [[sound]]
 name = "Air horn"
 path = "builtin:airhorn"
@@ -167,10 +184,6 @@ path = "builtin:crickets"
 [[sound]]
 name = "Applause"
 path = "builtin:applause"
-
-[[sound]]
-name = "Rimshot"
-path = "builtin:rimshot"
 
 [[sound]]
 name = "Sad trombone"
@@ -222,6 +235,13 @@ pub struct RawConfig {
     pub sounds: Vec<RawSound>,
     #[serde(default)]
     pub mic: RawMic,
+    /// Whether closing the main window hides it (true) or quits the app.
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
+}
+
+fn default_minimize_to_tray() -> bool {
+    true
 }
 
 impl Default for RawConfig {
@@ -231,6 +251,7 @@ impl Default for RawConfig {
             stop_all_hotkey: None,
             sounds: Vec::new(),
             mic: RawMic::default(),
+            minimize_to_tray: default_minimize_to_tray(),
         }
     }
 }
@@ -354,6 +375,9 @@ pub struct ResolvedConfig {
     pub stop_all_hotkey: Option<HotKey>,
     pub sounds: Vec<ResolvedSound>,
     pub mic: MicConfig,
+    /// Whether closing the main window hides it (true) or quits the app.
+    #[allow(dead_code)] // wired in task 12
+    pub minimize_to_tray: bool,
 }
 
 /// The validated `[mic]` table.
@@ -586,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn default_template_lists_the_builtin_set_without_hotkeys() {
+    fn default_template_lists_the_builtin_set_with_rimshot_on_a_hotkey() {
         let raw = parse(DEFAULT_CONFIG).unwrap();
         assert_eq!(raw.master_gain, 1.0);
         assert_eq!(raw.stop_all_hotkey.as_deref(), Some("CmdOrCtrl+Shift+0"));
@@ -602,8 +626,12 @@ mod tests {
             .map(|sound| (sound.name.clone(), sound.path.clone()))
             .collect();
         assert_eq!(listed, expected);
-        for sound in &raw.sounds {
+        assert_eq!(raw.sounds[0].name, "Rimshot");
+        assert_eq!(raw.sounds[0].hotkey.as_deref(), Some("CmdOrCtrl+Shift+1"));
+        for sound in &raw.sounds[1..] {
             assert_eq!(sound.hotkey, None, "{}", sound.name);
+        }
+        for sound in &raw.sounds {
             assert_eq!(sound.gain, 1.0, "{}", sound.name);
             assert!(
                 matches!(
@@ -617,6 +645,27 @@ mod tests {
         // The file example stays commented out.
         assert!(DEFAULT_CONFIG.contains("# hotkey = \"CmdOrCtrl+Shift+2\""));
         assert_eq!(raw.mic, RawMic::default());
+        // The setting is documented, commented out, and means true.
+        assert!(DEFAULT_CONFIG.contains("\n# minimize_to_tray = true\n"));
+        assert!(raw.minimize_to_tray);
+        // The old dialog's wording is gone.
+        assert!(!DEFAULT_CONFIG.contains("Settings…"));
+        assert!(!DEFAULT_CONFIG.contains("Add built-in"));
+        assert!(!DEFAULT_CONFIG.contains("settings window"));
+    }
+
+    #[test]
+    fn minimize_to_tray_defaults_to_true_and_parses_both_values() {
+        assert!(parse("").unwrap().minimize_to_tray);
+        assert!(parse("master_gain = 0.5\n").unwrap().minimize_to_tray);
+        assert!(parse("minimize_to_tray = true\n").unwrap().minimize_to_tray);
+        assert!(
+            !parse("minimize_to_tray = false\n")
+                .unwrap()
+                .minimize_to_tray
+        );
+        let err = parse("minimize_to_tray = \"no\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("minimize_to_tray"), "{err:#}");
     }
 
     #[test]
@@ -1076,6 +1125,9 @@ mod tests {
             );
         }
         assert_eq!(BUILTIN_SOUNDS[0].name, "demo");
+        assert_eq!(BUILTIN_SOUNDS[1].name, "rimshot");
+        assert_eq!(DEFAULT_SOUND, builtin("rimshot").unwrap());
+        assert_eq!(BUILTIN_SOUNDS.len(), 13);
     }
 
     #[test]
@@ -1107,32 +1159,39 @@ mod tests {
         for row in &rows {
             assert!(row.ends_with("| CC0 1.0 |"), "not CC0: {row}");
         }
-        // Both follow `sources.txt` order.
+        // `SOURCES.md` follows `sources.txt` order and the registry follows
+        // display order, so they are compared as sets.
         let listed: Vec<&str> = rows
             .iter()
             .filter_map(|row| row.strip_prefix("| `builtin:")?.split('`').next())
             .collect();
-        let expected: Vec<&str> = BUILTIN_SOUNDS
+        let listed_set: std::collections::BTreeSet<&str> = listed.iter().copied().collect();
+        assert_eq!(listed_set.len(), listed.len(), "duplicate row: {listed:?}");
+        let expected: std::collections::BTreeSet<&str> = BUILTIN_SOUNDS
             .iter()
             .filter(|entry| entry.name != "demo")
             .map(|entry| entry.name)
             .collect();
-        assert_eq!(listed, expected);
+        assert_eq!(listed_set, expected);
     }
 
     #[test]
-    fn every_ogg_in_the_assets_folder_is_a_registry_entry() {
-        let mut found = 0;
+    fn the_ogg_files_in_the_assets_folder_are_the_registry_without_the_demo() {
+        let mut found = std::collections::BTreeSet::new();
         for item in fs::read_dir(sounds_dir()).unwrap() {
             let path = item.unwrap().path();
             if path.extension().and_then(OsStr::to_str) != Some("ogg") {
                 continue;
             }
-            found += 1;
             let stem = path.file_stem().and_then(OsStr::to_str).unwrap();
-            assert!(builtin(stem).is_some(), "{stem}.ogg is not in the registry");
+            found.insert(stem.to_owned());
         }
-        assert_eq!(found, BUILTIN_SOUNDS.len() - 1);
+        let expected: std::collections::BTreeSet<String> = BUILTIN_SOUNDS
+            .iter()
+            .filter(|entry| entry.name != "demo")
+            .map(|entry| entry.name.to_owned())
+            .collect();
+        assert_eq!(found, expected);
     }
 
     #[test]

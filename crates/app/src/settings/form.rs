@@ -314,7 +314,8 @@ path = "sounds/airhorn.mp3"
         let form = SettingsForm::from_text(config::DEFAULT_CONFIG);
         assert!(form.editable(), "{:?}", form.error());
         assert_eq!(form.rows().len(), config::BUILTIN_SOUNDS.len() - 1);
-        assert!(form.rows().iter().all(|row| row.hotkey.is_none()));
+        assert_eq!(form.rows()[0].hotkey.as_deref(), Some("CmdOrCtrl+Shift+1"));
+        assert!(form.rows()[1..].iter().all(|row| row.hotkey.is_none()));
         assert!(form.can_save());
     }
 

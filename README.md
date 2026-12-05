@@ -89,13 +89,13 @@ While a window opened from the tray's "Settings…" item is open, the tray's glo
 ### Headless playback
 
 ```sh
-sound-babound play               # plays the embedded demo chime
+sound-babound play               # plays the built-in Rimshot
 sound-babound play path/to/file.mp3
 sound-babound play builtin:airhorn   # a built-in sound
 sound-babound play --output-only builtin:airhorn   # never into the virtual mic
 ```
 
-`builtin:<name>` is resolved the same way as in the config file, ignoring case; the names are listed in [`SOURCES.md`](crates/app/assets/sounds/SOURCES.md), plus `builtin:demo`, the chime `play` plays without an argument, and an unknown name fails with the list of available ones. `play` decodes the file first, so a bad file fails right away with an error that names it. It then plays the sound through the default output device and exits when the sound has finished. Ctrl+C stops it. If no output stream comes up within 10 seconds, it exits with an error. If the sound is still playing 10 seconds after its own length (for example because the output device went away and no other device took over), it exits with an error too. Any failure prints a readable message and exits with code 1.
+`builtin:<name>` is resolved the same way as in the config file, ignoring case; the names are listed in [`SOURCES.md`](crates/app/assets/sounds/SOURCES.md), plus `builtin:demo`, a short chime; `play` without an argument plays `builtin:rimshot`, and an unknown name fails with the list of available ones. `play` decodes the file first, so a bad file fails right away with an error that names it. It then plays the sound through the default output device and exits when the sound has finished. Ctrl+C stops it. If no output stream comes up within 10 seconds, it exits with an error. If the sound is still playing 10 seconds after its own length (for example because the output device went away and no other device took over), it exits with an error too. Any failure prints a readable message and exits with code 1.
 
 With `[mic] enabled = true` in the config file, `play` also plays the sound into the virtual microphone. It waits up to 3 seconds for the virtual device; if that does not come up, it warns and plays on the default output only. `play` never opens your real microphone, and on Linux it does not create the virtual device (only the tray does). It reads the config file but never creates it; a missing or malformed file means the defaults (mic off), with a note. With `--output-only`, `play` plays on the default output only and never into the virtual microphone, even when `[mic] enabled = true`; it does not wait for the virtual device either.
 
@@ -192,7 +192,7 @@ Gains outside [0, 4] are clamped, with a warning in the log. "Reload config" app
 
 Path forms:
 
-- `builtin:<name>` is a sound embedded in the binary, for example `builtin:airhorn` (names are case-insensitive). The twelve sounds of the default config are listed with their credits in [`SOURCES.md`](crates/app/assets/sounds/SOURCES.md), and `builtin:demo` is a short chime. Built-in sounds have no hotkey until you set one.
+- `builtin:<name>` is a sound embedded in the binary, for example `builtin:airhorn` (names are case-insensitive). The twelve sounds of the default config are listed with their credits in [`SOURCES.md`](crates/app/assets/sounds/SOURCES.md), and `builtin:demo` is a short chime. In the default config Rimshot plays on `CmdOrCtrl+Shift+1`; the other built-in sounds have no hotkey until you set one.
 - Absolute paths are used as they are.
 - Relative paths are resolved against the folder that contains `config.toml`.
 

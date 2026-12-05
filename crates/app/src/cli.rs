@@ -2,7 +2,7 @@
 //!
 //! With no subcommand the app runs in tray mode. `play [FILE]` plays a single
 //! sound headlessly and exits; `FILE` is a path or `builtin:<name>`, and
-//! without it `play` plays the embedded demo.
+//! without it `play` plays the built-in Rimshot.
 //! `mic-check` reports whether the virtual microphone can work, without
 //! opening a stream. `settings` opens the settings window.
 
@@ -36,7 +36,7 @@ pub enum Command {
         /// Audio file to play (WAV, FLAC, OGG Vorbis, MP3), or a sound built
         /// into the app as `builtin:<name>` (for example `builtin:airhorn`;
         /// the names are in `SOURCES.md`, and an unknown one lists them).
-        /// Omit it to play the embedded demo chime.
+        /// Omit it to play the built-in Rimshot.
         file: Option<PathBuf>,
         /// Play on the default output only, never into the virtual mic,
         /// whatever `[mic] enabled` says.
@@ -78,7 +78,7 @@ const MAX_OUTPUT_LATENCY: Duration = Duration::from_secs(5);
 /// so without a limit `play` would wait forever.
 const FINISH_MARGIN: Duration = Duration::from_secs(10);
 
-/// Plays `file` (or the embedded demo) through the default output device and
+/// Plays `file` (or the built-in Rimshot) through the default output device and
 /// returns once it has finished. With the mic enabled in the config, it also
 /// plays on the virtual mic, unless `output_only` is set.
 ///
@@ -222,18 +222,18 @@ fn output_drain(latency: Duration) -> Duration {
 }
 
 /// Decodes the sound `play` should play: `file` if given, otherwise the
-/// embedded demo. A UTF-8 argument goes through the same resolver as the
+/// built-in Rimshot. A UTF-8 argument goes through the same resolver as the
 /// config, so `builtin:<name>` names an embedded sound and any other text is a
 /// file path relative to the working directory. This is the same decode path
 /// the tray uses.
 pub fn load_play_sound(file: Option<&Path>) -> Result<Sound> {
     play_source(file)?.load().with_context(|| match file {
         Some(path) => format!("cannot play {}", path.display()),
-        None => "cannot decode the embedded demo".to_string(),
+        None => format!("cannot decode {}", crate::config::DEFAULT_SOUND.path),
     })
 }
 
-/// The sound `play` names: the demo without an argument, a UTF-8 argument
+/// The sound `play` names: Rimshot without an argument, a UTF-8 argument
 /// through the config's resolver (relative to the working directory), and a
 /// non-UTF-8 one always as a file.
 fn play_source(file: Option<&Path>) -> Result<SoundSource> {
@@ -243,7 +243,7 @@ fn play_source(file: Option<&Path>) -> Result<SoundSource> {
                 .map_err(|err| anyhow::anyhow!("cannot play {}: {err}", path.display())),
             None => Ok(SoundSource::File(path.to_path_buf())),
         },
-        None => Ok(SoundSource::Builtin(crate::config::DEMO)),
+        None => Ok(SoundSource::Builtin(crate::config::DEFAULT_SOUND)),
     }
 }
 
@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn play_without_file_uses_demo() {
+    fn play_without_file_parses_with_no_file() {
         let cli = Cli::try_parse_from(["sound-babound", "play"]).unwrap();
         assert_eq!(
             cli.command,
@@ -431,10 +431,9 @@ mod tests {
     }
 
     #[test]
-    fn embedded_demo_decodes_through_cli_path() {
+    fn no_argument_decodes_rimshot_through_cli_path() {
         let sound = load_play_sound(None).unwrap();
-        assert_eq!(sound.label(), crate::config::DEMO.path);
-        assert_eq!(sound.sample_rate(), 44_100);
+        assert_eq!(sound.label(), "builtin:rimshot");
         assert!(sound.frames() > 0);
     }
 
@@ -465,11 +464,12 @@ mod tests {
     }
 
     #[test]
-    fn no_argument_is_the_demo() {
+    fn no_argument_is_rimshot() {
         assert_eq!(
             play_source(None).unwrap(),
-            SoundSource::Builtin(crate::config::DEMO)
+            SoundSource::Builtin(crate::config::builtin("rimshot").unwrap())
         );
+        assert_eq!(crate::config::DEFAULT_SOUND.label, "Rimshot");
     }
 
     #[cfg(unix)]
@@ -515,7 +515,7 @@ mod tests {
         let path = dir.path().join("demo.wav");
         std::fs::write(&path, crate::config::DEMO.bytes).unwrap();
         let from_file = load_play_sound(Some(&path)).unwrap();
-        let embedded = load_play_sound(None).unwrap();
+        let embedded = load_play_sound(Some(Path::new("builtin:demo"))).unwrap();
         assert_eq!(from_file.frames(), embedded.frames());
         assert_eq!(from_file.channels(), embedded.channels());
     }

@@ -174,6 +174,7 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
             stop_all_hotkey,
             sounds,
             mic,
+            minimize_to_tray: raw.minimize_to_tray,
         },
         warnings,
     )
@@ -309,8 +310,21 @@ mod tests {
             ))
         );
         assert_eq!(resolved.sounds.len(), config::BUILTIN_SOUNDS.len() - 1);
-        assert!(resolved.sounds.iter().all(|sound| sound.hotkey.is_none()));
+        assert_eq!(resolved.sounds[0].name, "Rimshot");
+        assert_eq!(
+            resolved.sounds[0].hotkey,
+            Some(HotKey::new(
+                Some(cmd_or_ctrl() | Modifiers::SHIFT),
+                Code::Digit1
+            ))
+        );
+        assert!(
+            resolved.sounds[1..]
+                .iter()
+                .all(|sound| sound.hotkey.is_none())
+        );
         assert_eq!(resolved.mic, MicConfig::default());
+        assert!(resolved.minimize_to_tray);
     }
 
     #[test]

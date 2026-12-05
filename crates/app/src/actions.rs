@@ -585,6 +585,7 @@ mod tests {
                 entry("three", Some(hk(Code::Digit3))),
             ],
             mic: MicConfig::default(),
+            minimize_to_tray: true,
         }
     }
 
@@ -650,6 +651,7 @@ mod tests {
             stop_all_hotkey: None,
             sounds: Vec::new(),
             mic: MicConfig::default(),
+            minimize_to_tray: true,
         });
         assert!(map.sound_items().is_empty());
         assert!(map.hotkeys().is_empty());
@@ -715,15 +717,22 @@ mod tests {
     }
 
     #[test]
-    fn the_default_template_puts_every_builtin_in_the_menu_with_only_stop_all_bound() {
+    fn the_default_template_puts_every_builtin_in_the_menu_with_rimshot_and_stop_all_bound() {
         let board = fallback_board().unwrap();
         let map = board.map();
         assert_eq!(item_labels(&board), template_labels());
         for (index, item) in map.sound_items().iter().enumerate() {
             assert_eq!(map.for_menu_id(&item.menu_id), Some(Action::Play(index)));
         }
-        assert_eq!(map.hotkeys().len(), 1);
-        assert_eq!(map.for_hotkey(map.hotkeys()[0].id()), Some(Action::StopAll));
+        assert_eq!(map.hotkeys().len(), 2);
+        let actions: Vec<Option<Action>> = map
+            .hotkeys()
+            .iter()
+            .map(|hotkey| map.for_hotkey(hotkey.id()))
+            .collect();
+        assert!(actions.contains(&Some(Action::StopAll)), "{actions:?}");
+        // Rimshot is the first sound.
+        assert!(actions.contains(&Some(Action::Play(0))), "{actions:?}");
     }
 
     #[test]

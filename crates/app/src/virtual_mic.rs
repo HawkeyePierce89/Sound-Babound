@@ -667,6 +667,7 @@ mod tests {
             stop_all_hotkey: None,
             sounds: Vec::new(),
             mic: MicConfig::default(),
+            minimize_to_tray: true,
         }
     }
 
