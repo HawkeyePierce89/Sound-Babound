@@ -1,7 +1,8 @@
 #![cfg(target_os = "macos")]
 //! The helpers of `scripts/driver-common.sh`, sourced by bash with fake tools
 //! in a temp dir: `find_artifact_dir`, `device_listed`, `wait_for_device`
-//! (with `sleep` stubbed) and `macos_at_least` (with `sw_vers` stubbed).
+//! (with `sleep` stubbed), `macos_at_least` (with `sw_vers` stubbed) and the
+//! signature checks `is_ad_hoc` and `has_developer_id` (with `codesign` faked).
 //! Nothing here restarts the audio server or runs the real listing tool.
 
 use std::fs;
@@ -210,5 +211,55 @@ fn macos_at_least_compares_major_and_minor() {
             ok,
             "{version} >= {major}.{minor}"
         );
+    }
+}
+
+/// Writes an executable fake `codesign` into `dir` that prints `first` on
+/// stderr, then many more lines, as the real one does after the line a check
+/// matches.
+fn fake_codesign(dir: &Path, first: &str) {
+    let path = dir.join("codesign");
+    let script = format!(
+        "#!/bin/sh\n{{ printf '%s\\n' 'Executable=/x' '{first}'; i=0; while [ $i -lt 20000 ]; do echo \"Sealed Resources line $i\"; i=$((i+1)); done; }} >&2\n"
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn signature_checks_match_under_pipefail_with_output_after_the_match() {
+    let tmp = TempDir::new();
+    let check = "set -o pipefail; PATH=\"$1:$PATH\"; \"$2\" /some/path";
+    let cases = [
+        ("Signature=adhoc", "is_ad_hoc", 0),
+        ("Signature=adhoc", "has_developer_id", 1),
+        (
+            "Authority=Developer ID Application: Someone (TEAM)",
+            "has_developer_id",
+            0,
+        ),
+        (
+            "Authority=Developer ID Application: Someone (TEAM)",
+            "is_ad_hoc",
+            1,
+        ),
+        (
+            "Authority=Apple Development: Someone",
+            "has_developer_id",
+            1,
+        ),
+    ];
+    for (index, (first, helper, want)) in cases.into_iter().enumerate() {
+        let dir = tmp.0.join(format!("case{index}"));
+        fs::create_dir_all(&dir).unwrap();
+        fake_codesign(&dir, first);
+        // Repeated, since the failure it guards against was a race.
+        for _ in 0..5 {
+            assert_eq!(
+                run(check, &[text(&dir), helper]).0,
+                want,
+                "{helper} {first}"
+            );
+        }
     }
 }

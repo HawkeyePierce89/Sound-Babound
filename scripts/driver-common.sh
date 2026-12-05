@@ -116,7 +116,24 @@ find_artifact_dir() {
     return 1
 }
 
+# Prints the signature details of <path> (`codesign -dv`, nothing useful for
+# an unsigned one). The details are captured whole before any match: piping
+# codesign into `grep -q` would let grep close the pipe at its first match,
+# killing codesign with SIGPIPE, which `pipefail` turns into a failed match.
+signature_details() {
+    codesign -dv --verbose=2 "$1" 2>&1 || true
+}
+
 # Succeeds when <path> carries an ad hoc signature.
 is_ad_hoc() {
-    codesign -dv "$1" 2>&1 | grep -q '^Signature=adhoc'
+    local details
+    details="$(signature_details "$1")"
+    grep -q '^Signature=adhoc' <<<"$details"
+}
+
+# Succeeds when <path> is signed with a Developer ID Application identity.
+has_developer_id() {
+    local details
+    details="$(signature_details "$1")"
+    grep -q '^Authority=Developer ID Application:' <<<"$details"
 }

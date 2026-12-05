@@ -34,7 +34,7 @@ tool="$release/$LIST_TOOL"
 # Only a Developer ID signature can be notarized.
 for path in "$bundle" "$tool"; do
     codesign --verify --strict "$path" || die "the signature of $path does not verify"
-    if is_ad_hoc "$path" || ! codesign -dv --verbose=2 "$path" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+    if is_ad_hoc "$path" || ! has_developer_id "$path"; then
         die "$path is not signed with a Developer ID Application identity; rebuild with SOUND_BABOUND_SIGN_IDENTITY set"
     fi
 done
