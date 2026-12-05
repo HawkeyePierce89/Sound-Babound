@@ -1,15 +1,18 @@
 #![cfg(target_os = "macos")]
 //! The helpers of `scripts/driver-common.sh`, sourced by bash with fake tools
-//! in a temp dir: `find_artifact_dir`, `device_listed`, `wait_for_device`
-//! (with `sleep` stubbed), `macos_at_least` (with `sw_vers` stubbed) and the
-//! signature checks `is_ad_hoc` and `has_developer_id` (with `codesign` faked).
-//! Nothing here restarts the audio server or runs the real listing tool.
+//! in a temp dir: `find_artifact_dir`, `device_listed`, `listing_within` and
+//! `restart_and_confirm` (with a fake clock that a stubbed `sleep` advances,
+//! fake `audio_server_pid` and `process_alive` timelines and fake restart
+//! commands), `macos_at_least` (with `sw_vers` stubbed) and the signature
+//! checks `is_ad_hoc` and `has_developer_id` (with `codesign` faked). Nothing
+//! here restarts the audio server or runs the real listing tool.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 /// The device UID, read from its one definition in `src/ids.rs`.
 fn device_uid() -> &'static str {
@@ -165,28 +168,301 @@ fn device_listed_counts_only_a_successful_listing() {
     assert_eq!(run(listed, &[text(&failing)]).0, 2);
 }
 
+/// The fakes `restart_and_confirm` runs against, defined in bash before the
+/// call. They keep their state in files under `$fake` (the first argument),
+/// since some are called in command substitutions:
+/// - the clock, in tenths of a second: `now_seconds` prints whole seconds,
+///   and the stubbed `sleep` advances it by its argument (0.1 or 1) after a
+///   real pause (50 ms for a listing poll, 10 ms otherwise), so a background
+///   listing gets real time to run: a listing that takes up to 2 s in real
+///   time still fits the window, also under the load of parallel tests;
+/// - the coreaudiod timeline: line `n` of `$fake/pids` is the server's pid
+///   during second `n` (the last line holds from then on, an empty line means
+///   no server); `audio_server_pid` prints the current one and
+///   `process_alive` succeeds for it only;
+/// - `killall` and `launchctl` append their names to `$fake/calls` and exit
+///   with `$fake/killall` and `$fake/launchctl` (0 when missing);
+///   `macos_at_least` says 14.4 or later.
+const FAKES: &str = r#"
+fake="$1"
+DEVICE_WAIT_SECONDS=5
+echo 0 > "$fake/clock"
+now_seconds() { echo $(( $(cat "$fake/clock") / 10 )); }
+sleep() {
+    local step=10 pause=0.01
+    if [[ "$1" == 0.1 ]]; then step=1; pause=0.05; fi
+    /bin/sleep "$pause"
+    echo $(( $(cat "$fake/clock") + step )) > "$fake/clock"
+}
+server_pid() { sed -n "$(( $(now_seconds) + 1 ))p" "$fake/pids"; }
+current_pid() {
+    local pid lines
+    lines="$(wc -l < "$fake/pids")"
+    if (( $(now_seconds) < lines )); then pid="$(server_pid)"; else pid="$(tail -n 1 "$fake/pids")"; fi
+    echo "$pid"
+}
+audio_server_pid() { local pid; pid="$(current_pid)"; [[ -n "$pid" ]] || return 1; echo "$pid"; }
+process_alive() { [[ "$1" == "$(current_pid)" ]]; }
+killall() { echo killall >> "$fake/calls"; return "$(cat "$fake/killall" 2>/dev/null || echo 0)"; }
+launchctl() { echo launchctl >> "$fake/calls"; return "$(cat "$fake/launchctl" 2>/dev/null || echo 0)"; }
+macos_at_least() { return 0; }
+"#;
+
+/// What one `restart_and_confirm` call did.
+#[derive(Debug)]
+struct Confirm {
+    status: i32,
+    /// The fake clock when it returned, in whole seconds.
+    ended_at: u64,
+    /// The restart commands it ran, in order.
+    calls: Vec<String>,
+}
+
+/// Runs `restart_and_confirm <want> <tool>` under `set -euo pipefail`, as the
+/// install scripts do, against the fakes of [`FAKES`] in `dir`, with the
+/// server timeline `pids` (one entry per second).
+fn confirm(dir: &Path, pids: &[&str], want: &str, tool: &str) -> Confirm {
+    fs::create_dir_all(dir).unwrap();
+    let mut timeline = pids.join("\n");
+    timeline.push('\n');
+    fs::write(dir.join("pids"), timeline).unwrap();
+    let script = format!(
+        "set -eo pipefail; {FAKES}\nstatus=0; restart_and_confirm \"$2\" \"$3\" || status=$?; echo \"result $status $(now_seconds)\""
+    );
+    let (code, stdout) = run(&script, &[text(dir), want, tool]);
+    assert_eq!(code, 0, "{stdout}");
+    let last = stdout.lines().last().unwrap();
+    let mut fields = last.strip_prefix("result ").unwrap().split(' ');
+    let status = fields.next().unwrap().parse().unwrap();
+    let ended_at = fields.next().unwrap().parse().unwrap();
+    let calls = fs::read_to_string(dir.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    Confirm {
+        status,
+        ended_at,
+        calls,
+    }
+}
+
+const CONFIRMED: i32 = 0;
+const REPLACEMENT_UNCONFIRMED: i32 = 1;
+const UID_UNCONFIRMED: i32 = 2;
+const RESTART_FAILED: i32 = 3;
+/// `DEVICE_WAIT_SECONDS` in [`FAKES`].
+const WINDOW: u64 = 5;
+
 #[test]
-fn wait_for_device_never_counts_a_failed_listing() {
+fn the_outcome_codes_match_the_helpers() {
+    let (code, stdout) = run(
+        "echo $RESTART_CONFIRMED $RESTART_REPLACEMENT_UNCONFIRMED $RESTART_UID_UNCONFIRMED $RESTART_FAILED",
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        stdout.trim(),
+        format!("{CONFIRMED} {REPLACEMENT_UNCONFIRMED} {UID_UNCONFIRMED} {RESTART_FAILED}")
+    );
+}
+
+#[test]
+fn a_new_server_and_a_listing_with_the_device_confirm_the_install() {
     let tmp = TempDir::new();
     let uid = device_uid();
-    let wait = "sleep() { :; }; DEVICE_WAIT_SECONDS=3; wait_for_device \"$1\" \"$2\"";
-    let cases = [
-        ("present", format!("{uid}\\tMic\\n"), 0, 0, 1),
-        ("present", String::new(), 0, 1, 3),
-        ("present", format!("{uid}\\tMic\\n"), 1, 1, 3),
-        ("absent", String::new(), 0, 0, 1),
-        ("absent", format!("{uid}\\tMic\\n"), 0, 1, 3),
-        ("absent", String::new(), 1, 1, 3),
-    ];
-    for (index, (want, listing, tool_status, status, listings)) in cases.into_iter().enumerate() {
-        let tool = fake_tool(&tmp.0, &format!("tool{index}"), &listing, tool_status);
-        assert_eq!(
-            run(wait, &[want, text(&tool)]).0,
-            status,
-            "{want} {listing:?} {tool_status}"
+    let tool = fake_tool(&tmp.0, "present", &format!("{uid}\\tMic\\n"), 0);
+    let result = confirm(
+        &tmp.0.join("fake"),
+        &["100", "", "200"],
+        "present",
+        text(&tool),
+    );
+    assert_eq!(result.status, CONFIRMED, "{result:?}");
+    assert_eq!(result.calls, ["killall"]);
+    assert!(result.ended_at <= WINDOW, "{result:?}");
+    assert_eq!(runs(&tool), 1);
+}
+
+#[test]
+fn the_old_server_still_running_leaves_the_replacement_unconfirmed() {
+    let tmp = TempDir::new();
+    let uid = device_uid();
+    let tool = fake_tool(&tmp.0, "present", &format!("{uid}\\tMic\\n"), 0);
+    let result = confirm(&tmp.0.join("fake"), &["100"], "present", text(&tool));
+    assert_eq!(result.status, REPLACEMENT_UNCONFIRMED, "{result:?}");
+    assert_eq!(result.ended_at, WINDOW, "{result:?}");
+    // No listing before a replacement is seen.
+    assert_eq!(runs(&tool), 0);
+
+    // No server at all after the old one is not a replacement either.
+    let result = confirm(&tmp.0.join("gone"), &["100", ""], "present", text(&tool));
+    assert_eq!(result.status, REPLACEMENT_UNCONFIRMED, "{result:?}");
+    assert_eq!(runs(&tool), 0);
+}
+
+#[test]
+fn an_unreadable_old_pid_still_restarts_but_confirms_no_replacement() {
+    let tmp = TempDir::new();
+    let uid = device_uid();
+    let tool = fake_tool(&tmp.0, "present", &format!("{uid}\\tMic\\n"), 0);
+    let result = confirm(&tmp.0.join("fake"), &["", "200"], "present", text(&tool));
+    assert_eq!(result.status, REPLACEMENT_UNCONFIRMED, "{result:?}");
+    assert_eq!(result.calls, ["killall"]);
+    assert_eq!(runs(&tool), 0);
+}
+
+#[test]
+fn both_restart_commands_failing_is_a_failed_restart() {
+    let tmp = TempDir::new();
+    let fake = tmp.0.join("fake");
+    fs::create_dir_all(&fake).unwrap();
+    fs::write(fake.join("killall"), "1").unwrap();
+    fs::write(fake.join("launchctl"), "1").unwrap();
+    let uid = device_uid();
+    let tool = fake_tool(&tmp.0, "present", &format!("{uid}\\tMic\\n"), 0);
+    let result = confirm(&fake, &["100", "", "200"], "present", text(&tool));
+    assert_eq!(result.status, RESTART_FAILED, "{result:?}");
+    assert_eq!(result.calls, ["killall", "launchctl"]);
+    assert_eq!(runs(&tool), 0);
+
+    // One failing command falls back to the other.
+    let fake = tmp.0.join("fallback");
+    fs::create_dir_all(&fake).unwrap();
+    fs::write(fake.join("killall"), "1").unwrap();
+    let result = confirm(&fake, &["100", "", "200"], "present", text(&tool));
+    assert_eq!(result.status, CONFIRMED, "{result:?}");
+    assert_eq!(result.calls, ["killall", "launchctl"]);
+}
+
+#[test]
+fn failed_listings_until_the_deadline_leave_the_device_unconfirmed() {
+    let tmp = TempDir::new();
+    let uid = device_uid();
+    for (index, want) in ["present", "absent"].into_iter().enumerate() {
+        let tool = fake_tool(
+            &tmp.0,
+            &format!("failing{index}"),
+            &format!("{uid}\\tMic\\n"),
+            1,
         );
-        assert_eq!(runs(&tool), listings, "{want} {listing:?} {tool_status}");
+        let result = confirm(
+            &tmp.0.join(format!("fake{index}")),
+            &["100", "200"],
+            want,
+            text(&tool),
+        );
+        assert_eq!(result.status, UID_UNCONFIRMED, "{want} {result:?}");
+        assert_eq!(result.ended_at, WINDOW, "{want} {result:?}");
+        // However many listings fit, depending on how long each took.
+        assert!(runs(&tool) >= 1, "{want} {result:?}");
     }
+}
+
+#[test]
+fn a_stalled_listing_is_killed_at_the_deadline() {
+    let tmp = TempDir::new();
+    let tool = tmp.0.join("stalled");
+    let pid_file = tmp.0.join("stalled.pid");
+    fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 600\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let started = Instant::now();
+    let result = confirm(&tmp.0.join("fake"), &["100", "200"], "present", text(&tool));
+    assert_eq!(result.status, UID_UNCONFIRMED, "{result:?}");
+    // The whole call ends within the window, on the fake clock and well
+    // before the tool would have.
+    assert_eq!(result.ended_at, WINDOW, "{result:?}");
+    assert!(started.elapsed() < Duration::from_secs(60));
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    let alive = Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the stalled listing {} still runs", pid.trim());
+}
+
+#[test]
+fn absent_is_confirmed_only_by_a_successful_listing_without_the_device() {
+    let tmp = TempDir::new();
+    let uid = device_uid();
+    let cases = [
+        ("gone", "Other\\tA\\n".to_string(), 0, CONFIRMED),
+        ("empty", String::new(), 0, CONFIRMED),
+        ("listed", format!("{uid}\\tMic\\n"), 0, UID_UNCONFIRMED),
+        ("failed", String::new(), 1, UID_UNCONFIRMED),
+    ];
+    for (name, listing, tool_status, want) in cases {
+        let tool = fake_tool(&tmp.0, name, &listing, tool_status);
+        let result = confirm(
+            &tmp.0.join(format!("fake-{name}")),
+            &["100", "200"],
+            "absent",
+            text(&tool),
+        );
+        assert_eq!(result.status, want, "{name} {result:?}");
+        assert!(result.ended_at <= WINDOW, "{name} {result:?}");
+    }
+
+    // A present device is confirmed only by a listing with it.
+    let tool = fake_tool(&tmp.0, "without", "Other\\tA\\n", 0);
+    let result = confirm(
+        &tmp.0.join("fake-without"),
+        &["100", "200"],
+        "present",
+        text(&tool),
+    );
+    assert_eq!(result.status, UID_UNCONFIRMED, "{result:?}");
+}
+
+#[test]
+fn no_listing_tool_confirms_the_replacement_but_not_the_device() {
+    let tmp = TempDir::new();
+    let result = confirm(&tmp.0.join("fake"), &["100", "200"], "absent", "");
+    assert_eq!(result.status, UID_UNCONFIRMED, "{result:?}");
+    // It returned as soon as the replacement was seen.
+    assert!(result.ended_at < WINDOW, "{result:?}");
+
+    let result = confirm(&tmp.0.join("old"), &["100"], "absent", "");
+    assert_eq!(result.status, REPLACEMENT_UNCONFIRMED, "{result:?}");
+}
+
+#[test]
+fn listing_within_reports_listed_not_listed_and_unavailable() {
+    let tmp = TempDir::new();
+    let uid = device_uid();
+    let within = format!("{FAKES}\nlisting_within 5 \"$2\"");
+    let fake = tmp.0.join("fake");
+    fs::create_dir_all(&fake).unwrap();
+    fs::write(fake.join("pids"), "100\n").unwrap();
+    for (name, listing, tool_status, want) in [
+        ("listed", format!("Other\\tA\\n{uid}\\tMic\\n"), 0, 0),
+        ("not-listed", format!("Other\\t{uid}\\n{uid}2\\tX\\n"), 0, 1),
+        ("failed", format!("{uid}\\tMic\\n"), 1, 2),
+    ] {
+        let tool = fake_tool(&tmp.0, name, &listing, tool_status);
+        assert_eq!(run(&within, &[text(&fake), text(&tool)]).0, want, "{name}");
+    }
+    // A deadline already reached runs nothing.
+    let tool = fake_tool(&tmp.0, "late", &format!("{uid}\\tMic\\n"), 0);
+    assert_eq!(
+        run(
+            &format!("{FAKES}\nlisting_within 0 \"$2\""),
+            &[text(&fake), text(&tool)]
+        )
+        .0,
+        2
+    );
+    assert_eq!(runs(&tool), 0);
 }
 
 #[test]

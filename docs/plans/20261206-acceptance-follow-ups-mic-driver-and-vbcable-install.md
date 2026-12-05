@@ -135,35 +135,35 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 - Modify: `scripts/uninstall-driver-macos.sh`
 - Modify: `crates/mic-driver/tests/scripts.rs`
 
-- [ ] `driver-common.sh`: add helpers that tests can override.
+- [x] `driver-common.sh`: add helpers that tests can override.
   - `now_seconds`: the clock.
   - `audio_server_pid`: prints the one `coreaudiod` pid, or fails.
   - `process_alive <pid>`.
-- [ ] `restart_audio_server` returns non-zero when both restart commands fail.
-- [ ] Add `listing_within <deadline> <tool>`.
+- [x] `restart_audio_server` returns non-zero when both restart commands fail.
+- [x] Add `listing_within <deadline> <tool>`.
   - It runs the tool in the background and polls it with `kill -0` and `sleep` until the deadline.
   - It kills a listing that is still running at the deadline.
   - It returns 0 for "listed", 1 for "not listed" and 2 for "unavailable" (failed or timed out). An unavailable listing never counts as present or absent.
-- [ ] Add `restart_and_confirm <present|absent> <tool>`.
+- [x] Add `restart_and_confirm <present|absent> <tool>`.
   - Read the old pid before the restart. An unreadable pid leaves the replacement unconfirmed, but the restart is still requested.
   - Restart. If both commands fail, the result is "restart failed".
   - The deadline is one `DEVICE_WAIT_SECONDS` window from the request. It covers replacement detection and the UID check, including the time spent inside a listing.
   - Wait for a live pid that differs from the old one while the old process is gone. A missing pid during shutdown is not evidence.
   - Only then list, with every listing bounded by the remaining window, until a successful listing shows the expected result for the UID.
   - Return a distinct code for each outcome: confirmed, replacement unconfirmed, UID result unconfirmed, restart failed.
-- [ ] `install-driver-macos.sh` and `uninstall-driver-macos.sh`: call `restart_and_confirm`. On anything but confirmed, exit non-zero and say:
+- [x] `install-driver-macos.sh` and `uninstall-driver-macos.sh`: call `restart_and_confirm`. On anything but confirmed, exit non-zero and say:
   - which of the two stayed unconfirmed (the replacement server or the UID result), or that both restart commands failed;
   - that the files were already copied (install) or removed (uninstall);
   - the advice to restart the Mac, worded as advice and not as a promise.
-- [ ] Keep the uninstall special cases:
+- [x] Keep the uninstall special cases:
   - the bundle is already absent: exit 0 and do nothing;
   - the listing tool is missing: the replacement is still confirmed, then the script reports that the removal is unconfirmed, exits 1 and gives the same advice.
-- [ ] Tests in `tests/scripts.rs`. Each test sources the helpers with:
+- [x] Tests in `tests/scripts.rs`. Each test sources the helpers with:
   - a fake clock advanced by a stubbed `sleep`;
   - fake `audio_server_pid` and `process_alive` sequences;
   - fake restart commands (`killall` and `launchctl` as functions, `macos_at_least` stubbed);
   - fake listing tools.
-- [ ] Test cases:
+- [x] Test cases:
   - the old pid, then none, then a new pid, then a listing with the UID: confirmed;
   - an unchanged pid until the deadline: replacement unconfirmed, and no listing ran;
   - an unreadable old pid: replacement unconfirmed;
@@ -171,7 +171,7 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
   - failed listings until the deadline: UID result unconfirmed;
   - a stalled listing (a tool that blocks) is killed at the deadline, the whole call ends within the window and the result is unconfirmed;
   - `absent` is confirmed only by a successful listing without the UID.
-- [ ] Run `bash -n` on every Bash script, then `cargo test -p sound-babound-mic`. Both must pass before Task 4.
+- [x] Run `bash -n` on every Bash script, then `cargo test -p sound-babound-mic`. Both must pass before Task 4.
 
 ### Task 4: Install flow: exit outcomes and note arming
 

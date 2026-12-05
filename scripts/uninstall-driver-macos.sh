@@ -32,18 +32,30 @@ echo "Removing $dest"
 echo "warning: all audio on this Mac stops for a moment while the audio server restarts" >&2
 rm -rf "$dest"
 
-restart_audio_server
-
+have_tool=1
 if [[ -z "$tool" || ! -x "$tool" ]]; then
-    echo "Removed $dest, but the removal is not confirmed: no $LIST_TOOL found${given:+ in $given}." >&2
-    exit 1
+    have_tool=0
+    tool=""
 fi
 
-# Only a listing that exited 0 and lacks the device counts.
-echo "Waiting up to ${DEVICE_WAIT_SECONDS} s for \"Sound-Babound Mic\" to disappear…"
-if ! wait_for_device absent "$tool"; then
-    echo "Removed $dest, but the removal is not confirmed: the device was still listed, or the listing failed, for ${DEVICE_WAIT_SECONDS} s." >&2
-    exit 1
-fi
+status=0
+echo "Waiting up to ${DEVICE_WAIT_SECONDS} s for the audio server to restart${tool:+ and \"Sound-Babound Mic\" to disappear}…"
+restart_and_confirm absent "$tool" || status=$?
+case "$status" in
+"$RESTART_CONFIRMED") ;;
+"$RESTART_REPLACEMENT_UNCONFIRMED")
+    die "removed $dest, but the restart of the audio server is not confirmed: no new coreaudiod process was seen replacing the old one within ${DEVICE_WAIT_SECONDS} s. $RESTART_ADVICE"
+    ;;
+"$RESTART_UID_UNCONFIRMED")
+    if [[ "$have_tool" -eq 0 ]]; then
+        die "removed $dest and the audio server restarted, but the removal is not confirmed: no $LIST_TOOL found${given:+ in $given}. $RESTART_ADVICE"
+    fi
+    # Only a listing that exited 0 and lacks the device counts.
+    die "removed $dest and the audio server restarted, but the removal is not confirmed: the device was still listed, or the listing failed, for ${DEVICE_WAIT_SECONDS} s. $RESTART_ADVICE"
+    ;;
+*)
+    die "removed $dest, but the audio server was not restarted: both restart commands (killall coreaudiod and launchctl kickstart) failed. $RESTART_ADVICE"
+    ;;
+esac
 
 echo "Uninstalled: \"Sound-Babound Mic\" is gone."
