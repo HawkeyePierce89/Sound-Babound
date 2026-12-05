@@ -266,23 +266,23 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 - Modify: `crates/app/src/platform/{mod.rs,windows.rs,windows_installer.rs}`
 - Modify: `crates/app/src/app.rs`
 
-- [ ] `install/mod.rs`: add `ElevationOwner`, a cloneable shared slot `Arc<Mutex<Option<isize>>>`.
+- [x] `install/mod.rs`: add `ElevationOwner`, a cloneable shared slot `Arc<Mutex<Option<isize>>>`.
   - It has `set(Option<isize>)` and `current()`.
   - A poisoned lock is recovered.
   - `launch_elevated` gains an `owner: Option<isize>` parameter.
-- [ ] `runner::attempt` and `run_attempt` take the `ElevationOwner`. They read it after reporting `AwaitingApproval`, right before `launch_elevated`, so it is never cached at the click.
-- [ ] `platform`: add `window_owner(&winit::window::Window) -> Option<isize>`.
+- [x] `runner::attempt` and `run_attempt` take the `ElevationOwner`. They read it after reporting `AwaitingApproval`, right before `launch_elevated`, so it is never cached at the click.
+- [x] `platform`: add `window_owner(&winit::window::Window) -> Option<isize>`.
   - On Windows it reads the `Win32` handle through `rwh_06`, and that code lives in `windows.rs`.
   - Elsewhere it returns `None`, as a fallback in `mod.rs`.
-- [ ] `windows_installer.rs`: put the owner into `SHELLEXECUTEINFOW.hwnd`, or null with no owner. This is type-checked only.
-- [ ] `app.rs`: set the slot when a painter's window is created, and clear it before the window is destroyed (hide, shutdown). Pass the slot to `run_attempt`.
-- [ ] Document the residual race in `install/mod.rs`: a window destroyed between the read and the call leaves a stale owner. Also note that an owner does not guarantee foreground placement under every UAC policy.
-- [ ] `FakeOs` records the owner of each launch.
-- [ ] Runner tests:
+- [x] `windows_installer.rs`: put the owner into `SHELLEXECUTEINFOW.hwnd`, or null with no owner. This is type-checked only.
+- [x] `app.rs`: set the slot when a painter's window is created, and clear it before the window is destroyed (hide, shutdown). Pass the slot to `run_attempt`.
+- [x] Document the residual race in `install/mod.rs`: a window destroyed between the read and the call leaves a stale owner. Also note that an owner does not guarantee foreground placement under every UAC policy.
+- [x] `FakeOs` records the owner of each launch.
+- [x] Runner tests:
   - the owner set by the `AwaitingApproval` callback is the one the launch sees (read at elevation, not at the start);
   - a cleared slot gives `None`;
   - a dismissed prompt still gives `Cancelled`, the directory is removed, and the flow returns to the plain offer.
-- [ ] Run `cargo test -p sound-babound` and `cargo check --workspace --target x86_64-pc-windows-msvc`. Both must pass before Task 8.
+- [x] Run `cargo test -p sound-babound` and `cargo check --workspace --target x86_64-pc-windows-msvc`. Both must pass before Task 8.
 
 ### Task 8: The embed decision and the release script
 

@@ -36,6 +36,7 @@ use crate::actions::{self, Action, AudioControl, MENU_OPEN};
 use crate::config_edit::ConfigEdit;
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
+use crate::install::ElevationOwner;
 use crate::install::flow::{Effect, InstallFlow, InstallView};
 use crate::install::note::NoteStore;
 use crate::install::runner::{self, InstallEvent, Step};
@@ -205,6 +206,7 @@ pub fn run() -> Result<()> {
                 .map_err(|err| tracing::warn!("{err:#}"))
                 .ok(),
         ),
+        elevation_owner: ElevationOwner::new(),
         tray: None,
         mic_label: String::new(),
         last_mic_status: MicStatus::Off,
@@ -376,6 +378,10 @@ struct Shell {
     install: InstallFlow,
     /// The post-install note's persisted state.
     note: NoteStore,
+    /// The window that owns the install's elevation prompt: set when a
+    /// window is created, cleared before it is destroyed, read by the
+    /// install runner right before the launch.
+    elevation_owner: ElevationOwner,
     /// The tray icon; `None` before `resumed`, after quit, or when it could
     /// not be created.
     tray: Option<Box<dyn TrayHost>>,
@@ -466,7 +472,8 @@ impl Shell {
                 .context("the one-click install is not available on this system")?;
             let pack = install::embedded_pack().context("this build has no VB-CABLE pack")?;
             let pin = install::release_pin()?;
-            runner::run_attempt(os, pack, pin, attempt, move |event| {
+            let owner = self.elevation_owner.clone();
+            runner::run_attempt(os, pack, pin, owner, attempt, move |event| {
                 let _ = proxy.send_event(UserEvent::Install(event));
             })
             .context("cannot start the install thread")
@@ -896,6 +903,7 @@ impl App {
                 WindowOp::Activate => platform::activate(),
                 WindowOp::Create { token } => self.create_window(event_loop, token.as_deref()),
                 WindowOp::Recreate { token } => {
+                    self.shell.elevation_owner.set(None);
                     self.painter = None;
                     self.create_window(event_loop, Some(&token));
                 }
@@ -940,6 +948,9 @@ impl App {
         match WindowPainter::create(event_loop, window_attributes(token), &self.ctx) {
             Ok(painter) => {
                 painter.window().request_redraw();
+                self.shell
+                    .elevation_owner
+                    .set(platform::window_owner(painter.window()));
                 self.painter = Some(painter);
                 // The view reads the committed state again: the tray may
                 // have changed it while the window was hidden.
@@ -1265,6 +1276,7 @@ impl HideSteps for AppHide<'_> {
     }
 
     fn destroy_window(&mut self) {
+        self.shell.elevation_owner.set(None);
         *self.painter = None;
     }
 
@@ -1307,6 +1319,7 @@ impl ShutdownSteps for AppShutdown<'_> {
 
     /// The window goes, then the tray icon (on Linux its GTK thread ends).
     fn close_window_and_tray(&mut self) {
+        self.shell.elevation_owner.set(None);
         *self.painter = None;
         self.shell.tray = None;
     }

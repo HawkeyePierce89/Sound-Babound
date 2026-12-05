@@ -448,9 +448,9 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::install::InstallerOs;
     use crate::install::fake::{FakeOs, Launch, SETUP, clean_pack, pack_of, test_pin};
     use crate::install::runner::{self, CLEANUP_ATTEMPT};
+    use crate::install::{ElevationOwner, InstallerOs};
     use crate::test_support::TempDir;
 
     fn target(pattern: &str) -> DeviceTarget {
@@ -505,9 +505,14 @@ mod tests {
             assert_eq!(self.flow.state(), &InstallState::Preparing);
             assert!(self.flow.attempt_running());
             let events = Mutex::new(Vec::new());
-            runner::attempt(&self.os, pack, &test_pin(), attempt, &|e: InstallEvent| {
-                events.lock().unwrap().push(e)
-            });
+            runner::attempt(
+                &self.os,
+                pack,
+                &test_pin(),
+                &ElevationOwner::new(),
+                attempt,
+                &|e: InstallEvent| events.lock().unwrap().push(e),
+            );
             let mut effects = Vec::new();
             for e in events.into_inner().unwrap() {
                 effects.extend(self.flow.event(e, self.now));

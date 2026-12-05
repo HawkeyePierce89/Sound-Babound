@@ -49,6 +49,7 @@
 
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod archive;
 #[cfg(test)]
@@ -127,16 +128,64 @@ pub trait InstallerOs: Send {
     /// Holds a directory so that it cannot be deleted or renamed while the
     /// returned guard lives.
     fn lock_dir(&self, path: &Path) -> anyhow::Result<Box<dyn Send>>;
-    /// Starts `exe` with `args` in `dir`, elevated (the UAC prompt). Returns
-    /// once the prompt is answered.
+    /// Starts `exe` with `args` in `dir`, elevated (the UAC prompt), with
+    /// the prompt owned by the window `owner` names (see
+    /// [`ElevationOwner`]), or by no window. Returns once the prompt is
+    /// answered.
     fn launch_elevated(
         &self,
         exe: &Path,
         args: &str,
         dir: &Path,
+        owner: Option<isize>,
     ) -> Result<Box<dyn RunningInstaller>, LaunchError>;
     /// Removes a directory and everything in it.
     fn remove_dir(&self, path: &Path) -> RemoveOutcome;
+}
+
+/// The window that owns the elevation (UAC) prompt: a slot the shell and
+/// the install runner share. The shell sets it to the main window's native
+/// handle (`platform::window_owner`; `None` on every OS but Windows) when a
+/// window is created and clears it before the window is destroyed (hide,
+/// shutdown). The runner reads it right before the launch, after reporting
+/// [`runner::Step::AwaitingApproval`], never at the click, so a window
+/// hidden or recreated while the pack was extracted and verified is not the
+/// owner.
+///
+/// Two known limits:
+///
+/// - The read and the launch are not atomic: a window destroyed between the
+///   read and the call leaves a stale owner, a handle that no longer names
+///   our window, for that one launch. Closing that gap would mean holding
+///   the loop thread's window alive across the prompt, which the hide and
+///   the shutdown must never wait for.
+/// - An owner does not guarantee the prompt comes to the foreground under
+///   every UAC policy (the secure desktop, or a policy that shows the prompt
+///   minimized in the taskbar for a window not in the foreground).
+#[derive(Debug, Clone, Default)]
+pub struct ElevationOwner(Arc<Mutex<Option<isize>>>);
+
+impl ElevationOwner {
+    /// An empty slot: no window owns the prompt.
+    pub fn new() -> ElevationOwner {
+        ElevationOwner::default()
+    }
+
+    /// Sets (or with `None` clears) the owning window.
+    pub fn set(&self, owner: Option<isize>) {
+        *self.slot() = owner;
+    }
+
+    /// The owning window now.
+    pub fn current(&self) -> Option<isize> {
+        *self.slot()
+    }
+
+    /// The slot, recovered if a holder panicked: it holds a plain value,
+    /// which no panic can leave half-written.
+    fn slot(&self) -> MutexGuard<'_, Option<isize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// The driver pack embedded in this build: `Some` only in a Windows x64
@@ -153,6 +202,35 @@ mod tests {
     fn the_release_pin_parses() {
         let pin = release_pin().unwrap();
         assert_eq!(pin.setup_x64, "VBCABLE_Setup_x64.exe");
+    }
+
+    #[test]
+    fn the_elevation_owner_is_shared_set_and_cleared() {
+        let owner = ElevationOwner::new();
+        assert_eq!(owner.current(), None);
+        let runner_side = owner.clone();
+        owner.set(Some(0x1234));
+        assert_eq!(runner_side.current(), Some(0x1234));
+        owner.set(Some(0x5678));
+        assert_eq!(runner_side.current(), Some(0x5678));
+        owner.set(None);
+        assert_eq!(runner_side.current(), None);
+    }
+
+    #[test]
+    fn a_poisoned_elevation_owner_is_recovered() {
+        let owner = ElevationOwner::new();
+        owner.set(Some(7));
+        let poisoner = owner.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.0.lock().unwrap();
+            panic!("poison the slot");
+        })
+        .join();
+        assert!(owner.0.is_poisoned());
+        assert_eq!(owner.current(), Some(7));
+        owner.set(None);
+        assert_eq!(owner.current(), None);
     }
 
     #[test]
