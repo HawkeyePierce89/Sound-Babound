@@ -2163,12 +2163,19 @@ mod tests {
                 note: OfferNote::Failed("VB-CABLE setup exited with code 1".to_owned()),
             },
             InstallState::Offer {
+                note: OfferNote::Exited(1),
+            },
+            InstallState::Offer {
                 note: OfferNote::AlreadyRunning,
             },
             InstallState::Preparing,
             InstallState::AwaitingApproval,
             InstallState::Installing,
             InstallState::WaitingForDevice {
+                until: Instant::now(),
+            },
+            InstallState::Exited {
+                code: 1,
                 until: Instant::now(),
             },
             InstallState::Installed { enable: None },

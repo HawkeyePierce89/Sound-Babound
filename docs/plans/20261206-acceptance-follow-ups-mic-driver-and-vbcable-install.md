@@ -179,27 +179,27 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 - Modify: `crates/app/src/install/flow.rs`
 - Modify: `crates/app/src/install/note.rs`
 
-- [ ] **`Exited(0)` arms the note at once.** A tracked `Exited(0)` yields `Effect::ArmNote` immediately, before the device wait starts. The wait's expiry (`RestartNeeded`) no longer arms the note.
-- [ ] **Arm once per attempt.** The flow records the attempt it armed the note for. `found()` adds `ArmNote` only for a qualifying attempt that has not armed it yet, so a later event cannot undo a dismissal. The pending auto-enable intent stays in memory only.
-- [ ] **Non-zero exit: an observation window.** Add `InstallState::Exited { code, until }` and `OfferNote::Exited(code)`.
+- [x] **`Exited(0)` arms the note at once.** A tracked `Exited(0)` yields `Effect::ArmNote` immediately, before the device wait starts. The wait's expiry (`RestartNeeded`) no longer arms the note.
+- [x] **Arm once per attempt.** The flow records the attempt it armed the note for. `found()` adds `ArmNote` only for a qualifying attempt that has not armed it yet, so a later event cannot undo a dismissal. The pending auto-enable intent stays in memory only.
+- [x] **Non-zero exit: an observation window.** Add `InstallState::Exited { code, until }` and `OfferNote::Exited(code)`.
   - If the device is `Present` at exit, go straight to `found()`: `EnableMic` if the intent holds, then `ArmNote`. The code stays only in the log.
   - Otherwise move to `Exited { code, until: now + DEVICE_WAIT }`. It keeps the attempt's target and its revocable intent, polls fast and blocks retry.
   - Retry is enabled again once both the window and the runner's cleanup (`Finished`) are over.
-- [ ] **Attribution rule.** It does not depend on event order. `presence(p, now)` now takes the clock.
+- [x] **Attribution rule.** It does not depend on event order. `presence(p, now)` now takes the clock.
   - Only a `Present` known at exit, or processed strictly before `until`, counts. That gives `found()`: install effects and `ArmNote`.
   - At or after `until`, the window expires first (the intent is discarded and the state becomes `Offer { note: Exited(code) }`), even if `tick` has not fired yet. Only then is the presence handled.
   - A later `Present` clears the note with no effects.
-- [ ] **Clearing the exit-code note.** After expiry, presence, a retry or a target change clears `Exited(code)`. A target change during the window drops the tracking for good, as today, and goes to the plain offer.
-- [ ] Unchanged:
+- [x] **Clearing the exit-code note.** After expiry, presence, a retry or a target change clears `Exited(code)`. A target change during the window drops the tracking for good, as today, and goes to the plain offer.
+- [x] Unchanged:
   - the late same-process auto-enable after exit code 0 while its intent holds;
   - stale-attempt rejection;
   - the permanent loss of tracking after a target change.
-- [ ] **Tick and fast polling.**
+- [x] **Tick and fast polling.**
   - `tick(now)` returns `bool`: whether the state changed. Expiries carry no effects any more.
   - `next_due` includes the exit window.
   - `fast_presence` is on during the exit window.
-- [ ] `note.rs`: update the docs for when the note is armed.
-- [ ] Flow tests, with a fake clock:
+- [x] `note.rs`: update the docs for when the note is armed.
+- [x] Flow tests, with a fake clock:
   - a non-zero exit with the device `Present` at exit;
   - `Absent` and `Unknown` at exit;
   - `Present` at `until − 1ns`: attributed, with `EnableMic` and `ArmNote`;
@@ -208,11 +208,11 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
   - retry is disabled until both the window and `Finished` are over;
   - `Exited(0)` yields `ArmNote` once, and a dismissal followed by a found device does not re-arm;
   - a `Present` reached while the target is untracked arms nothing.
-- [ ] Note test:
+- [x] Note test:
   - apply `Exited(0)`'s `ArmNote` to a `NoteStore` on a TempDir file;
   - reload `NoteStore::load` from the same file before the deadline: it is `Pending`;
   - it shows for a present platform-default target, and not for an explicit target or an absent device.
-- [ ] Run `cargo test -p sound-babound`. It must pass before Task 5.
+- [x] Run `cargo test -p sound-babound`. It must pass before Task 5.
 
 ### Task 5: Long-setup warning and timer-driven redraws
 

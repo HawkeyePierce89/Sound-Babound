@@ -528,14 +528,14 @@ impl Shell {
         }
     }
 
-    /// Moves the install on once its device wait is over. Returns its next
-    /// deadline and whether its state changed.
+    /// Moves the install on once its device wait or exit window is over.
+    /// Returns its next deadline and whether its state changed (the window
+    /// and the tray then show the new state).
     fn tick_install(&mut self, now: Instant) -> (Option<Instant>, bool) {
-        // `tick` returns effects exactly when it changed the state.
-        let effects = self.install.tick(now);
-        let changed = !effects.is_empty();
+        let changed = self.install.tick(now);
         if changed {
-            self.install_effects(effects);
+            self.presence.set_fast(self.install.fast_presence());
+            self.refresh_tray();
         }
         (self.install.next_due(), changed)
     }
@@ -584,7 +584,7 @@ impl Shell {
             return false;
         }
         tracing::debug!(?before, ?now, "virtual device presence changed");
-        let effects = self.install.presence(now);
+        let effects = self.install.presence(now, Instant::now());
         self.install_effects(effects);
         self.refresh_tray();
         true

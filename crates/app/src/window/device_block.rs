@@ -125,6 +125,13 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
             problem: true,
         }],
         InstallState::Offer {
+            note: OfferNote::Exited(code),
+        }
+        | InstallState::Exited { code, .. } => vec![StatusLine {
+            text: failed_text(&format!("VB-CABLE setup exited with code {code}")),
+            problem: true,
+        }],
+        InstallState::Offer {
             note: OfferNote::AlreadyRunning,
         } => vec![line(ALREADY_RUNNING)],
         InstallState::Preparing => vec![line(PREPARING)],
@@ -166,8 +173,8 @@ pub enum InstallActivity {
     /// No install is running or waiting for a restart.
     #[default]
     Idle,
-    /// An install is running (preparing, waiting for approval, installing
-    /// or waiting for the device).
+    /// An install is running (preparing, waiting for approval, installing,
+    /// or waiting for the device after the setup exited).
     Running,
     /// The install finished, but the device needs a restart of Windows.
     RestartNeeded,
@@ -180,7 +187,8 @@ pub fn activity(state: &InstallState) -> InstallActivity {
         InstallState::Preparing
         | InstallState::AwaitingApproval
         | InstallState::Installing
-        | InstallState::WaitingForDevice { .. } => InstallActivity::Running,
+        | InstallState::WaitingForDevice { .. }
+        | InstallState::Exited { .. } => InstallActivity::Running,
         InstallState::RestartNeeded => InstallActivity::RestartNeeded,
     }
 }
