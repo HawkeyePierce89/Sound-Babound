@@ -590,6 +590,52 @@ mod tests {
         wait_until(|| !os.machine_locked());
     }
 
+    /// A setup that runs for long is waited for without a timeout: until it
+    /// exits, the runner sends no final step and keeps the machine lock,
+    /// the directory lock and the verified files, and removes nothing.
+    #[test]
+    fn a_long_setup_is_waited_for_with_everything_held() {
+        let tmp = TempDir::new("runner-long");
+        let os = FakeOs::new(tmp.path());
+        let (exit, recv) = mpsc::channel();
+        os.set_launch(Launch::WaitsFor(recv));
+        let (events, steps) = mpsc::channel();
+        run_attempt(
+            Box::new(os.clone()),
+            clean_pack(),
+            test_pin(),
+            1,
+            move |e| {
+                let _ = events.send(e.step);
+            },
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(10);
+        assert_eq!(steps.recv_timeout(timeout), Ok(Step::AwaitingApproval));
+        assert_eq!(steps.recv_timeout(timeout), Ok(Step::Installing));
+
+        // Held: nothing more is sent, and nothing is released or removed.
+        assert_eq!(
+            steps.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let dir = os.launches()[0].2.clone();
+        assert!(os.machine_locked());
+        assert!(os.held().contains(&dir), "{:?}", os.held());
+        assert!(os.held().contains(&dir.join(SETUP)), "{:?}", os.held());
+        assert!(os.removed().is_empty());
+        assert!(dir.join(SETUP).exists());
+
+        // Released: the exit and the end arrive, and the directory goes.
+        exit.send(5).unwrap();
+        assert_eq!(steps.recv_timeout(timeout), Ok(Step::Exited(5)));
+        assert_eq!(steps.recv_timeout(timeout), Ok(Step::Finished));
+        wait_until(|| !os.machine_locked());
+        assert!(os.held().is_empty(), "{:?}", os.held());
+        assert_eq!(os.removed(), std::slice::from_ref(&dir));
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn the_startup_cleanup_reports_a_busy_machine_lock() {
         let tmp = TempDir::new("runner-cleanup-busy");

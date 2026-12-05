@@ -197,6 +197,11 @@ impl FakeOs {
     pub fn removed(&self) -> Vec<PathBuf> {
         self.state().removed.clone()
     }
+
+    /// The paths of the directory locks and file handles still alive.
+    pub fn held(&self) -> Vec<PathBuf> {
+        self.state().held.clone()
+    }
 }
 
 /// A directory lock or a file handle of the fake: its path counts as held

@@ -221,18 +221,18 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 - Modify: `crates/app/src/app.rs`
 - Modify: `crates/app/src/install/runner.rs` (tests)
 
-- [ ] **The warning.** Add `pub const SETUP_SLOW_AFTER: Duration = Duration::from_secs(5 * 60)`, measured from the processing of `Step::Installing`.
+- [x] **The warning.** Add `pub const SETUP_SLOW_AFTER: Duration = Duration::from_secs(5 * 60)`, measured from the processing of `Step::Installing`.
   - `Installing` carries its warning instant.
   - `tick` moves it to a new `InstallState::SetupSlow` at that instant: "still running", retry disabled, fast presence kept.
   - The real worker result (`Exited`, `Failed`) replaces it.
   - `next_due` includes the warning instant.
-- [ ] **No kill.** The runner is unchanged: it waits with no timeout and keeps the guard, the verified files and the process handle. The app never kills the elevated process, and the flow sends nothing to the runner.
-- [ ] **Redraws on timer changes.** `app.rs` `tick_install` uses `tick`'s `bool` to request a redraw and refresh the tray, independently of effects. This covers the warning and the exit-0 and non-zero expiries. `presence_changed` passes `Instant::now()` to `InstallFlow::presence`.
-- [ ] Tests:
+- [x] **No kill.** The runner is unchanged: it waits with no timeout and keeps the guard, the verified files and the process handle. The app never kills the elevated process, and the flow sends nothing to the runner.
+- [x] **Redraws on timer changes.** `app.rs` `tick_install` uses `tick`'s `bool` to request a redraw and refresh the tray, independently of effects. This covers the warning and the exit-0 and non-zero expiries. `presence_changed` passes `Instant::now()` to `InstallFlow::presence`.
+- [x] Tests:
   - `tick` just before the warning changes nothing, and at it the state becomes `SetupSlow` with the button disabled;
   - a later `Exited(0)` or `Exited(n)` clears the warning;
   - a runner test with `Launch::WaitsFor`: while the setup is held, no `Failed` or `Finished` is sent, the machine lock and the directory lock are held, and nothing is removed; after release, `Exited` then `Finished` arrive and the directory is cleaned.
-- [ ] Run `cargo test -p sound-babound`. It must pass before Task 6.
+- [x] Run `cargo test -p sound-babound`. It must pass before Task 6.
 
 ### Task 6: Block texts and view
 

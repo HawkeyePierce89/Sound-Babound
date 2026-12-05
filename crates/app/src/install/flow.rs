@@ -21,6 +21,12 @@
 //! The note is armed at most once per attempt, so no later event of that
 //! attempt undoes a dismissal.
 //!
+//! A setup still running [`SETUP_SLOW_AFTER`] after it started is shown as
+//! taking unusually long ([`InstallState::SetupSlow`]). That is only a
+//! warning: nothing is killed or abandoned (the runner keeps waiting for the
+//! elevated process, holding its locks and verified files), and the setup's
+//! real result replaces it.
+//!
 //! Turning the mic on after the install is the user's intent when they
 //! clicked install: it is recorded with the attempt and the device target,
 //! withdrawn when the target changes or the mic is turned off meanwhile,
@@ -46,6 +52,11 @@ use crate::presence::Presence;
 /// device that shows up is credited to the attempt.
 pub const DEVICE_WAIT: Duration = Duration::from_secs(30);
 
+/// How long the setup may run, from the processing of
+/// [`Step::Installing`], before the block warns that it takes unusually
+/// long ([`InstallState::SetupSlow`]).
+pub const SETUP_SLOW_AFTER: Duration = Duration::from_secs(5 * 60);
+
 /// The note the offer shows above its button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfferNote {
@@ -69,8 +80,12 @@ pub enum InstallState {
     Preparing,
     /// The elevation (UAC) prompt is up.
     AwaitingApproval,
-    /// The setup program runs.
-    Installing,
+    /// The setup program runs; it counts as slow from `slow_at` on.
+    Installing { slow_at: Instant },
+    /// The setup program still runs [`SETUP_SLOW_AFTER`] after it started.
+    /// Only a warning: the runner keeps waiting for it, and its result
+    /// replaces this state.
+    SetupSlow,
     /// The setup exited with 0; waiting for the device until `until`.
     WaitingForDevice { until: Instant },
     /// The setup exited with `code` (not 0) and the device was not there: a
@@ -236,7 +251,11 @@ impl InstallFlow {
             Step::Failed(reason) => self.offer(OfferNote::Failed(reason)),
             Step::Cancelled => self.offer(OfferNote::None),
             Step::AwaitingApproval => self.state = InstallState::AwaitingApproval,
-            Step::Installing => self.state = InstallState::Installing,
+            Step::Installing => {
+                self.state = InstallState::Installing {
+                    slow_at: now + SETUP_SLOW_AFTER,
+                }
+            }
             // A device already there counts at once (the code stays in the
             // log only); otherwise the device is waited for.
             Step::Exited(_) if self.presence == Presence::Present => return self.found(),
@@ -288,10 +307,12 @@ impl InstallFlow {
         Vec::new()
     }
 
-    /// Ends a window that is over by `now`: a zero exit's device wait moves
-    /// to [`InstallState::RestartNeeded`], a non-zero exit's window to the
-    /// offer with its exit code (and the intent is dropped). Returns whether
-    /// the state changed; an expiry has no effects (a zero exit armed the
+    /// Ends a window that is over by `now`: a setup running since
+    /// [`SETUP_SLOW_AFTER`] moves to [`InstallState::SetupSlow`], a zero
+    /// exit's device wait to [`InstallState::RestartNeeded`], a non-zero
+    /// exit's window to the offer with its exit code (and the intent is
+    /// dropped). Returns whether the state changed, so the shell redraws and
+    /// refreshes the tray; an expiry has no effects (a zero exit armed the
     /// note already).
     pub fn tick(&mut self, now: Instant) -> bool {
         self.expire(now)
@@ -300,19 +321,20 @@ impl InstallFlow {
     /// The loop's deadline for [`tick`](Self::tick).
     pub fn next_due(&self) -> Option<Instant> {
         match self.state {
-            InstallState::WaitingForDevice { until } | InstallState::Exited { until, .. } => {
-                Some(until)
-            }
+            InstallState::Installing { slow_at: until }
+            | InstallState::WaitingForDevice { until }
+            | InstallState::Exited { until, .. } => Some(until),
             _ => None,
         }
     }
 
     /// Whether the presence tracker should poll fast: while the setup runs
-    /// and while the flow waits for the device.
+    /// (slow or not) and while the flow waits for the device.
     pub fn fast_presence(&self) -> bool {
         matches!(
             self.state,
-            InstallState::Installing
+            InstallState::Installing { .. }
+                | InstallState::SetupSlow
                 | InstallState::WaitingForDevice { .. }
                 | InstallState::Exited { .. }
         )
@@ -373,6 +395,10 @@ impl InstallFlow {
     /// See [`tick`](Self::tick).
     fn expire(&mut self, now: Instant) -> bool {
         match self.state {
+            InstallState::Installing { slow_at } if now >= slow_at => {
+                self.state = InstallState::SetupSlow;
+                true
+            }
             InstallState::WaitingForDevice { until } if now >= until => {
                 self.state = InstallState::RestartNeeded;
                 true
@@ -557,12 +583,92 @@ mod tests {
         assert_eq!(flow.state(), &InstallState::AwaitingApproval);
         assert!(!flow.fast_presence());
         flow.event(event(1, Step::Installing), now);
-        assert_eq!(flow.state(), &InstallState::Installing);
+        assert_eq!(
+            flow.state(),
+            &InstallState::Installing {
+                slow_at: now + SETUP_SLOW_AFTER
+            }
+        );
         assert!(flow.fast_presence());
         flow.event(event(1, Step::Exited(0)), now);
         assert!(flow.attempt_running());
         flow.event(event(1, Step::Finished), now);
         assert!(flow.attempt_running(), "still waiting for the device");
+    }
+
+    #[test]
+    fn a_setup_running_long_is_shown_as_slow() {
+        let now = Instant::now();
+        let slow_at = now + SETUP_SLOW_AFTER;
+        let mut flow = installing(now);
+        assert_eq!(flow.next_due(), Some(slow_at));
+
+        // Just before the warning nothing changes.
+        assert!(!flow.tick(slow_at - Duration::from_nanos(1)));
+        assert_eq!(flow.state(), &InstallState::Installing { slow_at });
+
+        // At it, the setup is shown as slow: still running, the button
+        // disabled, the presence still polled fast, nothing more due.
+        assert!(flow.tick(slow_at));
+        assert_eq!(flow.state(), &InstallState::SetupSlow);
+        assert!(flow.view().running);
+        assert!(flow.fast_presence());
+        assert_eq!(flow.next_due(), None);
+        assert!(flow.start(cable(), false).is_none());
+        assert!(!flow.tick(slow_at + DEVICE_WAIT));
+        // A presence change while it runs decides nothing yet.
+        assert!(flow.presence(Presence::Unknown, slow_at).is_empty());
+        assert_eq!(flow.state(), &InstallState::SetupSlow);
+    }
+
+    #[test]
+    fn the_setups_result_replaces_the_slow_warning() {
+        let now = Instant::now();
+        let later = now + SETUP_SLOW_AFTER + Duration::from_secs(60);
+        let slow = || {
+            let mut flow = installing(now);
+            assert!(flow.tick(now + SETUP_SLOW_AFTER));
+            flow
+        };
+
+        let mut flow = slow();
+        assert_eq!(
+            flow.event(event(1, Step::Exited(0)), later),
+            [Effect::ArmNote]
+        );
+        assert_eq!(
+            flow.state(),
+            &InstallState::WaitingForDevice {
+                until: later + DEVICE_WAIT
+            }
+        );
+
+        let mut flow = slow();
+        assert!(flow.event(event(1, Step::Exited(4)), later).is_empty());
+        assert_eq!(
+            flow.state(),
+            &InstallState::Exited {
+                code: 4,
+                until: later + DEVICE_WAIT
+            }
+        );
+
+        let mut flow = slow();
+        flow.event(event(1, Step::Failed("lost".to_owned())), later);
+        assert_eq!(failure(flow.state()), "lost");
+        assert!(!flow.attempt_running());
+    }
+
+    #[test]
+    fn the_slow_warning_survives_a_target_change_until_the_exit() {
+        let now = Instant::now();
+        let mut flow = installing(now);
+        assert!(flow.tick(now + SETUP_SLOW_AFTER));
+        flow.config_changed(target("Speakers"), false);
+        assert_eq!(flow.state(), &InstallState::SetupSlow);
+        assert!(flow.attempt_running());
+        assert!(flow.event(event(1, Step::Exited(0)), now).is_empty());
+        assert_eq!(flow.state(), &offer(OfferNote::None));
     }
 
     #[test]
@@ -1009,7 +1115,12 @@ mod tests {
             flow.event(event(1, Step::Installing), now);
             flow.config_changed(other.clone(), false);
             // The setup still runs, and the window still shows it.
-            assert_eq!(flow.state(), &InstallState::Installing);
+            assert_eq!(
+                flow.state(),
+                &InstallState::Installing {
+                    slow_at: now + SETUP_SLOW_AFTER
+                }
+            );
             assert!(flow.attempt_running());
             assert!(flow.presence(presence, now).is_empty());
             assert!(flow.event(event(1, Step::Exited(0)), now).is_empty());

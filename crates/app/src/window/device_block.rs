@@ -138,7 +138,7 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
         InstallState::AwaitingApproval => {
             vec![line(AWAITING_APPROVAL), line(DEVICE_SOFTWARE_NOTE)]
         }
-        InstallState::Installing => vec![line(INSTALLING)],
+        InstallState::Installing { .. } | InstallState::SetupSlow => vec![line(INSTALLING)],
         InstallState::WaitingForDevice { .. } => vec![line(FINISHING)],
         InstallState::RestartNeeded => vec![line(RESTART_NEEDED)],
     };
@@ -186,7 +186,8 @@ pub fn activity(state: &InstallState) -> InstallActivity {
         InstallState::Offer { .. } | InstallState::Installed { .. } => InstallActivity::Idle,
         InstallState::Preparing
         | InstallState::AwaitingApproval
-        | InstallState::Installing
+        | InstallState::Installing { .. }
+        | InstallState::SetupSlow
         | InstallState::WaitingForDevice { .. }
         | InstallState::Exited { .. } => InstallActivity::Running,
         InstallState::RestartNeeded => InstallActivity::RestartNeeded,
@@ -536,7 +537,12 @@ mod tests {
                 InstallState::AwaitingApproval,
                 &[AWAITING_APPROVAL, DEVICE_SOFTWARE_NOTE],
             ),
-            (InstallState::Installing, &[INSTALLING]),
+            (
+                InstallState::Installing {
+                    slow_at: std::time::Instant::now(),
+                },
+                &[INSTALLING],
+            ),
             (InstallState::WaitingForDevice { until }, &[FINISHING]),
             (InstallState::RestartNeeded, &[RESTART_NEEDED]),
             (
@@ -581,7 +587,15 @@ mod tests {
 
     #[test]
     fn the_button_is_disabled_while_an_attempt_runs() {
-        assert!(!install_lines(&view_of(InstallState::Installing, true)).button_enabled);
+        assert!(
+            !install_lines(&view_of(
+                InstallState::Installing {
+                    slow_at: std::time::Instant::now(),
+                },
+                true
+            ))
+            .button_enabled
+        );
         assert!(install_lines(&view_of(InstallState::RestartNeeded, false)).button_enabled);
     }
 
@@ -591,7 +605,9 @@ mod tests {
         for state in [
             InstallState::Preparing,
             InstallState::AwaitingApproval,
-            InstallState::Installing,
+            InstallState::Installing {
+                slow_at: std::time::Instant::now(),
+            },
             InstallState::WaitingForDevice { until },
         ] {
             assert_eq!(activity(&state), InstallActivity::Running, "{state:?}");

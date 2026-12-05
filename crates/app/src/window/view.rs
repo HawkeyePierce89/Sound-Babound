@@ -2170,7 +2170,9 @@ mod tests {
             },
             InstallState::Preparing,
             InstallState::AwaitingApproval,
-            InstallState::Installing,
+            InstallState::Installing {
+                slow_at: Instant::now(),
+            },
             InstallState::WaitingForDevice {
                 until: Instant::now(),
             },
@@ -2427,7 +2429,9 @@ mod tests {
     #[test]
     fn the_install_button_is_disabled_while_an_attempt_runs() {
         let install = InstallView {
-            state: InstallState::Installing,
+            state: InstallState::Installing {
+                slow_at: Instant::now(),
+            },
             running: true,
         };
         let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
@@ -2443,7 +2447,9 @@ mod tests {
     #[test]
     fn hiding_and_reopening_during_an_install_shows_its_state() {
         let install = InstallView {
-            state: InstallState::Installing,
+            state: InstallState::Installing {
+                slow_at: Instant::now(),
+            },
             running: true,
         };
         let (ctx, mut view, mut host) = install_view(install, Presence::Absent);

@@ -528,9 +528,11 @@ impl Shell {
         }
     }
 
-    /// Moves the install on once its device wait or exit window is over.
-    /// Returns its next deadline and whether its state changed (the window
-    /// and the tray then show the new state).
+    /// Moves the install on at its timers: the slow-setup warning, the end
+    /// of a zero exit's device wait or of a non-zero exit's window. Returns
+    /// its next deadline and whether its state changed: the window is then
+    /// redrawn and the tray refreshed, whether or not the change had
+    /// effects.
     fn tick_install(&mut self, now: Instant) -> (Option<Instant>, bool) {
         let changed = self.install.tick(now);
         if changed {
