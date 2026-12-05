@@ -7,12 +7,19 @@
 //! (`paths::ui_state_file()`), so the note survives a restart (Windows may
 //! need one to finish the install) and a dismissal is remembered. A device
 //! that was there before any install from the window shows no note.
+//!
+//! The note belongs to the platform's own virtual device: the window offers
+//! the install only for it (a pattern the config sets itself gets no
+//! button). So it never shows while the config names a device of its own,
+//! which keeps a note armed for VB-CABLE (say, by a restart that never came)
+//! from calling another device installed, also after a restart of the app.
 
 use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
+use crate::config::DeviceTarget;
 use crate::presence::Presence;
 
 /// The key of the note's state in the ui-state file.
@@ -87,9 +94,11 @@ impl NoteStore {
         self.state
     }
 
-    /// Whether the note shows: armed, and the device is there.
-    pub fn shows(&self, presence: Presence) -> bool {
-        self.state == NoteState::Pending && presence == Presence::Present
+    /// Whether the note shows: armed, the committed `target` is the
+    /// platform's own device (the only one an install is for), and it is
+    /// there (`presence` is that target's).
+    pub fn shows(&self, target: &DeviceTarget, presence: Presence) -> bool {
+        self.state == NoteState::Pending && !target.explicit && presence == Presence::Present
     }
 
     /// An install found its device, or needs a restart for it: the note
@@ -130,6 +139,32 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
 
+    fn platform_target() -> DeviceTarget {
+        DeviceTarget {
+            pattern: "CABLE Input".to_owned(),
+            prefer: None,
+            explicit: false,
+        }
+    }
+
+    #[test]
+    fn a_pending_note_never_shows_for_a_device_the_config_names() {
+        let tmp = TempDir::new("note-explicit");
+        let (path, mut store) = store_in(&tmp);
+        store.arm().unwrap();
+        let own = DeviceTarget {
+            pattern: "Speakers".to_owned(),
+            prefer: None,
+            explicit: true,
+        };
+        assert!(!store.shows(&own, Presence::Present));
+        // Not even after a restart of the app; back on the platform's
+        // device it shows again.
+        let reloaded = NoteStore::load(Some(path));
+        assert!(!reloaded.shows(&own, Presence::Present));
+        assert!(reloaded.shows(&platform_target(), Presence::Present));
+    }
+
     fn store_in(tmp: &TempDir) -> (PathBuf, NoteStore) {
         let path = tmp.path().join("ui-state.toml");
         (path.clone(), NoteStore::load(Some(path)))
@@ -141,7 +176,7 @@ mod tests {
         let (path, store) = store_in(&tmp);
         assert_eq!(store.state(), NoteState::None);
         // A device that was there at startup shows nothing.
-        assert!(!store.shows(Presence::Present));
+        assert!(!store.shows(&platform_target(), Presence::Present));
         assert!(!path.exists(), "loading writes nothing");
     }
 
@@ -150,13 +185,13 @@ mod tests {
         let tmp = TempDir::new("note-pending");
         let (path, mut store) = store_in(&tmp);
         store.arm().unwrap();
-        assert!(store.shows(Presence::Present));
-        assert!(!store.shows(Presence::Absent));
-        assert!(!store.shows(Presence::Unknown));
+        assert!(store.shows(&platform_target(), Presence::Present));
+        assert!(!store.shows(&platform_target(), Presence::Absent));
+        assert!(!store.shows(&platform_target(), Presence::Unknown));
 
         let reloaded = NoteStore::load(Some(path));
         assert_eq!(reloaded.state(), NoteState::Pending);
-        assert!(reloaded.shows(Presence::Present));
+        assert!(reloaded.shows(&platform_target(), Presence::Present));
     }
 
     #[test]
@@ -165,11 +200,11 @@ mod tests {
         let (path, mut store) = store_in(&tmp);
         store.arm().unwrap();
         store.dismiss().unwrap();
-        assert!(!store.shows(Presence::Present));
+        assert!(!store.shows(&platform_target(), Presence::Present));
 
         let reloaded = NoteStore::load(Some(path.clone()));
         assert_eq!(reloaded.state(), NoteState::Dismissed);
-        assert!(!reloaded.shows(Presence::Present));
+        assert!(!reloaded.shows(&platform_target(), Presence::Present));
 
         // A later install arms it again.
         let mut again = reloaded;
@@ -202,7 +237,7 @@ mod tests {
         let mut store = NoteStore::load(Some(blocker.join("ui-state.toml")));
         assert!(store.arm().is_err());
         assert_eq!(store.state(), NoteState::Pending);
-        assert!(store.shows(Presence::Present));
+        assert!(store.shows(&platform_target(), Presence::Present));
     }
 
     #[test]
@@ -234,8 +269,8 @@ mod tests {
     fn without_a_path_the_state_holds_in_memory() {
         let mut store = NoteStore::load(None);
         store.arm().unwrap();
-        assert!(store.shows(Presence::Present));
+        assert!(store.shows(&platform_target(), Presence::Present));
         store.dismiss().unwrap();
-        assert!(!store.shows(Presence::Present));
+        assert!(!store.shows(&platform_target(), Presence::Present));
     }
 }

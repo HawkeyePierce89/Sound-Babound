@@ -851,18 +851,20 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 }
             }
+            // An install's status shows in any block: the target may have
+            // changed while its setup still runs.
+            let lines = device_block::install_lines(install);
+            for line in &lines.lines {
+                if line.problem {
+                    ui.colored_label(ui.visuals().error_fg_color, &line.text);
+                } else {
+                    ui.label(&line.text);
+                }
+                #[cfg(test)]
+                self.last_install_lines.push(line.text.clone());
+            }
             match block.offer() {
                 Some(Offer::Button) => {
-                    let lines = device_block::install_lines(install);
-                    for line in &lines.lines {
-                        if line.problem {
-                            ui.colored_label(ui.visuals().error_fg_color, &line.text);
-                        } else {
-                            ui.label(&line.text);
-                        }
-                        #[cfg(test)]
-                        self.last_install_lines.push(line.text.clone());
-                    }
                     let response =
                         ui.add_enabled(lines.button_enabled, Button::new(INSTALL_BUTTON));
                     #[cfg(test)]
@@ -2317,6 +2319,41 @@ mod tests {
         assert!(matches!(block, BlockView::Custom { .. }));
         assert!(view.last_block_links.is_empty());
         assert_eq!(view.last_install_button, None);
+    }
+
+    #[test]
+    fn an_install_started_before_an_explicit_pattern_keeps_its_status() {
+        let text = format!("{WITH_MINE}\n[mic]\nvirtual_device = \"Speakers\"\n");
+        for presence in [Presence::Present, Presence::Unknown, Presence::Absent] {
+            let ctx = egui::Context::default();
+            setup_context(&ctx);
+            let mut host = FakeHost::of(&text);
+            host.presence = presence;
+            host.install = InstallView {
+                state: InstallState::AwaitingApproval,
+                running: true,
+            };
+            let mut view = view_on(&host, PLATFORM);
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            let block = view.last_block.clone().expect("the block was drawn");
+            assert!(matches!(block, BlockView::Custom { .. }), "{presence:?}");
+            // The pattern is named as missing only while it is.
+            assert_eq!(
+                block.lines().is_empty(),
+                presence != Presence::Absent,
+                "{presence:?}"
+            );
+            assert_eq!(
+                view.last_install_lines,
+                [
+                    device_block::AWAITING_APPROVAL,
+                    device_block::DEVICE_SOFTWARE_NOTE
+                ],
+                "{presence:?}"
+            );
+            assert_eq!(view.last_install_button, None);
+        }
     }
 
     /// The default config's view with `install` and the device `presence`,

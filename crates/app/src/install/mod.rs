@@ -36,10 +36,16 @@
 //! - Only the attempt directory and what is in it are locked; the setup is
 //!   started by path. A process of the same user that made the work root (or
 //!   a folder above it) a junction beforehand could point it elsewhere
-//!   between the check and the launch. That process could as well tamper
-//!   with the app itself (same user, same integrity level), so the locks are
-//!   defense in depth against the same user, and other users cannot write to
-//!   the local app data folder at all.
+//!   between the check and the launch. The locks also keep nobody from
+//!   adding a file to the attempt directory, so such a process could plant a
+//!   DLL there that the elevated setup loads (it names `SHFOLDER.DLL` and
+//!   `Newdev.dll` by bare name, and the program's own directory comes first
+//!   in the search). That process could as well tamper with the app itself
+//!   (same user, same integrity level: it can write into our process, which
+//!   decides what is started elevated), so the locks are defense in depth
+//!   against the same user, and other users cannot write to the local app
+//!   data folder at all. The same holds for the vendor's own way, a setup
+//!   run from the user's Downloads folder.
 
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};

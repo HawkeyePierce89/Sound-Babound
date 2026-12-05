@@ -444,6 +444,8 @@ impl Shell {
         let before = self.presence.state();
         self.presence.set_target(target.clone());
         self.install.config_changed(target, enabled);
+        // A target change ends a device wait, and with it the fast pace.
+        self.presence.set_fast(self.install.fast_presence());
         // A new target is unknown until its first answer: the flow and the
         // tray must not keep the old target's presence.
         self.presence_changed(before);
@@ -541,7 +543,7 @@ impl Shell {
     /// The post-install note, while it shows.
     fn post_install_note(&self) -> Option<PostInstallNote> {
         self.note
-            .shows(self.presence.state())
+            .shows(&self.controller.map().mic().target(), self.presence.state())
             .then(|| PostInstallNote {
                 enable_error: self.install.enable_error().map(str::to_owned),
             })

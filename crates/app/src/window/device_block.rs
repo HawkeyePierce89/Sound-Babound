@@ -239,7 +239,9 @@ pub fn custom_not_found(pattern: &str) -> String {
 /// It shows while the device is absent, or while an install from the window
 /// is running or needs a restart; never while the presence is unknown
 /// unless an install runs. A pattern the config sets itself gives the
-/// custom block, which names it and offers nothing; otherwise the
+/// custom block, which names it while it is absent and offers nothing (it
+/// shows otherwise only for an install started before the pattern was set,
+/// whose status lines the view draws in any block); otherwise the
 /// platform's block explains what is missing and why, then gives the
 /// platform's way to get it.
 pub fn block(
@@ -253,12 +255,15 @@ pub fn block(
         return None;
     }
     if target.explicit {
-        return Some(BlockView::Custom {
-            lines: vec![
+        let lines = if presence == Presence::Absent {
+            vec![
                 Line::Text(INTRO.to_string()),
                 Line::Text(custom_not_found(&target.pattern)),
-            ],
-        });
+            ]
+        } else {
+            Vec::new()
+        };
+        return Some(BlockView::Custom { lines });
     }
     let intro = Line::Text(INTRO.to_string());
     Some(match setup {
@@ -389,6 +394,41 @@ mod tests {
         assert!(text.starts_with(INTRO));
         assert!(text.contains("No output device with \"CABLE Input\" in its name"));
         assert!(!text.contains("VB-CABLE"));
+    }
+
+    #[test]
+    fn an_explicit_pattern_names_itself_only_while_absent() {
+        let target = DeviceTarget {
+            pattern: "Speakers".to_string(),
+            prefer: None,
+            explicit: true,
+        };
+        // Shown for an install started before the pattern was set, without
+        // calling a present device missing.
+        for presence in [Presence::Present, Presence::Unknown] {
+            let view = block(
+                &target,
+                presence,
+                DeviceSetup::VbCable,
+                Offer::Button,
+                InstallActivity::Running,
+            )
+            .expect("shown");
+            assert_eq!(
+                view,
+                BlockView::Custom { lines: Vec::new() },
+                "{presence:?}"
+            );
+        }
+        let view = block(
+            &target,
+            Presence::Absent,
+            DeviceSetup::VbCable,
+            Offer::Button,
+            InstallActivity::Running,
+        )
+        .expect("shown");
+        assert!(text_of(&view).contains("No output device with \"Speakers\" in its name"));
     }
 
     #[test]

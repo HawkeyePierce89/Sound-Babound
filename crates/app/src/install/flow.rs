@@ -16,10 +16,19 @@
 //! clicked install: it is recorded with the attempt and the device target,
 //! withdrawn when the target changes or the mic is turned off meanwhile,
 //! and never outlives the process.
+//!
+//! The presence the flow is told is the committed target's, so the attempt's
+//! result is tracked only while that target is the one the button was
+//! clicked for. A target change stops the tracking for good: a device wait
+//! or a restart note goes back to the plain offer, and a setup still running
+//! is shown until it exits, but its result (any exit code, a failure or a
+//! busy machine) then goes to the plain offer and only to the log: the
+//! block shown is another device's, and its presence would decide nothing
+//! about this attempt.
 
 use std::time::{Duration, Instant};
 
-use super::runner::{InstallEvent, Step};
+use super::runner::{CLEANUP_ATTEMPT, InstallEvent, Step};
 use crate::config::DeviceTarget;
 use crate::presence::Presence;
 
@@ -107,6 +116,9 @@ pub struct InstallFlow {
     /// Whether the last attempt's runner has not sent its final step yet.
     runner_running: bool,
     intent: Option<Intent>,
+    /// The target the last attempt was started for, while its result is
+    /// tracked: `None` once the committed target moved away from it.
+    attempt_target: Option<DeviceTarget>,
     /// The committed `[mic]` target and `enabled`, as last told.
     config: Option<(DeviceTarget, bool)>,
     presence: Presence,
@@ -127,6 +139,7 @@ impl InstallFlow {
             attempt: 0,
             runner_running: false,
             intent: None,
+            attempt_target: None,
             config: None,
             presence: Presence::Unknown,
         }
@@ -175,6 +188,7 @@ impl InstallFlow {
             attempt: self.attempt,
             target: target.clone(),
         });
+        self.attempt_target = Some(target.clone());
         self.config = Some((target, mic_enabled));
         Some(Effect::Run(self.attempt))
     }
@@ -189,6 +203,10 @@ impl InstallFlow {
             self.runner_running = false;
         }
         match event.step {
+            // The target moved away: the result is another target's.
+            Step::Busy | Step::Failed(_) | Step::Exited(_) if self.untracked() => {
+                self.offer(OfferNote::None)
+            }
             Step::Busy => self.offer(OfferNote::AlreadyRunning),
             Step::Failed(reason) => self.offer(OfferNote::Failed(reason)),
             Step::Cancelled => self.offer(OfferNote::None),
@@ -274,12 +292,24 @@ impl InstallFlow {
 
     /// The committed `[mic]` target and `enabled` (after every edit, tray
     /// toggle and reload). A target change, or the mic turned off, withdraws
-    /// the intent.
+    /// the intent. A target change also stops tracking the attempt's result:
+    /// the presence the flow is told from then on is another device's.
     pub fn config_changed(&mut self, target: DeviceTarget, enabled: bool) {
         let was_enabled = self.config.as_ref().is_some_and(|(_, on)| *on);
         let target_moved = self.intent.as_ref().is_some_and(|i| i.target != target);
         if target_moved || (was_enabled && !enabled) {
             self.intent = None;
+        }
+        if self.attempt_target.as_ref().is_some_and(|t| *t != target) {
+            self.attempt_target = None;
+            if matches!(
+                self.state,
+                InstallState::WaitingForDevice { .. } | InstallState::RestartNeeded
+            ) {
+                self.state = InstallState::Offer {
+                    note: OfferNote::None,
+                };
+            }
         }
         self.config = Some((target, enabled));
     }
@@ -290,6 +320,12 @@ impl InstallFlow {
         if let InstallState::Installed { enable } = &mut self.state {
             *enable = Some(result);
         }
+    }
+
+    /// Whether the last attempt's result is no longer tracked: an attempt
+    /// started, then the committed target moved away from its target.
+    fn untracked(&self) -> bool {
+        self.attempt != CLEANUP_ATTEMPT && self.attempt_target.is_none()
     }
 
     fn offer(&mut self, note: OfferNote) {
@@ -669,13 +705,88 @@ mod tests {
     }
 
     #[test]
-    fn a_target_change_withdraws_the_intent() {
+    fn a_target_change_ends_the_device_wait() {
         let mut rig = Rig::new("flow-intent-target");
         rig.install(&clean_pack(), false);
         rig.flow.config_changed(target("Other Cable"), false);
-        // Even back on the old target, the intent stays withdrawn.
+        assert_eq!(rig.flow.state(), &offer(OfferNote::None));
+        assert!(!rig.flow.attempt_running());
+        assert!(!rig.flow.fast_presence());
+        // Even back on the old target, nothing is tracked or turned on.
         rig.flow.config_changed(cable(), false);
-        assert_eq!(rig.flow.presence(Presence::Present), [Effect::ArmNote]);
+        assert!(rig.flow.presence(Presence::Present).is_empty());
+        assert_eq!(rig.flow.state(), &offer(OfferNote::None));
+        assert!(rig.flow.tick(rig.now + DEVICE_WAIT).is_empty());
+    }
+
+    #[test]
+    fn a_target_change_clears_the_restart_note() {
+        let mut rig = Rig::new("flow-target-restart");
+        rig.install(&clean_pack(), false);
+        assert_eq!(rig.flow.tick(rig.now + DEVICE_WAIT), [Effect::ArmNote]);
+        assert_eq!(rig.flow.state(), &InstallState::RestartNeeded);
+        rig.flow.config_changed(target("Other Cable"), false);
+        assert_eq!(rig.flow.state(), &offer(OfferNote::None));
+        assert!(rig.flow.presence(Presence::Present).is_empty());
+    }
+
+    #[test]
+    fn another_targets_presence_never_decides_a_running_attempt() {
+        let now = Instant::now();
+        let other = DeviceTarget {
+            pattern: "Speakers".to_owned(),
+            prefer: None,
+            explicit: true,
+        };
+        // A zero exit after the target moved: the other device's presence
+        // neither counts as installed nor starts a wait.
+        for presence in [Presence::Present, Presence::Absent, Presence::Unknown] {
+            let mut flow = InstallFlow::new();
+            flow.config_changed(cable(), false);
+            flow.presence(Presence::Absent);
+            assert_eq!(flow.start(cable(), false), Some(Effect::Run(1)));
+            flow.event(event(1, Step::AwaitingApproval), now);
+            flow.event(event(1, Step::Installing), now);
+            flow.config_changed(other.clone(), false);
+            // The setup still runs, and the window still shows it.
+            assert_eq!(flow.state(), &InstallState::Installing);
+            assert!(flow.attempt_running());
+            assert!(flow.presence(presence).is_empty());
+            assert!(flow.event(event(1, Step::Exited(0)), now).is_empty());
+            assert_eq!(flow.state(), &offer(OfferNote::None), "{presence:?}");
+            assert!(flow.event(event(1, Step::Finished), now).is_empty());
+            assert!(!flow.attempt_running());
+            assert!(flow.tick(now + DEVICE_WAIT).is_empty());
+            assert!(flow.presence(Presence::Present).is_empty());
+            assert_eq!(flow.state(), &offer(OfferNote::None));
+        }
+        // Any other result after the target moved goes to the plain offer
+        // too, whichever order the other device's presence comes in, so no
+        // failure of this attempt is shown under, or cleared by, another
+        // device's block.
+        for step in [
+            Step::Exited(3),
+            Step::Failed("no pack".to_owned()),
+            Step::Busy,
+        ] {
+            for presence_first in [true, false] {
+                let mut flow = InstallFlow::new();
+                flow.config_changed(cable(), false);
+                flow.presence(Presence::Absent);
+                flow.start(cable(), false);
+                flow.config_changed(other.clone(), false);
+                if presence_first {
+                    flow.presence(Presence::Present);
+                }
+                assert!(flow.event(event(1, step.clone()), now).is_empty());
+                if !presence_first {
+                    assert!(flow.presence(Presence::Present).is_empty());
+                }
+                assert!(flow.event(event(1, Step::Finished), now).is_empty());
+                assert_eq!(flow.state(), &offer(OfferNote::None), "{step:?}");
+                assert!(!flow.attempt_running());
+            }
+        }
     }
 
     #[test]
