@@ -2393,6 +2393,48 @@ mod tests {
         assert_eq!(host.installs, 0);
     }
 
+    /// Hiding runs the view's hide steps, which cancel nothing of the
+    /// install (the shell owns it); the reopened window shows the state the
+    /// install reached meanwhile, with the button still disabled.
+    #[test]
+    fn hiding_and_reopening_during_an_install_shows_its_state() {
+        let install = InstallView {
+            state: InstallState::Installing,
+            running: true,
+        };
+        let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
+        assert!(view.last_block.is_some());
+
+        view.stop_audition();
+        assert!(!view.end_capture(CaptureEnd::Cancel));
+        view.drop_drafts();
+        view.forget_async_tags();
+        assert_eq!(host.installs, 0);
+        assert!(host.edits.is_empty());
+
+        // The install moved on while the window was hidden.
+        host.install = InstallView {
+            state: InstallState::WaitingForDevice {
+                until: Instant::now() + Duration::from_secs(30),
+            },
+            running: true,
+        };
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(view.last_block.is_some());
+        let expected: Vec<String> = device_block::install_lines(&host.install)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect();
+        assert_eq!(view.last_install_lines, expected);
+        assert_eq!(
+            view.last_install_button.map(|(_, enabled)| enabled),
+            Some(false)
+        );
+        assert_eq!(host.installs, 0);
+    }
+
     #[test]
     fn the_note_is_dismissed_and_gone_in_the_next_frame() {
         let ctx = egui::Context::default();

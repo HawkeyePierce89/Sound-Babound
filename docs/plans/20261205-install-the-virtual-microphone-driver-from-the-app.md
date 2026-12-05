@@ -379,13 +379,13 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 
 ### Task 10: Verify acceptance criteria
 
-- [ ] Run `cargo fmt --all -- --check`.
-- [ ] Run `cargo clippy --workspace --all-targets` with zero warnings.
-- [ ] Run `cargo test --workspace`.
-- [ ] Run `cargo check --workspace --target x86_64-pc-windows-msvc`.
-- [ ] Run the stub-pkg-config `cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu`.
-- [ ] Check that every requirement (1–21) maps to a test or to an item in the human checklist.
-- [ ] Review the tests added in Tasks 1–9 against the ticket's Testing section, item by item, and add any test that is missing. The items are:
+- [x] Run `cargo fmt --all -- --check`.
+- [x] Run `cargo clippy --workspace --all-targets` with zero warnings.
+- [x] Run `cargo test --workspace`.
+- [x] Run `cargo check --workspace --target x86_64-pc-windows-msvc`.
+- [x] Run the stub-pkg-config `cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu`.
+- [x] Check that every requirement (1–21) maps to a test or to an item in the human checklist. (1: `presence.rs` tests, the engine's `found` test, `hotkeys.rs` explicit-pattern tests; 2: `app.rs` `presence_changes_show_within_five_seconds_whatever_the_mic_and_window`; 3: `where_it_does_not_apply_the_device_is_present_and_never_asked`; 4–6: the `mic_toggle` table, `tray.rs` `the_mic_toggle_item_follows_the_rule`, the view's checkbox tests; 7–9: `device_block.rs` and the view's block tests; 10: `note.rs` and the view's note tests; 11, 13: `the_windows_block_with_the_button`/`_link`, `the_offer_needs_a_pack_and_an_x64_machine`; 12: `pin.rs`, the fetch script tests, `only_a_windows_x64_build_can_embed_the_pack`; 14–16: `archive.rs` and `runner.rs` tests (the signer check is replaced by the byte-for-byte check, as the plan records), `every_install_state_is_drawn_in_the_block`; 17: the flow's second-click and busy tests, `quitting_during_an_install_leaves_the_runner_waiting`, the new view test, the other-session case in the Windows checklist; 18: the flow's intent tests; 19: the Windows-only text tests (type-checked) and the Windows checklist; 20–21: `the_chip_paints_its_dot_as_a_circle_in_the_indicator_color`, `every_indicator_state_has_a_chip_text_without_a_glyph_dot`, `the_shipped_fonts_cover_every_fixed_ui_string`.)
+- [x] Review the tests added in Tasks 1–9 against the ticket's Testing section, item by item, and add any test that is missing. (Added: `window::view` `hiding_and_reopening_during_an_install_shows_its_state`, for hide and reopen; every other item already had its tests.) The items are:
   - the install flow cases (happy path; pre-launch failures with zero launches and a cleaned directory; UAC dismissed; exit codes; device found and not found; a second start; hide and reopen; quit and the cleanup on the next start; the intent kept, withdrawn by an off action, withdrawn by a target change; a failed save);
   - the pin check with fixture bytes;
   - the fetch script under `bash -n` and against a local fixture;
