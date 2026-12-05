@@ -1,0 +1,31 @@
+[package]
+name = "sound-babound-mic"
+description = "Sound-Babound Mic: the macOS CoreAudio AudioServerPlugIn loopback device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "sound_babound_mic"
+crate-type = ["cdylib"]
+
+# The whole crate is macOS platform code; other targets build an empty library.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-audio = { workspace = true, features = ["std", "AudioHardware", "AudioServerPlugIn"] }
+objc2-core-audio-types = { workspace = true, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFString", "CFUUID", "CFPlugIn", "CFPlugInCOM", "CFDictionary"] }
+
+# The link-time panic check of the realtime code:
+# RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic
+[target.'cfg(no_panic_check)'.dependencies]
+no-panic.workspace = true
+
+# The model check of the ring's publication protocol:
+# RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom
+[target.'cfg(loom)'.dev-dependencies]
+loom.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(no_panic_check)'] }

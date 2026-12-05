@@ -7,7 +7,10 @@
 //! [`choose_input`] falls back to the most recent physical default input if
 //! it is still present, and otherwise refuses the build with
 //! [`BuildError::FeedbackExcluded`], so the supervisor retries with its
-//! failure-log throttle until the default changes.
+//! failure-log throttle until the default changes. The configured
+//! exclusions always get [`platform::BUILTIN_VIRTUAL_INPUTS`] on top
+//! ([`capture_exclusions`]), so the virtual device that ships with the app is
+//! refused even when the mic sink is set to another cable.
 //!
 //! Each build calls [`PassthroughShared::begin_capture`] with the stream's
 //! rate before the stream starts. The data callback only downmixes into the
@@ -73,6 +76,22 @@ pub enum InputChoice {
     Excluded,
     /// There is no default input.
     NoDevice,
+}
+
+/// The exclusions a capture applies: the `configured` ones, then every
+/// `builtin` one they do not already list. Blank patterns are dropped (they
+/// match nothing anyway). Pure.
+pub fn capture_exclusions(configured: Vec<String>, builtin: &[&str]) -> Vec<String> {
+    let mut exclusions: Vec<String> = configured
+        .into_iter()
+        .filter(|pattern| !pattern.trim().is_empty())
+        .collect();
+    for pattern in builtin {
+        if !pattern.trim().is_empty() && !exclusions.iter().any(|p| p == pattern) {
+            exclusions.push((*pattern).to_string());
+        }
+    }
+    exclusions
 }
 
 /// Pick the input a capture build uses. Pure.
@@ -210,11 +229,15 @@ pub struct CpalCaptureFactory {
 }
 
 impl CpalCaptureFactory {
-    /// A capture that never opens a device any of `exclusions` names (a
-    /// case-insensitive substring of the display name or id).
+    /// A capture that never opens a device any of `exclusions` or
+    /// [`platform::BUILTIN_VIRTUAL_INPUTS`] names (a case-insensitive
+    /// substring of the display name or id).
     pub fn new(exclusions: Vec<String>) -> CpalCaptureFactory {
         CpalCaptureFactory {
-            selector: InputSelector::new(exclusions),
+            selector: InputSelector::new(capture_exclusions(
+                exclusions,
+                platform::BUILTIN_VIRTUAL_INPUTS,
+            )),
             notices: NoticeLog::default(),
         }
     }
@@ -512,6 +535,99 @@ mod tests {
         let last = DeviceIdentity::new("id:USB Headset");
         let choice = choose_input(None, &available, Some(&last), &exclusions());
         assert_eq!(choice, InputChoice::NoDevice);
+    }
+
+    /// A built-in list like macOS's: the driver's name and its UID.
+    const BUILTIN: &[&str] = &["Sound-Babound Mic", "SoundBaboundMic_Device_UID"];
+
+    /// The exclusions of a mic sink set to BlackHole, plus [`BUILTIN`].
+    fn blackhole_exclusions() -> Vec<String> {
+        capture_exclusions(vec!["BlackHole".into()], BUILTIN)
+    }
+
+    #[test]
+    fn capture_exclusions_add_the_builtin_inputs_once() {
+        assert_eq!(
+            capture_exclusions(vec!["BlackHole".into()], BUILTIN),
+            [
+                "BlackHole",
+                "Sound-Babound Mic",
+                "SoundBaboundMic_Device_UID"
+            ]
+        );
+        assert_eq!(
+            capture_exclusions(vec!["Sound-Babound Mic".into(), "  ".into()], BUILTIN),
+            ["Sound-Babound Mic", "SoundBaboundMic_Device_UID"]
+        );
+        assert_eq!(capture_exclusions(Vec::new(), &[]), Vec::<String>::new());
+        assert_eq!(
+            capture_exclusions(vec!["cable".into()], &["", " "]),
+            ["cable"]
+        );
+    }
+
+    #[test]
+    fn the_factory_refuses_the_configured_and_the_builtin_inputs() {
+        let factory = CpalCaptureFactory::new(vec!["BlackHole".into()]);
+        assert!(factory.selector.needs_list(Some(&input("BlackHole 2ch"))));
+        for pattern in platform::BUILTIN_VIRTUAL_INPUTS {
+            assert!(
+                factory.selector.needs_list(Some(&input(pattern))),
+                "{pattern}"
+            );
+        }
+        assert!(
+            !factory
+                .selector
+                .needs_list(Some(&input("MacBook Pro Microphone")))
+        );
+    }
+
+    #[test]
+    fn an_input_known_only_by_the_driver_uid_is_excluded() {
+        let id = "coreaudio:SoundBaboundMic_Device_UID";
+        let driver = InputCandidate {
+            identity: DeviceIdentity::new(id),
+            name: id.into(),
+            id: Some(id.into()),
+        };
+        assert!(driver.is_excluded(&blackhole_exclusions()));
+        let choice = choose_input(
+            Some(&driver),
+            std::slice::from_ref(&driver),
+            None,
+            &blackhole_exclusions(),
+        );
+        assert_eq!(choice, InputChoice::Excluded);
+    }
+
+    #[test]
+    fn the_builtin_default_falls_back_to_the_remembered_input_whatever_the_pattern() {
+        let driver = input("Sound-Babound Mic");
+        let available = [driver.clone(), input("BlackHole 2ch"), input("USB Headset")];
+        let last = DeviceIdentity::new("id:USB Headset");
+        let choice = choose_input(
+            Some(&driver),
+            &available,
+            Some(&last),
+            &blackhole_exclusions(),
+        );
+        assert_eq!(choice, InputChoice::Fallback(2));
+    }
+
+    #[test]
+    fn the_builtin_default_with_no_remembered_input_is_excluded() {
+        let driver = input("Sound-Babound Mic");
+        let available = [driver.clone(), input("USB Headset")];
+        let choice = choose_input(Some(&driver), &available, None, &blackhole_exclusions());
+        assert_eq!(choice, InputChoice::Excluded);
+    }
+
+    #[test]
+    fn an_ordinary_input_stays_the_default_with_the_builtin_list() {
+        let mic = input("MacBook Pro Microphone");
+        let choice = choose_input(Some(&mic), &[], None, &blackhole_exclusions());
+        assert_eq!(choice, InputChoice::Default);
     }
 
     #[test]
