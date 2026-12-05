@@ -1,4 +1,4 @@
-//! Turns a key press in the settings window into a hotkey in the config's
+//! Turns a key press in the main window's hotkey field into a hotkey in the config's
 //! syntax. Plain Rust: the view hands over the UI library's key name and
 //! modifier flags.
 

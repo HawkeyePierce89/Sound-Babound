@@ -1,8 +1,9 @@
 //! Command-line interface.
 //!
-//! With no subcommand the app runs in tray mode. `play [FILE]` plays a single
-//! sound headlessly and exits; `FILE` is a path or `builtin:<name>`, and
-//! without it `play` plays the built-in Rimshot.
+//! With no subcommand the app starts the soundboard (its window, the tray and
+//! the hotkeys). `play [FILE]` plays a single sound headlessly and exits;
+//! `FILE` is a path or `builtin:<name>`, and without it `play` plays the
+//! built-in Rimshot.
 //! `mic-check` reports whether the virtual microphone can work, without
 //! opening a stream.
 

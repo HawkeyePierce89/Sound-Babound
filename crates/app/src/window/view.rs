@@ -789,7 +789,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             CaptureState::Requested { target: t, .. } if t == target => {
                 RichText::new("Waiting…").weak()
             }
-            CaptureState::Armed { target: t, .. } if t == target => RichText::new("Press a key…"),
+            CaptureState::Armed { target: t } if t == target => RichText::new("Press a key…"),
             _ if label.is_empty() => RichText::new("None").weak(),
             _ => {
                 let font = TextStyle::Button.resolve(ui.style());
@@ -938,6 +938,7 @@ mod tests {
     use crate::config::{self, BUILTIN_SOUNDS};
     use crate::controller::{ConfigState, Revision};
     use crate::hotkeys;
+    use crate::sound_list::ListChange;
     use crate::window::audition::RunningAudition;
     use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
     use crate::window::layout::{DEFAULT_SIZE, list_width};
@@ -1004,6 +1005,13 @@ mod tests {
         resumes: usize,
         pickers: Vec<u64>,
         probes: Vec<u64>,
+        /// What the next `edit` does: fail with this text, or commit this
+        /// config text with this list change. `None`: commit nothing new.
+        next_edit: Option<Result<(String, ListChange), String>>,
+        /// What the next `reload` does: install this config text with fresh
+        /// ids, or fail and leave the config broken with this error.
+        /// `None`: succeed without a change.
+        next_reload: Option<Result<String, String>>,
     }
 
     impl FakeHost {
@@ -1018,6 +1026,8 @@ mod tests {
                 resumes: 0,
                 pickers: Vec::new(),
                 probes: Vec::new(),
+                next_edit: None,
+                next_reload: None,
             }
         }
     }
@@ -1034,11 +1044,35 @@ mod tests {
 
         fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
             self.edits.push(edit);
-            Ok(())
+            match self.next_edit.take() {
+                None => Ok(()),
+                Some(Err(error)) => Err(anyhow::anyhow!(error)),
+                Some(Ok((text, change))) => {
+                    let raw = config::parse(&text).unwrap();
+                    self.board.rebuild(&raw, Path::new("/cfg"), change);
+                    self.state = ConfigState::Ok(Revision { number: 2, raw });
+                    Ok(())
+                }
+            }
         }
 
         fn reload(&mut self) -> Result<Invalidated> {
-            Ok(Invalidated)
+            match self.next_reload.take() {
+                None => Ok(Invalidated),
+                Some(Err(error)) => {
+                    self.state = ConfigState::Broken {
+                        error: error.clone(),
+                        path: PathBuf::from("/cfg/config.toml"),
+                    };
+                    Err(anyhow::anyhow!(error))
+                }
+                Some(Ok(text)) => {
+                    let raw = config::parse(&text).unwrap();
+                    self.board = self.board.reloaded(&raw, Path::new("/cfg"));
+                    self.state = ConfigState::Ok(Revision { number: 2, raw });
+                    Ok(Invalidated)
+                }
+            }
         }
 
         fn suspend_hotkeys(&mut self, id: CaptureId) {
@@ -1246,6 +1280,13 @@ mod tests {
         // The picker can open again.
         view.carry_out(Intent::AddSound, &mut host);
         assert_eq!(host.pickers, vec![0, 1, 1]);
+
+        // A cancelled pick adds nothing and lets it open again.
+        let cancelled = PickerResult { tag: 1, path: None };
+        view.picked(cancelled, &mut host);
+        assert_eq!(host.edits.len(), 1);
+        view.carry_out(Intent::AddSound, &mut host);
+        assert_eq!(host.pickers, vec![0, 1, 1, 1]);
     }
 
     #[test]
@@ -1257,6 +1298,91 @@ mod tests {
         assert_eq!(view.auditions.playing(), Some(rimshot));
         view.stop_all();
         assert_eq!(view.auditions.playing(), None);
+    }
+
+    /// The default list plus one user entry, "Mine" (entry 0).
+    const WITH_MINE: &str = "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\n";
+
+    #[test]
+    fn a_failed_edit_shows_its_error_until_an_edit_succeeds() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        host.next_edit = Some(Err("disk full".to_string()));
+        view.carry_out(Intent::GainCommit(0.5), &mut host);
+        assert_eq!(view.message.as_deref(), Some("disk full"));
+
+        view.carry_out(Intent::GainCommit(0.25), &mut host);
+        assert_eq!(view.message, None);
+    }
+
+    #[test]
+    fn removing_a_row_stops_only_its_audition_and_ends_its_capture() {
+        let mut host = FakeHost::of(WITH_MINE);
+        let mut view = view(&host);
+        let rows = view.model.rows();
+        let mine = rows.last().unwrap().id;
+        assert_eq!(rows.last().unwrap().name, "Mine");
+
+        // A capture aimed at the removed row ends with one resume.
+        view.carry_out(Intent::Audition(mine), &mut host);
+        view.carry_out(Intent::Capture(CaptureTarget::Sound(mine)), &mut host);
+        let remove = view.model.remove(mine).unwrap();
+        host.next_edit = Some(Ok((String::new(), ListChange::Removed(0))));
+        view.carry_out(Intent::Edit(remove), &mut host);
+        assert_eq!(view.auditions.playing(), None);
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 1);
+        assert!(view.model.rows().iter().all(|row| row.id != mine));
+
+        // Another row's audition and capture survive a removal.
+        let mut host = FakeHost::of(WITH_MINE);
+        let mut other = self::view(&host);
+        let rimshot = other.model.rows()[0].id;
+        let mine = other.model.rows().last().unwrap().id;
+        other.carry_out(Intent::Audition(rimshot), &mut host);
+        other.carry_out(Intent::Capture(CaptureTarget::Sound(rimshot)), &mut host);
+        let remove = other.model.remove(mine).unwrap();
+        host.next_edit = Some(Ok((String::new(), ListChange::Removed(0))));
+        other.carry_out(Intent::Edit(remove), &mut host);
+        assert_eq!(other.auditions.playing(), Some(rimshot));
+        assert_eq!(other.capture.target(), Some(CaptureTarget::Sound(rimshot)));
+        assert_eq!(host.resumes, 0);
+    }
+
+    #[test]
+    fn a_reload_stops_the_audition_and_ends_the_capture() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        let rimshot = view.model.rows()[0].id;
+        view.carry_out(Intent::Audition(rimshot), &mut host);
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        view.message = Some("an old failure".to_string());
+
+        host.next_reload = Some(Ok(config::DEFAULT_CONFIG.to_string()));
+        view.carry_out(Intent::Reload, &mut host);
+        assert_eq!(view.auditions.playing(), None);
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 1);
+        assert_eq!(view.message, None);
+        // Every row has a fresh id.
+        assert!(view.model.rows().iter().all(|row| row.id != rimshot));
+    }
+
+    #[test]
+    fn a_failed_reload_shows_the_error_and_ends_the_capture_of_the_broken_config() {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        let rimshot = view.model.rows()[0].id;
+        view.carry_out(Intent::Audition(rimshot), &mut host);
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+
+        host.next_reload = Some(Err("bad toml".to_string()));
+        view.carry_out(Intent::Reload, &mut host);
+        assert_eq!(view.message.as_deref(), Some("bad toml"));
+        assert_eq!(view.capture.target(), None);
+        assert_eq!(host.resumes, 1);
+        // The board was kept, so its ids and the audition still stand.
+        assert_eq!(view.auditions.playing(), Some(rimshot));
     }
 
     #[test]

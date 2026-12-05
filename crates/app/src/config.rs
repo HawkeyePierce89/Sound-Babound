@@ -468,7 +468,8 @@ impl Default for MicConfig {
 /// leaves alone is kept. A file that does not parse as a config (bad TOML or
 /// a wrong field type), an `edit` that fails, or a result that would not
 /// parse, leaves the file untouched and is reported as an error naming the
-/// path. Returns the new text and its typed config.
+/// path. Returns the new text, its typed config and the typed config the
+/// edit was made on.
 ///
 /// The whole read, edit and write runs under an exclusive lock on a lock
 /// file next to the config (see [`lock_config`]), so two editors (say, the
@@ -486,18 +487,18 @@ pub fn update_config(
         lock_config(&path).with_context(|| format!("failed to lock config {}", path.display()))?;
     let text = fs::read_to_string(&path)
         .with_context(|| format!("failed to read config {}", path.display()))?;
-    let raw = parse(&text).with_context(failed)?;
+    let before = parse(&text).with_context(failed)?;
     let mut doc: DocumentMut = text
         .parse()
         .map_err(|err| anyhow!("invalid config: {err}"))
         .with_context(failed)?;
-    edit(&mut doc, &raw).with_context(failed)?;
+    edit(&mut doc, &before).with_context(failed)?;
     let text = doc.to_string();
     let raw = parse(&text)
         .context("the edit would leave an invalid config")
         .with_context(failed)?;
     write_atomically(&path, &text)?;
-    Ok(Committed { text, raw })
+    Ok(Committed { text, raw, before })
 }
 
 /// How long [`update_config`] waits for another editor's lock. An edit holds

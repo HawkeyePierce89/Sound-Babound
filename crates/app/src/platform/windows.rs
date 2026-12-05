@@ -50,8 +50,8 @@ pub fn start_tray(model: &TrayModel) -> anyhow::Result<Box<dyn TrayHost>> {
 
 /// Attaches to the console of the parent process, if it has one.
 ///
-/// The binary is built for the GUI subsystem so tray mode opens no console
-/// window. In CLI mode this makes stdout, stderr and log output visible in the
+/// The binary is built for the GUI subsystem so the app (no arguments) opens
+/// no console window. In CLI mode this makes stdout, stderr and log output visible in the
 /// terminal the app was started from. Failure (no parent console, or already
 /// attached) is harmless and ignored.
 pub fn attach_parent_console() {

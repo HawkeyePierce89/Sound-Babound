@@ -106,6 +106,8 @@ pub struct Committed {
     pub text: String,
     /// The new text, parsed.
     pub raw: RawConfig,
+    /// The file the edit was made on, parsed.
+    pub before: RawConfig,
 }
 
 /// Applies `edit` to the config file at `path` under the config's edit

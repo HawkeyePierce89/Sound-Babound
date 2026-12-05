@@ -58,10 +58,7 @@ pub enum CaptureState {
         target: CaptureTarget,
     },
     /// The ack came: the next key press goes to the field ("Press a key…").
-    Armed {
-        id: CaptureId,
-        target: CaptureTarget,
-    },
+    Armed { target: CaptureTarget },
 }
 
 /// What the owner must do for the capture, in order.
@@ -187,7 +184,7 @@ impl HotkeyCapture {
                 id: pending,
                 target,
             } if pending == id && !self.shutting_down => {
-                self.state = CaptureState::Armed { id, target };
+                self.state = CaptureState::Armed { target };
                 true
             }
             _ => false,
@@ -198,7 +195,7 @@ impl HotkeyCapture {
     /// a clear ends the capture and returns the change to save; anything
     /// else, or a press before the ack, changes nothing.
     pub fn key(&mut self, key: KeyCapture) -> Option<Captured> {
-        let CaptureState::Armed { target, .. } = self.state else {
+        let CaptureState::Armed { target } = self.state else {
             return None;
         };
         let (hotkey, reason) = match key {
@@ -446,13 +443,7 @@ mod tests {
         assert!(!capture.ack(CaptureId(id.0 + 1)), "another id does not arm");
         assert!(!capture.is_armed());
         assert!(capture.ack(id));
-        assert_eq!(
-            capture.state(),
-            CaptureState::Armed {
-                id,
-                target: sound(1)
-            }
-        );
+        assert_eq!(capture.state(), CaptureState::Armed { target: sound(1) });
         assert!(!capture.ack(id), "a second ack changes nothing");
     }
 

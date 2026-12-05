@@ -333,31 +333,21 @@ impl Shell {
         }
     }
 
-    fn dispatch(&mut self, action: Action) {
-        tracing::debug!(?action, "action");
-        match action {
-            Action::Play(id) => self.controller.play(id),
-            Action::StopAll => {
-                if let Some(audio) = self.controller.audio()
-                    && !audio.control().stop_all()
-                {
-                    tracing::warn!("engine command queue is full; stop all dropped");
-                }
-            }
-            Action::ToggleMic => {
-                if let Err(err) = self.controller.toggle_mic() {
-                    tracing::error!("{err:#}; the mic setting is unchanged");
-                }
-                self.refresh_mic_status();
-            }
-            Action::Reload => {
-                // Handled by the app, which also tells the view.
-            }
-            Action::OpenConfigFolder => open_config_folder(),
-            Action::Quit => {
-                // Handled by the app, which runs the shutdown.
-            }
+    /// Tells the engine to stop every sound.
+    fn stop_all(&mut self) {
+        if let Some(audio) = self.controller.audio()
+            && !audio.control().stop_all()
+        {
+            tracing::warn!("engine command queue is full; stop all dropped");
         }
+    }
+
+    /// The tray's "Mic to call" toggle.
+    fn toggle_mic(&mut self) {
+        if let Err(err) = self.controller.toggle_mic() {
+            tracing::error!("{err:#}; the mic setting is unchanged");
+        }
+        self.refresh_mic_status();
     }
 
     /// Re-reads the config and swaps hotkeys, menu and sounds. On any error
@@ -711,6 +701,7 @@ impl App {
 
     /// Carries out a tray or hotkey action.
     fn dispatch(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        tracing::debug!(?action, "action");
         match action {
             Action::Quit => self.quit(event_loop),
             Action::Reload => {
@@ -719,14 +710,15 @@ impl App {
                 self.shell.refresh_mic_status();
             }
             Action::StopAll => {
-                self.shell.dispatch(action);
+                self.shell.stop_all();
                 self.view.stop_all();
             }
             Action::ToggleMic => {
-                self.shell.dispatch(action);
+                self.shell.toggle_mic();
                 self.view.refresh(&mut self.shell.host(None));
             }
-            Action::Play(_) | Action::OpenConfigFolder => self.shell.dispatch(action),
+            Action::Play(id) => self.shell.controller.play(id),
+            Action::OpenConfigFolder => open_config_folder(),
         }
         self.request_redraw();
     }
@@ -878,6 +870,12 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => self.close_requested(event_loop),
             WindowEvent::RedrawRequested => self.redraw(),
             event => {
+                // Focus gained: an attention request made while the window
+                // was not focused yet (X11 reports the focus late) is
+                // cleared, so the taskbar entry does not stay flagged.
+                if let WindowEvent::Focused(true) = event {
+                    painter.window().request_user_attention(None);
+                }
                 if painter.on_window_event(&event).repaint {
                     painter.window().request_redraw();
                 }
@@ -891,6 +889,16 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.shutdown.has_run() {
             return;
+        }
+        // A new window is hidden until its first frame. Windows sends no
+        // `RedrawRequested` to a hidden window, so that frame is painted
+        // here directly (as eframe does) instead of waiting for one.
+        if self
+            .painter
+            .as_ref()
+            .is_some_and(|painter| !painter.is_shown())
+        {
+            self.redraw();
         }
         let now = Instant::now();
         let (mut next, changed) = self.shell.poll(&mut self.next_mic_poll, now);
@@ -1027,7 +1035,6 @@ fn open_config_folder() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller::hotkey_is_current;
 
     #[test]
     fn mic_poll_waits_with_the_mic_off() {
@@ -1139,16 +1146,6 @@ mod tests {
             assert_eq!(map.for_menu_id(id.as_ref()), Some(Action::Play(item.id)));
         }
         assert_eq!(map.for_menu_id("sound-999999"), None);
-    }
-
-    #[test]
-    fn hotkeys_stamped_before_a_suspension_are_dropped() {
-        // Running, stamped with the current generation: acted on.
-        assert!(hotkey_is_current(3, 3, false));
-        // Stamped before the latest suspension: dropped, even once resumed.
-        assert!(!hotkey_is_current(2, 3, false));
-        // While suspended nothing is acted on.
-        assert!(!hotkey_is_current(3, 3, true));
     }
 
     #[test]

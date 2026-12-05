@@ -490,11 +490,26 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     /// On success the revision grows and only the diff is applied: changed
     /// hotkeys, a changed master gain and a changed `[mic]` table. Sounds
     /// already decoded are reused, and playing voices continue.
+    ///
+    /// The edit is made on the file as it is on disk. If it no longer holds
+    /// the committed revision (edited by hand since the last load), the
+    /// diff would keep ids for entries that moved, so the result is applied
+    /// in full instead, as a reload does: fresh ids (the window sees every
+    /// old row as removed), every hotkey, the gain and the mic settings.
     pub fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
         let path = self.editable_path()?;
         let change = list_change(&edit);
         let committed = edit_config(&path, edit)?;
-        self.commit(&path, committed.raw, change);
+        let changed_on_disk = match &self.state {
+            ConfigState::Ok(revision) => !same_config(&revision.raw, &committed.before),
+            ConfigState::Broken { .. } => true,
+        };
+        if changed_on_disk {
+            tracing::info!("the config file changed on disk since it was loaded; applied in full");
+            self.apply_in_full(&path, committed.raw);
+        } else {
+            self.commit(&path, committed.raw, change);
+        }
         Ok(())
     }
 
@@ -534,13 +549,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
                 return Err(err);
             }
         };
-        // The old sounds are released here; voices still playing them hold
-        // their own handles, freed through the garbage queue.
-        self.board = self.board.reloaded(&raw, actions::config_dir_of(&path));
-        self.register_all();
-        self.apply_gain();
-        self.apply_mic();
-        self.state = ConfigState::Ok(self.next_revision(raw));
+        self.apply_in_full(&path, raw);
         Ok(Invalidated)
     }
 
@@ -602,6 +611,19 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
             return Err(Refusal::Broken);
         }
         self.path.clone().ok_or(Refusal::NoConfigFile)
+    }
+
+    /// Applies `raw`, read from `path`, in full: a new board with fresh ids
+    /// and every sound decoded again, every hotkey registered again, the
+    /// master gain and the mic settings sent again.
+    fn apply_in_full(&mut self, path: &Path, raw: RawConfig) {
+        // The old sounds are released here; voices still playing them hold
+        // their own handles, freed through the garbage queue.
+        self.board = self.board.reloaded(&raw, actions::config_dir_of(path));
+        self.register_all();
+        self.apply_gain();
+        self.apply_mic();
+        self.state = ConfigState::Ok(self.next_revision(raw));
     }
 
     /// Applies the committed `raw` of an edit that changed the entries by
@@ -676,6 +698,12 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         self.next_revision += 1;
         Revision { number, raw }
     }
+}
+
+/// Whether `a` and `b` hold the same config. Compared through their debug
+/// text, so a NaN gain (which TOML allows) still equals itself.
+fn same_config(a: &RawConfig, b: &RawConfig) -> bool {
+    a == b || format!("{a:?}") == format!("{b:?}")
 }
 
 /// The board and state to start with, see [`Controller::start`].
@@ -1277,6 +1305,136 @@ mod tests {
         assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
         assert_eq!(audio(&controller).mics, [None]);
         assert_eq!(revision_number(&controller), Some(1));
+    }
+
+    #[test]
+    fn an_edit_after_a_hand_edit_applies_the_file_in_full_under_fresh_ids() {
+        let dir = TempDir::new("controller-hand-edit");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let ids = ids_by_label(&controller);
+
+        // An entry inserted by hand above "Mine", without a reload: "Mine"
+        // is now entry 2, and entry 1 is a new sound.
+        let text = EDITABLE.replace(
+            "[[sound]]\nname = \"Mine\"",
+            "[[sound]]\nname = \"Hand\"\npath = \"builtin:demo\"\n[[sound]]\nname = \"Mine\"",
+        );
+        fs::write(&path, text).unwrap();
+        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+
+        let after = ids_by_label(&controller);
+        assert!(after.contains_key("Hand"));
+        // No old id carries over to a row of the changed file.
+        for (label, id) in &after {
+            assert!(!ids.values().any(|old| old == id), "{label} kept an old id");
+        }
+        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5]);
+        assert_eq!(revision_number(&controller), Some(1));
+
+        // The next edit on the unchanged file is a diff again: ids stay.
+        controller.edit(ConfigEdit::SetMasterGain(0.25)).unwrap();
+        assert_eq!(ids_by_label(&controller), after);
+    }
+
+    #[test]
+    fn removing_an_entry_unregisters_its_hotkey_and_keeps_the_other_ids() {
+        let dir = TempDir::new("controller-remove");
+        let text = format!(
+            "{EDITABLE}[[sound]]\nname = \"Later\"\npath = \"builtin:demo\"\nhotkey = \"Ctrl+Shift+4\"\n"
+        );
+        let (mut controller, _) = started(&dir, &text);
+        let ids = ids_by_label(&controller);
+        let decodes = controller.board().decodes();
+
+        controller
+            .edit(ConfigEdit::RemoveSound {
+                target: EntryTarget::Entry {
+                    index: 1,
+                    expected: mine(),
+                },
+            })
+            .unwrap();
+        let after = ids_by_label(&controller);
+        assert!(!after.contains_key("Mine"));
+        assert!(!after.values().any(|id| *id == ids["Mine"]));
+        // The entry after it moved up a place and kept its id.
+        assert_eq!(after["Later"], ids["Later"]);
+        assert_eq!(after["Rimshot"], ids["Rimshot"]);
+        assert!(!live(&controller.hotkeys).contains(&ctrl_shift(Code::Digit2)));
+        assert!(live(&controller.hotkeys).contains(&ctrl_shift(Code::Digit4)));
+        assert_eq!(controller.board().decodes(), decodes);
+    }
+
+    #[test]
+    fn an_added_sound_gets_a_new_id_and_reuses_decoded_sources() {
+        let dir = TempDir::new("controller-add");
+        let (mut controller, _) = started(&dir, EDITABLE);
+        let ids = ids_by_label(&controller);
+        let decodes = controller.board().decodes();
+
+        controller
+            .edit(ConfigEdit::AddSound {
+                name: "Again".into(),
+                path: "builtin:demo".into(),
+            })
+            .unwrap();
+        let after = ids_by_label(&controller);
+        for (label, id) in &ids {
+            assert_eq!(after[label], *id, "{label} changed its id");
+        }
+        assert!(!ids.values().any(|id| *id == after["Again"]));
+        // The demo is decoded already, for "Mine".
+        assert_eq!(controller.board().decodes(), decodes);
+    }
+
+    #[test]
+    fn a_hotkey_on_a_built_in_without_an_entry_keeps_its_row_id() {
+        let dir = TempDir::new("controller-builtin-hotkey");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let bell = builtin("bell").unwrap();
+        let id = ids_by_label(&controller)[bell.label];
+
+        controller
+            .edit(ConfigEdit::SetHotkey {
+                target: EntryTarget::Canonical {
+                    builtin: bell,
+                    expected: None,
+                },
+                hotkey: Some("Ctrl+Shift+5".into()),
+            })
+            .unwrap();
+        assert_eq!(ids_by_label(&controller)[bell.label], id);
+        assert!(live(&controller.hotkeys).contains(&ctrl_shift(Code::Digit5)));
+        assert!(fs::read_to_string(&path).unwrap().contains("builtin:bell"));
+    }
+
+    #[test]
+    fn a_nan_gain_still_counts_as_the_committed_file() {
+        let dir = TempDir::new("controller-nan-gain");
+        let text = EDITABLE.replace(
+            "path = \"builtin:demo\"",
+            "path = \"builtin:demo\"\ngain = nan",
+        );
+        let (mut controller, _) = started(&dir, &text);
+        let ids = ids_by_label(&controller);
+        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+        // A diff, not a full apply: every id stays.
+        assert_eq!(ids_by_label(&controller), ids);
+
+        // The entry with the NaN gain still matches its expected value.
+        controller
+            .edit(ConfigEdit::SetName {
+                target: EntryTarget::Entry {
+                    index: 1,
+                    expected: RawSound {
+                        gain: f32::NAN,
+                        ..mine()
+                    },
+                },
+                name: "Ours".into(),
+            })
+            .unwrap();
+        assert_eq!(ids_by_label(&controller)["Ours"], ids["Mine"]);
     }
 
     #[test]

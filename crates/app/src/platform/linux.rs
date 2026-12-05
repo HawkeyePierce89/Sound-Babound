@@ -164,7 +164,7 @@ pub fn virtual_mic_not_found() -> &'static str {
 /// What `mic-check` suggests when no output matches the virtual device
 /// pattern.
 pub fn virtual_device_missing_hint() -> &'static str {
-    "the tray creates it while the mic is on; mic-check does not, so start the tray with the mic on (or set [mic] virtual_device to an existing output)"
+    "the app creates it while the mic is on; mic-check does not, so start the app with the mic on (or set [mic] virtual_device to an existing output)"
 }
 
 /// Runs `pactl` with `args` and returns its stdout. A missing `pactl`, a

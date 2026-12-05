@@ -1,6 +1,6 @@
 [package]
 name = "sound-babound"
-description = "Tray soundboard with global hotkeys and device-change-proof playback"
+description = "Soundboard with a main window, a tray, global hotkeys and device-change-proof playback"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
