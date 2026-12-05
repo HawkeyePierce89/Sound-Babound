@@ -103,29 +103,29 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
 **Files:**
 - Modify: `scripts/build-driver-macos.sh`
 
-- [ ] Build both outputs, dependencies included, with `CARGO_ENCODED_RUSTFLAGS` remaps:
+- [x] Build both outputs, dependencies included, with `CARGO_ENCODED_RUSTFLAGS` remaps:
   - `--remap-path-prefix=$HOME=~`, plus `$CARGO_HOME` and `$RUSTUP_HOME` when they are set outside `$HOME`;
   - then `--remap-path-prefix=<repo>=.` last, so the checkout, which lies under home, wins.
 
   The encoded form keeps paths with spaces intact.
-- [ ] Before signing, give the staged driver a neutral install name: `install_name_tool -id "@rpath/$DRIVER_EXECUTABLE"`, which covers every slice of a universal file. Then check every slice with `otool -arch all -D`.
-- [ ] After signing, scan the bytes of both final artifacts (the bundle executable and the tool) for:
+- [x] Before signing, give the staged driver a neutral install name: `install_name_tool -id "@rpath/$DRIVER_EXECUTABLE"`, which covers every slice of a universal file. Then check every slice with `otool -arch all -D`.
+- [x] After signing, scan the bytes of both final artifacts (the bundle executable and the tool) for:
   - the absolute checkout path;
   - `$HOME`;
   - `$CARGO_HOME` and `$RUSTUP_HOME` when set.
 
   Use `LC_ALL=C grep -aFq`. A hit fails the build and names the file and the prefix.
-- [ ] Keep these checks unchanged:
+- [x] Keep these checks unchanged:
   - the `nm -gU` check of the single exported symbol;
   - the signature steps;
   - `codesign --verify --strict` of both artifacts.
-- [ ] Verify (evidence):
+- [x] Verify (evidence):
   - Run `CARGO_TARGET_DIR=$(mktemp -d) scripts/build-driver-macos.sh` (ad hoc).
   - Confirm `otool -D` shows `@rpath/SoundBaboundMic`.
   - Confirm independently, with `grep -aF`, that both artifacts are free of the repo path and the home prefix.
   - Confirm both signatures verify.
   - Run `bash -n` on the script.
-- [ ] Run `cargo test -p sound-babound-mic`. It must pass before Task 3.
+- [x] Run `cargo test -p sound-babound-mic`. It must pass before Task 3.
 
 ### Task 3: Install and uninstall scripts prove the restart
 
