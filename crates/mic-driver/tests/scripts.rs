@@ -2,12 +2,14 @@
 //! The helpers of `scripts/driver-common.sh`, sourced by bash with fake tools
 //! in a temp dir: `find_artifact_dir`, `listing_within` and
 //! `restart_and_confirm` (with a fake clock that a stubbed `sleep` advances,
-//! fake `audio_server_pid` and `process_alive` timelines and fake restart
-//! commands), `macos_at_least` (with `sw_vers` stubbed) and the signature
-//! checks `is_ad_hoc` and `has_developer_id` (with `codesign` faked), plus
-//! one run of `scripts/build-driver-macos.sh` (ad hoc) whose artifacts are
+//! fake `audio_server_pid` and `process_alive` timelines, a server started
+//! on demand by a trigger listing or, without a tool, by `audio_trigger`,
+//! and fake restart commands), `macos_at_least` (with `sw_vers` stubbed) and
+//! the signature checks `is_ad_hoc` and `has_developer_id` (with `codesign`
+//! faked), plus one run of `scripts/build-driver-macos.sh` (ad hoc) whose artifacts are
 //! checked for the install name, build machine paths and signatures. Nothing
-//! here restarts the audio server or runs the real listing tool.
+//! here restarts the audio server or runs the real listing tool or
+//! `system_profiler`.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -161,7 +163,11 @@ fn find_artifact_dir_takes_a_directory_or_a_bundle_path_with_or_without_a_slash(
 /// - the coreaudiod timeline: line `n` of `$fake/pids` is the server's pid
 ///   during second `n` (the last line holds from then on, an empty line means
 ///   no server); `audio_server_pid` prints the current one and
-///   `process_alive` succeeds for it only;
+///   `process_alive` succeeds for it only; a server started on demand: when
+///   `$fake/demand` holds a pid, it runs in place of "no server" once
+///   `$fake/triggered` exists (which a trigger tool creates, and so does
+///   `audio_trigger`, the trigger without a tool, which also appends to
+///   `$fake/audio-trigger`, so the real `system_profiler` never runs);
 /// - `killall` and `launchctl` append their names to `$fake/calls` and exit
 ///   with `$fake/killall` and `$fake/launchctl` (0 when missing);
 ///   `macos_at_least` says 14.4 or later unless `$fake/older` exists.
@@ -181,6 +187,7 @@ current_pid() {
     local pid lines
     lines="$(wc -l < "$fake/pids")"
     if (( $(now_seconds) < lines )); then pid="$(server_pid)"; else pid="$(tail -n 1 "$fake/pids")"; fi
+    if [[ -z "$pid" && -e "$fake/demand" && -e "$fake/triggered" ]]; then pid="$(cat "$fake/demand")"; fi
     echo "$pid"
 }
 audio_server_pid() { local pid; pid="$(current_pid)"; [[ -n "$pid" ]] || return 1; echo "$pid"; }
@@ -188,6 +195,7 @@ process_alive() { [[ "$1" == "$(current_pid)" ]]; }
 killall() { echo killall >> "$fake/calls"; return "$(cat "$fake/killall" 2>/dev/null || echo 0)"; }
 launchctl() { echo launchctl >> "$fake/calls"; return "$(cat "$fake/launchctl" 2>/dev/null || echo 0)"; }
 macos_at_least() { [[ ! -e "$fake/older" ]]; }
+audio_trigger() { echo run >> "$fake/audio-trigger"; touch "$fake/triggered"; }
 "#;
 
 /// What one `restart_and_confirm` call did.
@@ -263,7 +271,35 @@ fn a_new_server_and_a_listing_with_the_device_confirm_the_install() {
     assert_eq!(result.status, CONFIRMED, "{result:?}");
     assert_eq!(result.calls, ["killall"]);
     assert!(result.ended_at <= WINDOW, "{result:?}");
-    assert_eq!(runs(&tool), 1);
+    // One trigger while no server ran, one confirming listing.
+    assert_eq!(runs(&tool), 2);
+}
+
+#[test]
+fn a_listing_starts_a_server_launchd_runs_on_demand() {
+    let tmp = TempDir::new();
+    let fake = tmp.0.join("fake");
+    fs::create_dir_all(&fake).unwrap();
+    // No server comes up on its own: only a client asking for one starts it.
+    fs::write(fake.join("demand"), "200").unwrap();
+    let tool = tmp.0.join("trigger");
+    let uid = device_uid();
+    fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho run >> '{0}.runs'\ntouch '{1}/triggered'\nprintf '%b' '{uid}\\tMic\\n'\nexit 0\n",
+            tool.display(),
+            fake.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = confirm(&fake, &["100", ""], "present", text(&tool));
+    assert_eq!(result.status, CONFIRMED, "{result:?}");
+    assert!(result.ended_at <= WINDOW, "{result:?}");
+    // The trigger listed the device too, but only the listing after the new
+    // pid was seen confirmed it.
+    assert_eq!(runs(&tool), 2);
 }
 
 #[test]
@@ -277,10 +313,13 @@ fn the_old_server_still_running_leaves_the_replacement_unconfirmed() {
     // No listing before a replacement is seen.
     assert_eq!(runs(&tool), 0);
 
-    // No server at all after the old one is not a replacement either.
+    // No server at all after the old one is not a replacement either, even
+    // though the trigger listings, whose results count for nothing, list the
+    // device.
     let result = confirm(&tmp.0.join("gone"), &["100", ""], "present", text(&tool));
     assert_eq!(result.status, REPLACEMENT_UNCONFIRMED, "{result:?}");
-    assert_eq!(runs(&tool), 0);
+    assert_eq!(result.ended_at, WINDOW, "{result:?}");
+    assert!(runs(&tool) >= 1);
 }
 
 #[test]
@@ -446,6 +485,26 @@ fn no_listing_tool_confirms_the_replacement_but_not_the_device() {
 
     let result = confirm(&tmp.0.join("old"), &["100"], "absent", "");
     assert_eq!(result.status, REPLACEMENT_UNCONFIRMED, "{result:?}");
+}
+
+#[test]
+fn without_a_listing_tool_the_audio_trigger_starts_a_server_launchd_runs_on_demand() {
+    let tmp = TempDir::new();
+    let fake = tmp.0.join("fake");
+    fs::create_dir_all(&fake).unwrap();
+    // No server comes up on its own: only a client asking for one starts it.
+    fs::write(fake.join("demand"), "200").unwrap();
+    let result = confirm(&fake, &["100", ""], "absent", "");
+    assert_eq!(result.status, UID_UNCONFIRMED, "{result:?}");
+    assert!(result.ended_at < WINDOW, "{result:?}");
+    let triggers = fs::read_to_string(fake.join("audio-trigger")).unwrap();
+    assert_eq!(triggers.lines().count(), 1, "{triggers}");
+
+    // A replacement that comes up on its own needs no trigger.
+    let fake = tmp.0.join("own");
+    let result = confirm(&fake, &["100", "200"], "absent", "");
+    assert_eq!(result.status, UID_UNCONFIRMED, "{result:?}");
+    assert!(!fake.join("audio-trigger").exists());
 }
 
 #[test]

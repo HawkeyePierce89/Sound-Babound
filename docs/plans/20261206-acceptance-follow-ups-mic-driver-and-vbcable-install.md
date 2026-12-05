@@ -149,6 +149,7 @@ The acceptance reviews of the macOS driver "Sound-Babound Mic" (#7) and of the m
   - Restart. If both commands fail, the result is "restart failed".
   - The deadline is one `DEVICE_WAIT_SECONDS` window from the request. It covers replacement detection and the UID check, including the time spent inside a listing.
   - Wait for a live pid that differs from the old one while the old process is gone. A missing pid during shutdown is not evidence.
+  - launchd starts `coreaudiod` on demand (Mach services, no `KeepAlive` or `RunAtLoad`), so while the old process is gone and no server runs, run a listing bounded by `TRIGGER_SECONDS` (5 s) and the window as a trigger. Without the listing tool, the trigger is `system_profiler SPAudioDataType` (also a HAL client), killed at the same bound. Its result is ignored.
   - Only then list, with every listing bounded by the remaining window, until a successful listing shows the expected result for the UID.
   - Return a distinct code for each outcome: confirmed, replacement unconfirmed, UID result unconfirmed, restart failed.
 - [x] `install-driver-macos.sh` and `uninstall-driver-macos.sh`: call `restart_and_confirm`. On anything but confirmed, exit non-zero and say:

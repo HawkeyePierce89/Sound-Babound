@@ -17,6 +17,8 @@ COREAUDIOD_SERVICE="system/com.apple.audio.coreaudiod"
 # How long install and uninstall wait, from the restart request, for a new
 # audio server and the device list to change, in s.
 DEVICE_WAIT_SECONDS=30
+# The bound on one trigger listing while no audio server runs, in s.
+TRIGGER_SECONDS=5
 
 # Prints an error naming the calling script and exits 1.
 die() {
@@ -87,6 +89,14 @@ restart_audio_server() {
     return 0
 }
 
+# The trigger when there is no listing tool: system_profiler's audio report
+# is a HAL client too, so it makes launchd start coreaudiod. Its output is
+# never read (it shows no UIDs). `exec`, so that listing_within's kill at the
+# deadline reaches system_profiler itself. Tests override it.
+audio_trigger() {
+    exec system_profiler SPAudioDataType
+}
+
 # Runs <tool> in the background and polls it until <deadline> (in
 # now_seconds), killing a listing still running then. Returns 0 for "listed"
 # (the listing exited 0 and has a line whose first field is exactly the
@@ -133,21 +143,36 @@ listing_within() {
 #   - a replacement counts only once the old process is gone and a live
 #     coreaudiod with another pid runs (no pid during the handover is not
 #     evidence);
+#   - launchd starts coreaudiod on demand (Mach services only, no KeepAlive
+#     or RunAtLoad), so with no other audio client nothing would start the
+#     replacement: while the old process is gone and no server runs, a
+#     listing by <tool> (a HAL client), or audio_trigger without one, runs
+#     as a trigger, bounded by TRIGGER_SECONDS and the window; its result is
+#     ignored;
 #   - only then is the device listed, each listing bounded by what is left of
 #     the window, until a successful listing shows the wanted result.
 # Returns RESTART_CONFIRMED, RESTART_REPLACEMENT_UNCONFIRMED,
 # RESTART_UID_UNCONFIRMED (also with no <tool>) or RESTART_FAILED (both
 # restart commands failed).
 restart_and_confirm() {
-    local want="$1" tool="$2" old_pid deadline pid status
+    local want="$1" tool="$2" old_pid deadline pid status trigger_deadline
     old_pid="$(audio_server_pid)" || old_pid=""
     deadline=$(($(now_seconds) + DEVICE_WAIT_SECONDS))
     restart_audio_server || return "$RESTART_FAILED"
     [[ -n "$old_pid" ]] || return "$RESTART_REPLACEMENT_UNCONFIRMED"
     while :; do
-        if ! process_alive "$old_pid" && pid="$(audio_server_pid)" &&
-            [[ "$pid" != "$old_pid" ]] && process_alive "$pid"; then
-            break
+        if ! process_alive "$old_pid"; then
+            if pid="$(audio_server_pid)"; then
+                if [[ "$pid" != "$old_pid" ]] && process_alive "$pid"; then
+                    break
+                fi
+            elif (($(now_seconds) < deadline)); then
+                # No server: a HAL client makes launchd start one. Only a
+                # later listing, after the new pid is seen, confirms anything.
+                trigger_deadline=$(($(now_seconds) + TRIGGER_SECONDS))
+                ((trigger_deadline <= deadline)) || trigger_deadline="$deadline"
+                listing_within "$trigger_deadline" "${tool:-audio_trigger}" || true
+            fi
         fi
         (($(now_seconds) < deadline)) || return "$RESTART_REPLACEMENT_UNCONFIRMED"
         sleep 1
