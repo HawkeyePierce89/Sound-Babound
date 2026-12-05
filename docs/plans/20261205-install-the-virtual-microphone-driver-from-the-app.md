@@ -396,7 +396,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
 
 ### Task 11: Update documentation
 
-- [ ] `CLAUDE.md` (keep edits to the macOS text minimal):
+- [x] `CLAUDE.md` (keep edits to the macOS text minimal):
   - Describe the new modules (`presence.rs`, `window/device_block.rs`, `install/*`, `platform/windows_installer.rs`, `build.rs`).
   - Say why there is no signature check: the pack is pinned by length and SHA-256 at build time, and every extracted file is compared byte for byte with it through the locked handles.
   - State the two locking limits from the `install/mod.rs` docs: the setup's sharing compatibility with our read-only-sharing handles is unverified, and when the app quits during an install the handles close while the elevated setup may still read the files.
@@ -404,7 +404,7 @@ On macOS this ticket delivers only the shared part: presence, the checkbox rule,
   - List the new dependencies (`zip`, `sha2` as a build and dev dependency, the `windows` features).
   - Describe the pin file, the fetch and Windows build scripts, and `SOUND_BABOUND_REQUIRE_VBCABLE`.
   - Extend "No real audio from agents": no installs, no elevation, no vendor setup, and no fetch against the network.
-- [ ] `README.md`:
+- [x] `README.md`:
   - The Windows flow: install VB-CABLE from the window, then choose "CABLE Output" in the call app.
   - The license notice: VB-CABLE is a VB-Audio product, donationware, from www.vb-cable.com; only the base VB-CABLE is bundled; distribution in a professional environment needs purchased licenses. Record both vendor statements: the licensing web page (https://vb-audio.com/Services/licensing.htm) allows embedding the pack in another application's installer and deploying it silently under the donationware conditions, while the `readme.txt` inside the pack says that integrating it into another installation procedure needs the author's agreement.
   - Building for Windows: run `scripts/fetch-vbcable.ps1` (or `.sh`), then `scripts/build-windows.ps1`.

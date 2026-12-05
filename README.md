@@ -30,6 +30,19 @@ cargo build --release
 
 The binary is `target/release/sound-babound` (`sound-babound.exe` on Windows).
 
+### Building for Windows
+
+The Windows x64 build can embed the VB-CABLE driver pack for the one-click install (see [Windows](#windows)). The pack is pinned in `crates/app/vbcable-release.toml` (its URL, file name, version, size and SHA-256, the setup program and its arguments). Fetch it, then build:
+
+```powershell
+scripts\fetch-vbcable.ps1    # or scripts/fetch-vbcable.sh from a Unix shell
+scripts\build-windows.ps1
+```
+
+The fetch script downloads the pinned pack into `crates/app/vendor/vbcable/` (not committed) and keeps it only if its size and SHA-256 match the pin. `build-windows.ps1` runs the fetch, then `cargo build --release -p sound-babound` with `SOUND_BABOUND_REQUIRE_VBCABLE=1`, so the build fails instead of leaving the pack out. A plain `cargo build` without the pack builds too, with a warning, and the window then links to the vendor page instead of installing; a pack that does not match the pin always fails the build. The build never downloads anything itself.
+
+To update VB-CABLE, change the pin to the new release (every value, checked against a real download), fetch and rebuild.
+
 ### Linux build dependencies
 
 The audio backend needs ALSA headers. The tray needs GTK 3 and an AppIndicator library. On Debian or Ubuntu:
@@ -71,7 +84,9 @@ The window lists the sounds in the same order as the tray menu: the twelve built
 - Play (Stop while it plays), which auditions the sound on this computer's default output only, never into the call, at full volume (the master volume does not apply). One sound plays at a time; "Stop all" stops it too. A sound that cannot play (an unknown `builtin:` name, or a file that is missing or cannot be decoded) has Play greyed out, and its tooltip says why;
 - the hotkey field. Click it, then press the hotkey; Escape clears it, and clicking the field again or anywhere else cancels. While the field waits for a key, the global hotkeys are paused, so pressing a hotkey that is already in use does not play its sound. A hotkey needs a modifier other than Shift unless it is a function key (F1–F24), so typing is never taken as one. An invalid hotkey, or one another sound or "Stop all" already uses, is shown in red under the row and is not saved. A hotkey that is saved but that the OS refused (another application holds it) is marked under the row.
 
-"Add sound…" under the list picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and the gear, which switches to the settings: "Minimize to tray", the "Stop all" hotkey and the master volume.
+"Add sound…" under the list picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and "Settings", which switches to the settings: "Minimize to tray", the "Stop all" hotkey and the master volume.
+
+On macOS and Windows the app checks every few seconds whether the virtual device that `[mic] virtual_device` names is there, whether "Mic to call" is on or off and whether the window is shown or not. While it is missing, "Mic to call" cannot be turned on (in the window and in the tray; its tooltip and the tray item say why), though it can always be turned off, and the window shows a block above the list that explains what is missing and how to get it (see [Virtual microphone](#virtual-microphone)). If you set `virtual_device` yourself, the block names that device and offers nothing to install. On Linux the app creates the device itself, so none of this appears.
 
 Every change is written to the config file at once; there is no Save button. A change that cannot be saved is shown in the window and changes nothing. While the config file does not load, the window shows the error with a Reload button, and nothing can be changed until the file is fixed and reloaded.
 
@@ -238,9 +253,13 @@ The app asks BlackHole and your microphone for 10 ms buffers, which keeps the de
 
 ### Windows
 
-1. Install [VB-CABLE](https://vb-audio.com/Cable/) (a separate, donationware driver) and restart if the installer asks.
-2. Turn on "Mic to call". The app writes to "CABLE Input".
+1. Install VB-CABLE. While it is missing, the main window shows a block with an "Install VB-CABLE" button: click it and approve the Windows administrator (UAC) prompt; Windows may also ask whether to install the device software, allow it. The window shows how the install is going, and the install goes on if you hide the window. When the device shows up, the app turns "Mic to call" on (unless you turned it off or changed `virtual_device` meanwhile) and shows a note on how to use it until you dismiss it. If Windows needs a restart before the device shows up, the window says so. A build without the embedded driver pack, or Windows on an arm64 machine, shows a link to [www.vb-cable.com](https://www.vb-cable.com) instead of the button; install it from there and restart if the installer asks.
+2. Turn on "Mic to call" if it is not on yet. The app writes to "CABLE Input".
 3. In the call app, choose "CABLE Output" as the microphone.
+
+VB-CABLE is a VB-Audio product, donationware, from [www.vb-cable.com](https://www.vb-cable.com); if you use it, consider a donation to its author. Only the base VB-CABLE is bundled. Distributing it in a professional environment needs purchased licenses (see the vendor's licensing page). The vendor's two statements on bundling differ: the [licensing page](https://vb-audio.com/Services/licensing.htm) allows embedding the pack in another application's installer and deploying it silently under the donationware conditions, while the `readme.txt` inside the pack says that integrating it into another installation procedure needs the author's agreement.
+
+The install works like this: the app embeds the official driver pack, pinned at build time by its exact size and SHA-256. To install, it extracts the pack into a private folder under `%LOCALAPPDATA%\sound-babound\vbcable-install`, holds every extracted file open so that no other program can change or delete it, compares each one byte for byte with the embedded pack, and only then starts the vendor's setup program with administrator rights. Only one install runs at a time on the machine; a second click, or an install from another session, reports that an installation is already running. If you quit the app during an install, the setup finishes on its own, and the next start removes the extracted files.
 
 Keep your real microphone as the Windows default input. If "CABLE Output" becomes the default input, the app refuses to capture it, as described above. With another cable, set `virtual_device` to its playback side ("CABLE-A Input", "VoiceMeeter Input"); the app then also refuses its recording side, the same name with "Input" changed to "Output".
 
@@ -261,7 +280,7 @@ The greyed-out status line in the tray menu shows the state of the virtual micro
 | Virtual mic: BlackHole 2ch (active) | The call mix is going to that device. |
 | Virtual mic: … (active, microphone access denied) | The call hears the sounds only. On macOS, allow the microphone as described above. |
 | Virtual mic: … (active, microphone unavailable: *reason*) | The microphone cannot be opened, and the call hears the sounds only. The reason is "default input is the virtual mic device" (choose a real microphone as the default input), "no input device", "input device not found", or "error, see log" (the log has the full error). |
-| Virtual mic: not found, install BlackHole / install VB-CABLE | No output device matches `virtual_device`. The app keeps looking, so installing or plugging in the device is enough. |
+| Virtual mic: not found, install BlackHole / install VB-CABLE from the Sound-Babound window | No output device matches `virtual_device`. The app keeps looking, so installing or plugging in the device is enough. |
 | Virtual mic: could not create it, see log | Linux only: `pactl` failed or is missing, or no output matches a custom `virtual_device`. |
 | Virtual mic: error, see log | The virtual device was found but could not be opened. The app keeps retrying. |
 
@@ -303,8 +322,9 @@ The window's hotkey field writes these names for you. A hotkey written in the fi
 - `crates/engine` (`babound-engine`): decoding, the realtime mixers, the cpal output and capture streams, the microphone passthrough, the device supervisors and the platform device watchers. It has no UI dependencies.
 - `crates/app` (`sound-babound`): the binary, with the main window (winit, egui and OpenGL), the tray, global hotkeys, the single-instance election, the TOML config and its editor, the `play` and `mic-check` CLI, and the per-OS glue (the Linux virtual device and GTK tray thread, the macOS activation policy and microphone permission).
 - `crates/app/macos/Info.plist` and `scripts/bundle-macos.sh`: the macOS app bundle.
+- `crates/app/vbcable-release.toml`, `crates/app/build.rs`, `scripts/fetch-vbcable.sh`, `scripts/fetch-vbcable.ps1` and `scripts/build-windows.ps1`: the pinned VB-CABLE driver pack and the Windows build that embeds it.
 - `crates/app/assets/sounds/` and `scripts/convert-sounds.sh`: the built-in sounds (OGG Vorbis) and their credits in `SOURCES.md`, both generated by `scripts/convert-sounds.sh <staging-dir>` (needs `ffmpeg`, `ffprobe` and `oggenc`). Do not edit `SOURCES.md` by hand.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The built-in sounds in `crates/app/assets/sounds/` are third-party recordings released under CC0 1.0; see [`SOURCES.md`](crates/app/assets/sounds/SOURCES.md) for their sources.
+MIT, see [LICENSE](LICENSE). The Windows x64 build can embed the VB-CABLE driver pack, which is not covered by that license: see the VB-CABLE notice under [Windows](#windows). The built-in sounds in `crates/app/assets/sounds/` are third-party recordings released under CC0 1.0; see [`SOURCES.md`](crates/app/assets/sounds/SOURCES.md) for their sources.
