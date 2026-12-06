@@ -53,10 +53,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod archive;
 #[cfg(test)]
+mod driver_embed;
+#[cfg(test)]
 mod embed;
 #[cfg(test)]
 pub mod fake;
 pub mod flow;
+// Wired by Task 2 (the payload check); until then only the tests use it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod manifest;
 pub mod note;
 pub mod runner;
 
@@ -196,6 +201,15 @@ pub fn embedded_pack() -> Option<&'static [u8]> {
     include!(concat!(env!("OUT_DIR"), "/pack.rs"))
 }
 
+/// The Sound-Babound Mic driver manifest bound into this build: `Some`
+/// only in a macOS build made with `SOUND_BABOUND_DRIVER_MANIFEST` set
+/// (`scripts/bundle-macos.sh`), already checked to be a v1 manifest.
+// Wired by Task 2 (the payload check); until then only the tests use it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn driver_manifest() -> Option<&'static str> {
+    include!(concat!(env!("OUT_DIR"), "/driver_manifest.rs"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +257,13 @@ mod tests {
             target_env = "msvc"
         )) {
             assert_eq!(embedded_pack(), None);
+        }
+    }
+
+    #[test]
+    fn a_bound_driver_manifest_parses() {
+        if let Some(text) = driver_manifest() {
+            manifest::Manifest::parse(text).unwrap();
         }
     }
 }

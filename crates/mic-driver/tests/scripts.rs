@@ -6,7 +6,8 @@
 //! on demand by a trigger listing or, without a tool, by `audio_trigger`,
 //! and fake restart commands), `macos_at_least` (with `sw_vers` stubbed) and
 //! the signature checks `is_ad_hoc` and `has_developer_id` (with `codesign`
-//! faked), plus one run of `scripts/build-driver-macos.sh` (ad hoc) whose artifacts are
+//! faked), the manifest generator `write_driver_manifest` (against the
+//! app's fixture bundle and its checked-in manifest), plus one run of `scripts/build-driver-macos.sh` (ad hoc) whose artifacts are
 //! checked for the install name, build machine paths and signatures. Nothing
 //! here restarts the audio server or runs the real listing tool or
 //! `system_profiler`.
@@ -689,4 +690,89 @@ fn the_driver_build_leaves_no_build_machine_path_and_a_neutral_install_name() {
             .unwrap();
         assert!(verified.success(), "{} does not verify", artifact.display());
     }
+}
+
+/// The app's driver fixture: a tiny bundle and its checked-in manifest.
+fn manifest_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/testdata/driver-fixture")
+}
+
+const WRITE_MANIFEST: &str = "write_driver_manifest \"$1\" arm64 x86_64";
+
+#[test]
+fn the_manifest_generator_reproduces_the_fixture_manifest_byte_for_byte() {
+    let fixture = manifest_fixture();
+    let want = fs::read_to_string(fixture.join("manifest.txt")).unwrap();
+    let bundle = fixture.join("Fixture.driver");
+    for given in [text(&bundle).to_string(), format!("{}/", text(&bundle))] {
+        assert_eq!(run(WRITE_MANIFEST, &[&given]), (0, want.clone()));
+    }
+    // The slices are listed as given.
+    let (status, out) = run("write_driver_manifest \"$1\" x86_64", &[text(&bundle)]);
+    assert_eq!(status, 0);
+    assert!(out.starts_with("sound-babound-mic-manifest 1\narch x86_64\ndir Contents\n"));
+}
+
+/// A copy of the fixture bundle in a temp dir.
+fn fixture_bundle_copy(tmp: &TempDir) -> PathBuf {
+    let bundle = tmp.0.join("Fixture.driver");
+    let status = Command::new("cp")
+        .arg("-R")
+        .arg(manifest_fixture().join("Fixture.driver"))
+        .arg(&bundle)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    bundle
+}
+
+#[test]
+fn the_manifest_generator_refuses_links_fifos_and_bad_names() {
+    let tmp = TempDir::new();
+    let bundle = fixture_bundle_copy(&tmp);
+    assert_eq!(run(WRITE_MANIFEST, &[text(&bundle)]).0, 0);
+
+    let refused = |bundle: &Path, what: &str| {
+        let (status, out) = run(WRITE_MANIFEST, &[text(bundle)]);
+        assert_ne!(status, 0, "{what}");
+        assert_eq!(out, "", "{what}: nothing is printed");
+    };
+
+    let link = bundle.join("Contents/Resources");
+    std::os::unix::fs::symlink("MacOS", &link).unwrap();
+    refused(&bundle, "a link");
+    fs::remove_file(&link).unwrap();
+
+    let fifo = bundle.join("Contents/MacOS/pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    refused(&bundle, "a FIFO");
+    fs::remove_file(&fifo).unwrap();
+
+    for name in [".DS_Store", "-flag", "with space", "new\nline", "café"] {
+        let path = bundle.join("Contents").join(name);
+        fs::write(&path, "x").unwrap();
+        refused(&bundle, name);
+        fs::remove_file(&path).unwrap();
+    }
+
+    // The bundle itself as a link, and unknown or repeated slices.
+    let linked = tmp.0.join("Linked.driver");
+    std::os::unix::fs::symlink(&bundle, &linked).unwrap();
+    refused(&linked, "a linked bundle");
+    for args in ["ppc", "arm64 arm64", ""] {
+        let (status, out) = run(
+            &format!("write_driver_manifest \"$1\" {args}"),
+            &[text(&bundle)],
+        );
+        assert_ne!(status, 0, "{args:?}");
+        assert_eq!(out, "");
+    }
+    // Everything removed again: the copy is accepted.
+    assert_eq!(run(WRITE_MANIFEST, &[text(&bundle)]).0, 0);
 }

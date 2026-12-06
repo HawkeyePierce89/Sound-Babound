@@ -242,3 +242,111 @@ has_developer_id() {
     details="$(signature_details "$1")"
     grep -q '^Authority=Developer ID Application:' <<<"$details"
 }
+
+# The driver manifest (format v1, crates/app/src/install/manifest.rs): its
+# header and limits. The app's parser and the root transaction enforce the
+# same grammar.
+MANIFEST_HEADER="sound-babound-mic-manifest 1"
+MANIFEST_MAX_ENTRIES=64
+MANIFEST_MAX_FILE_BYTES=33554432
+
+# Succeeds when <path> is components matching [A-Za-z0-9_][A-Za-z0-9._+-]*
+# joined by "/" (so no ".", "..", leading dot or dash, and no newline).
+manifest_path_ok() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*(/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$ ]]
+}
+
+# Prints the v1 manifest of the driver bundle <bundle> whose executable has
+# the slices <arch…> (arm64, x86_64): the header, one `arch` line per slice,
+# then every entry below the bundle in LC_ALL=C byte order of its relative
+# path, as `dir <path>` or `file <path> <length> <sha256>`. Refuses (prints
+# nothing and fails) a bundle that is a link or not a directory, a link, a
+# special file or a name outside the grammar anywhere in it, an unknown or
+# repeated architecture, and more entries or a larger file than the limits.
+write_driver_manifest() {
+    local LC_ALL=C
+    local bundle="$1" arch seen="" listing rel type size sum text
+    local -a paths=() sorted=()
+    shift
+    while [[ "$bundle" == */ && "$bundle" != / ]]; do
+        bundle="${bundle%/}"
+    done
+    if [[ -L "$bundle" || ! -d "$bundle" ]]; then
+        echo "write_driver_manifest: $bundle is not a directory" >&2
+        return 1
+    fi
+    if (($# == 0)); then
+        echo "write_driver_manifest: no architecture given" >&2
+        return 1
+    fi
+    text="$MANIFEST_HEADER"$'\n'
+    for arch in "$@"; do
+        if [[ "$arch" != arm64 && "$arch" != x86_64 ]]; then
+            echo "write_driver_manifest: unknown architecture: $arch" >&2
+            return 1
+        fi
+        if [[ " $seen " == *" $arch "* ]]; then
+            echo "write_driver_manifest: repeated architecture: $arch" >&2
+            return 1
+        fi
+        seen="$seen $arch"
+        text+="arch $arch"$'\n'
+    done
+
+    # NUL-separated, so that no name can split into others; every name is
+    # checked against the grammar (which has no newline) before it is used.
+    listing="$(mktemp "${TMPDIR:-/tmp}/sound-babound-manifest.XXXXXX")" || return 1
+    if ! (cd "$bundle" && find . -mindepth 1 -print0) >"$listing"; then
+        rm -f "$listing"
+        echo "write_driver_manifest: cannot list $bundle" >&2
+        return 1
+    fi
+    while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        if ! manifest_path_ok "$rel"; then
+            rm -f "$listing"
+            printf 'write_driver_manifest: a name outside the grammar: %q\n' "$rel" >&2
+            return 1
+        fi
+        paths+=("$rel")
+    done <"$listing"
+    rm -f "$listing"
+    if ((${#paths[@]} > MANIFEST_MAX_ENTRIES)); then
+        echo "write_driver_manifest: more than $MANIFEST_MAX_ENTRIES entries" >&2
+        return 1
+    fi
+    if ((${#paths[@]} > 0)); then
+        while IFS= read -r rel; do
+            sorted+=("$rel")
+        done < <(printf '%s\n' "${paths[@]}" | sort)
+    fi
+
+    for rel in ${sorted[@]+"${sorted[@]}"}; do
+        type="$(stat -f %HT "$bundle/$rel")" || return 1
+        case "$type" in
+        Directory)
+            text+="dir $rel"$'\n'
+            ;;
+        "Regular File")
+            size="$(stat -f %z "$bundle/$rel")" || return 1
+            if [[ ! "$size" =~ ^[0-9]+$ ]] || ((size > MANIFEST_MAX_FILE_BYTES)); then
+                echo "write_driver_manifest: $rel is larger than $MANIFEST_MAX_FILE_BYTES bytes" >&2
+                return 1
+            fi
+            sum="$(shasum -a 256 <"$bundle/$rel")" || return 1
+            sum="${sum%% *}"
+            if [[ ! "$sum" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "write_driver_manifest: cannot hash $rel" >&2
+                return 1
+            fi
+            text+="file $rel $size $sum"$'\n'
+            ;;
+        *)
+            echo "write_driver_manifest: $rel is not a regular file or directory ($type)" >&2
+            return 1
+            ;;
+        esac
+    done
+    printf '%s' "$text"
+}
