@@ -96,6 +96,10 @@ const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
 /// The room the banner keeps for its Reload button, beside the path.
 const RELOAD_WIDTH: f32 = 72.0;
 
+/// The height the list (or the settings page) keeps under the banner, the
+/// block and the note when they do not fit: about four rows.
+const NOTICES_PAGE_RESERVE: f32 = 4.0 * ROW_HEIGHT;
+
 /// The Play button's tooltip.
 const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
      never into the call, at the Sounds volume.";
@@ -375,6 +379,13 @@ pub struct WindowView<S> {
     last_block_rect: Option<egui::Rect>,
     #[cfg(test)]
     last_note_rect: Option<egui::Rect>,
+    /// The scroll area of the banner, the block and the note in the last
+    /// frame (its viewport), when any of them showed.
+    #[cfg(test)]
+    last_notices_rect: Option<egui::Rect>,
+    /// The list's scroll area (its viewport) in the last frame.
+    #[cfg(test)]
+    last_list_rect: Option<egui::Rect>,
     /// The volume sliders the last frame drew, in order.
     #[cfg(test)]
     last_sliders: Vec<SliderRecord>,
@@ -434,6 +445,10 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_block_rect: None,
             #[cfg(test)]
             last_note_rect: None,
+            #[cfg(test)]
+            last_notices_rect: None,
+            #[cfg(test)]
+            last_list_rect: None,
             #[cfg(test)]
             last_sliders: Vec::new(),
             #[cfg(test)]
@@ -617,9 +632,35 @@ impl<S: AuditionSpawner> WindowView<S> {
         CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| {
-                self.banner(ui, &mut intents);
-                self.device_block(ui, block, &install, presence, &mut intents);
-                self.install_note(ui, note, &mut intents);
+                // The banner, the block and the note scroll in an area of
+                // their own, capped so the page under them keeps at least
+                // `NOTICES_PAGE_RESERVE` (or half the height): in a short
+                // window the install button, the note's Dismiss and the
+                // list all stay reachable under the volume panel.
+                #[cfg(test)]
+                {
+                    self.last_notices_rect = None;
+                }
+                if self.model.banner().is_some() || block.is_some() || note.is_some() {
+                    let height = ui.available_height();
+                    let cap = (height - NOTICES_PAGE_RESERVE).max(height / 2.0);
+                    let _notices = ScrollArea::vertical()
+                        .id_salt("notices")
+                        .max_height(cap)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            self.banner(ui, &mut intents);
+                            self.device_block(ui, block, &install, presence, &mut intents);
+                            self.install_note(ui, note, &mut intents);
+                        });
+                    #[cfg(test)]
+                    {
+                        self.last_notices_rect = Some(_notices.inner_rect);
+                    }
+                } else {
+                    self.device_block(ui, None, &install, presence, &mut intents);
+                    self.install_note(ui, None, &mut intents);
+                }
                 match self.page {
                     Page::List => self.list(ui, &mut intents),
                     Page::Settings => self.settings(ui, &mut intents),
@@ -1116,6 +1157,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         #[cfg(test)]
         {
             self.last_list_offset = _output.state.clamped_offset().y;
+            self.last_list_rect = Some(_output.inner_rect);
         }
     }
 
@@ -2699,16 +2741,70 @@ mod tests {
             for _ in 0..3 {
                 frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
             }
-            // The list did scroll, and the sliders stayed. With the block
-            // and the note at the minimum size the list starts below the
-            // window, so the wheel there scrolls nothing.
-            if !with_block {
-                assert!(view.last_list_offset > 0.0, "the list scrolled");
-            }
+            // The list did scroll, and the sliders stayed.
+            assert!(
+                view.last_list_offset > 0.0,
+                "the list scrolled, block {with_block}"
+            );
             let after: Vec<egui::Rect> =
                 view.last_sliders.iter().map(|record| record.rect).collect();
             assert_eq!(before, after, "block {with_block}");
         }
+    }
+
+    /// At the minimum size the block and the note do not fit under the
+    /// volume panel: they scroll in their own area, so the list keeps its
+    /// room and the install button and the note's Dismiss can each be
+    /// scrolled fully into view.
+    #[test]
+    fn the_block_and_the_note_stay_reachable_at_the_minimum_size() {
+        let mut host = FakeHost::of(VOLUMES);
+        host.presence = Presence::Absent;
+        host.note = Some(PostInstallNote::default());
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut view = view(&host);
+        for _ in 0..2 {
+            frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        }
+        let window =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(MIN_SIZE.width, MIN_SIZE.height));
+        let notices = view.last_notices_rect.expect("the notices were drawn");
+        assert!(window.contains_rect(notices), "notices at {notices:?}");
+        let list = view.last_list_rect.expect("the list was drawn");
+        assert!(
+            list.height() >= 2.0 * ROW_HEIGHT && window.contains_rect(list),
+            "list at {list:?}"
+        );
+        assert!(!notices.intersects(list.shrink(1.0)));
+
+        let (mut button_seen, mut dismiss_seen) = (false, false);
+        let inside = egui::pos2(notices.center().x, notices.center().y);
+        for _ in 0..20 {
+            let (button, _) = view.last_install_button.expect("the button was drawn");
+            let (_, dismiss) = view.last_note.clone().expect("the note was drawn");
+            button_seen |= notices.contains_rect(button);
+            dismiss_seen |= notices.contains_rect(dismiss);
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -20.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame_sized(
+                &ctx,
+                &mut view,
+                &mut host,
+                MIN_SIZE,
+                vec![Event::PointerMoved(inside), wheel],
+            );
+            for _ in 0..2 {
+                frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+            }
+        }
+        assert!(button_seen, "the install button came into view");
+        assert!(dismiss_seen, "the note's Dismiss came into view");
     }
 
     #[test]
