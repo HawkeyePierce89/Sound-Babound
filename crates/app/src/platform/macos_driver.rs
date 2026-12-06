@@ -39,6 +39,15 @@ const OSASCRIPT: &str = "/usr/bin/osascript";
 /// The most of the wrapper's stderr kept for the log.
 const MAX_STDERR: usize = 8 * 1024;
 
+/// The program that lists the audio server.
+const PGREP: &str = "/usr/bin/pgrep";
+
+/// The audio server's process name.
+const AUDIO_SERVER: &str = "coreaudiod";
+
+/// How long one listing of the audio server may take.
+const PGREP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `text` as the inside of an AppleScript string literal.
 fn applescript_string(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
@@ -61,18 +70,74 @@ impl DriverBackend for MacDriverBackend {
         run_osascript(&privileged_script(), &[TRANSACTION, source, manifest])
     }
 
-    // The restart's confirmation (Task 8) reads these; until then nothing
-    // calls them.
     fn audio_server_pids(&self) -> io::Result<Vec<u32>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "listing the audio server is not implemented yet",
-        ))
+        pids_of(AUDIO_SERVER)
     }
 
-    fn process_gone(&self, _pid: u32) -> bool {
-        false
+    fn process_gone(&self, pid: u32) -> bool {
+        process_gone(pid)
     }
+}
+
+/// The pids of the processes named exactly `name`, through
+/// `/usr/bin/pgrep -x`, bounded by [`PGREP_TIMEOUT`].
+fn pids_of(name: &str) -> io::Result<Vec<u32>> {
+    let mut command = Command::new(PGREP);
+    command.args(["-x", name]).env_clear();
+    match super::output_within(command, PGREP_TIMEOUT)? {
+        Some(output) => parse_pgrep(output.status.code(), &output.stdout),
+        None => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{PGREP} did not finish within {PGREP_TIMEOUT:?}"),
+        )),
+    }
+}
+
+/// `pgrep`'s answer: exit 0 with one pid per line, or exit 1 with nothing
+/// (no process matched). Anything else (another exit, a line that is not a
+/// positive decimal pid, a killed `pgrep`) is an error.
+fn parse_pgrep(code: Option<i32>, stdout: &[u8]) -> io::Result<Vec<u32>> {
+    let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
+    let text = std::str::from_utf8(stdout)
+        .map_err(|_| invalid(format!("{PGREP} printed something that is not UTF-8")))?;
+    match code {
+        Some(0) => {}
+        Some(1) if text.trim().is_empty() => return Ok(Vec::new()),
+        _ => {
+            return Err(io::Error::other(format!(
+                "{PGREP} failed (exit {code:?}): {}",
+                diagnostic(text)
+            )));
+        }
+    }
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| line.parse::<u32>().ok())
+                .flatten()
+                .filter(|pid| *pid > 0)
+                .ok_or_else(|| {
+                    invalid(format!("{PGREP} printed {:?}, not a pid", diagnostic(line)))
+                })
+        })
+        .collect()
+}
+
+/// Whether the process `pid` is gone: `kill(pid, 0)` fails with `ESRCH`. A
+/// process this one may not signal (`EPERM`, such as root's `coreaudiod`) is
+/// alive. A pid that cannot name one process (0, or past `pid_t`) is gone:
+/// `kill` would read it as a process group.
+fn process_gone(pid: u32) -> bool {
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return true;
+    };
+    // SAFETY: signal 0 sends nothing; `kill` only checks that `pid` exists
+    // and may be signalled. It touches no memory of this process.
+    let result = unsafe { libc::kill(pid, 0) };
+    result != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// The driver install's backend: [`MacDriverBackend`].
@@ -1489,5 +1554,102 @@ mod wrapper_tests {
     #[test]
     fn the_backend_is_available() {
         assert!(driver_backend().is_some());
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use std::io;
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    fn kind(result: io::Result<Vec<u32>>) -> io::ErrorKind {
+        result.expect_err("an error").kind()
+    }
+
+    #[test]
+    fn pgrep_pids_are_read_one_per_line() {
+        assert_eq!(parse_pgrep(Some(0), b"301\n").unwrap(), vec![301]);
+        assert_eq!(
+            parse_pgrep(Some(0), b"301\n412\n\n").unwrap(),
+            vec![301, 412]
+        );
+        assert_eq!(parse_pgrep(Some(0), b" 77 \r\n").unwrap(), vec![77]);
+    }
+
+    #[test]
+    fn pgrep_matching_nothing_is_no_pid() {
+        assert_eq!(parse_pgrep(Some(1), b"").unwrap(), Vec::<u32>::new());
+        assert_eq!(parse_pgrep(Some(1), b"\n").unwrap(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_failed_pgrep_is_an_error() {
+        for (code, stdout) in [
+            (Some(2), &b""[..]),
+            (Some(3), b"pgrep: fatal\n"),
+            (None, b"301\n"),
+            (Some(1), b"301\n"),
+        ] {
+            assert!(parse_pgrep(code, stdout).is_err(), "{code:?} {stdout:?}");
+        }
+    }
+
+    #[test]
+    fn a_garbled_pgrep_line_is_an_error() {
+        for stdout in [
+            &b"abc\n"[..],
+            b"301 coreaudiod\n",
+            b"-5\n",
+            b"+5\n",
+            b"0\n",
+            b"99999999999\n",
+            b"301\nx\n",
+            b"\xff\n",
+        ] {
+            assert_eq!(
+                kind(parse_pgrep(Some(0), stdout)),
+                io::ErrorKind::InvalidData,
+                "{stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pgrep_lists_a_running_process_by_its_exact_name() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let listed = pids_of("sleep");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(listed.unwrap().contains(&child.id()));
+        // `-x`: a name that only a part of the process name matches lists
+        // nothing.
+        assert_eq!(pids_of("slee").unwrap(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn this_process_and_launchd_are_alive() {
+        assert!(!process_gone(std::process::id()));
+        // launchd is root's: `kill` answers EPERM, which is alive.
+        assert!(!process_gone(1));
+    }
+
+    #[test]
+    fn a_reaped_child_is_gone() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(process_gone(child.id()));
+    }
+
+    #[test]
+    fn a_pid_that_names_no_single_process_is_gone() {
+        assert!(process_gone(0));
+        assert!(process_gone(u32::MAX));
+        assert!(process_gone(u32::try_from(i32::MAX).unwrap() + 1));
     }
 }

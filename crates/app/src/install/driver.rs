@@ -209,16 +209,26 @@ pub trait DriverBackend: Send {
     /// with the bound `manifest` text, through the authorization prompt.
     /// Returns once the wrapper exits; an error means it could not run.
     fn run_elevated(&self, source: &str, manifest: &str) -> std::io::Result<RawOutcome>;
-    /// The pids of every running `coreaudiod`.
-    // Polled by the restart's confirmation (Task 8); until then nothing
-    // calls it, tests included.
-    #[allow(dead_code)]
+    /// The pids of every running `coreaudiod`. An error (the listing failed
+    /// or timed out) counts as not confirmed.
     fn audio_server_pids(&self) -> std::io::Result<Vec<u32>>;
-    /// Whether the process `pid` is gone.
-    // Polled by the restart's confirmation (Task 8); until then nothing
-    // calls it, tests included.
-    #[allow(dead_code)]
+    /// Whether the process `pid` is gone. A process this one may not signal
+    /// is alive.
     fn process_gone(&self, pid: u32) -> bool;
+}
+
+/// Whether the audio server `old` (the pid the transaction sampled before
+/// its restart request) was replaced: `old` is gone, exactly one listed pid
+/// differs from it, and that one is alive. `pids` are the listed
+/// `coreaudiod` pids, each with whether it is alive. The old pid listed
+/// again (gone and back, or never gone) is no replacement, and neither are
+/// several servers at once.
+pub fn replaced(old: u32, old_gone: bool, pids: &[(u32, bool)]) -> bool {
+    if !old_gone {
+        return false;
+    }
+    let mut others = pids.iter().filter(|(pid, _)| *pid != old);
+    matches!((others.next(), others.next()), (Some((_, true)), None))
 }
 
 /// The transaction step a `not-committed` result names.
@@ -760,6 +770,45 @@ mod tests {
         ] {
             assert!(!reason.to_string().is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::replaced;
+
+    #[test]
+    fn one_other_live_server_after_the_old_one_is_gone_is_a_replacement() {
+        assert!(replaced(301, true, &[(412, true)]));
+        // The old pid still listed by a listing that raced its exit.
+        assert!(replaced(301, true, &[(301, true), (412, true)]));
+    }
+
+    #[test]
+    fn the_old_server_still_running_is_no_replacement() {
+        assert!(!replaced(301, false, &[(412, true)]));
+        assert!(!replaced(301, false, &[(301, true)]));
+    }
+
+    #[test]
+    fn the_same_pid_back_is_no_replacement() {
+        assert!(!replaced(301, true, &[(301, true)]));
+    }
+
+    #[test]
+    fn no_server_is_no_replacement() {
+        assert!(!replaced(301, true, &[]));
+    }
+
+    #[test]
+    fn several_servers_are_no_replacement() {
+        assert!(!replaced(301, true, &[(412, true), (413, true)]));
+        assert!(!replaced(301, true, &[(412, true), (413, false)]));
+    }
+
+    #[test]
+    fn a_new_server_that_is_already_gone_is_no_replacement() {
+        assert!(!replaced(301, true, &[(412, false)]));
     }
 }
 

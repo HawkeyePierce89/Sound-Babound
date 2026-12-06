@@ -654,16 +654,16 @@ The Windows install's behaviour and its tests do not change.
   - `crates/app/src/platform/macos_driver.rs`
   - `crates/app/src/platform/mod.rs` (`output_within`'s cfg widened to macOS)
 
-- [ ] The pure `replaced(old, old_gone, pids) -> bool`: true when the old pid is gone, exactly one listed pid differs from it, and that pid is alive.
-- [ ] Runner polling:
+- [x] The pure `replaced(old, old_gone, pids) -> bool`: true when the old pid is gone, exactly one listed pid differs from it, and that pid is alive.
+- [x] Runner polling:
   - It runs only after `Committed { pid: Some, restart: Requested }`, whatever the cleanup.
   - Every 250 ms it reads `audio_server_pids` and `process_gone`. On a replacement it sends `ServerReplaced`.
   - It stops at `DEVICE_WAIT` from the committed result, then sends `Finished`.
   - Probe failures count as not confirmed.
-- [ ] macOS backend:
+- [x] macOS backend:
   - `audio_server_pids` runs `/usr/bin/pgrep -x coreaudiod` through `output_within` (2 s) and parses the output purely;
   - `process_gone` reads `kill(pid, 0)`: `ESRCH` means gone, `EPERM` means alive.
-- [ ] Tests:
+- [x] Tests:
   - the `replaced` cases;
   - the runner with a fake backend's timelines:
     - replaced after a gap with no server;
@@ -673,7 +673,7 @@ The Windows install's behaviour and its tests do not change.
     - no polling without a pid, or after a failed restart;
     - `Finished` always last;
   - the parse of `pgrep` output.
-- [ ] Run the gates.
+- [x] Run the gates.
 
 ### Task 9: Attribute the implicit macOS device by its UID
 

@@ -6,14 +6,42 @@
 //! path that is not UTF-8 (it goes to the elevated shell as text), asks the
 //! [`DriverBackend`] once to run the privileged transaction (so one click is
 //! one authorization request), reads the result through [`parse_outcome`]
-//! and sends its [`DriverStep`], then [`DriverStep::Finished`]. Steps reach
-//! the event loop as [`DriverEvent`]s.
+//! and sends its [`DriverStep`]. After a commit whose restart was requested
+//! for a known server pid (whatever the cleanup), it then polls the audio
+//! server every [`POLL_INTERVAL`] until it sees the old server replaced
+//! ([`replaced`]; then it sends [`DriverStep::ServerReplaced`]) or
+//! [`DEVICE_WAIT`] has passed since the result. [`DriverStep::Finished`] is
+//! always the last step. Steps reach the event loop as [`DriverEvent`]s.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use super::driver::{DriverBackend, DriverPayload, parse_outcome};
-use super::driver_flow::{Cleanup, DriverEvent, DriverStep};
+use super::driver::{DriverBackend, DriverPayload, parse_outcome, replaced};
+use super::driver_flow::{Cleanup, DriverEvent, DriverStep, RestartRequest};
+use super::flow::DEVICE_WAIT;
 use super::manifest::{Manifest, Mismatch};
+
+/// How often the runner checks the audio server after a commit.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The runner's time: the real clock and sleeps, or a fake in tests.
+pub trait Pacer {
+    fn now(&self) -> Instant;
+    fn sleep(&self, duration: Duration);
+}
+
+/// Real time.
+struct RealPacer;
+
+impl Pacer for RealPacer {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
 
 /// Runs [`attempt`] on a new, detached thread named `driver-install`. An
 /// error means the thread could not be started (the caller fails the
@@ -31,28 +59,51 @@ where
 {
     std::thread::Builder::new()
         .name("driver-install".to_owned())
-        .spawn(move || attempt(backend.as_ref(), &payload, verify, attempt_number, &send))
+        .spawn(move || {
+            attempt(
+                backend.as_ref(),
+                &RealPacer,
+                &payload,
+                verify,
+                attempt_number,
+                &send,
+            )
+        })
         .map(drop)
 }
 
 /// One install attempt: verify, run the transaction once, send its step,
-/// then [`DriverStep::Finished`].
+/// confirm the restart after a commit, then send [`DriverStep::Finished`].
 pub fn attempt(
     backend: &dyn DriverBackend,
+    pacer: &dyn Pacer,
     payload: &DriverPayload,
     verify: impl FnOnce(&Path, &Manifest) -> Result<(), Mismatch>,
     attempt_number: u64,
     send: &dyn Fn(DriverEvent),
 ) {
+    let send_step = |step| {
+        send(DriverEvent {
+            attempt: attempt_number,
+            step,
+        })
+    };
     let step = run(backend, payload, verify);
-    send(DriverEvent {
-        attempt: attempt_number,
-        step,
-    });
-    send(DriverEvent {
-        attempt: attempt_number,
-        step: DriverStep::Finished,
-    });
+    let old_server = match step {
+        DriverStep::Committed {
+            pid: Some(pid),
+            restart: RestartRequest::Requested,
+            ..
+        } => Some(pid),
+        _ => None,
+    };
+    send_step(step);
+    if let Some(old) = old_server
+        && confirm_replacement(backend, pacer, old)
+    {
+        send_step(DriverStep::ServerReplaced);
+    }
+    send_step(DriverStep::Finished);
 }
 
 fn run(
@@ -106,6 +157,55 @@ fn run(
     step
 }
 
+/// Polls the audio server every [`POLL_INTERVAL`] until the server `old`
+/// was replaced (true) or [`DEVICE_WAIT`] has passed (false). A listing that
+/// fails counts as not confirmed for that poll.
+fn confirm_replacement(backend: &dyn DriverBackend, pacer: &dyn Pacer, old: u32) -> bool {
+    let deadline = pacer.now() + DEVICE_WAIT;
+    loop {
+        let now = pacer.now();
+        if now >= deadline {
+            tracing::info!(
+                old,
+                "the audio server's replacement was not confirmed in time"
+            );
+            return false;
+        }
+        if let Some(new) = replacement(backend, old) {
+            tracing::info!(old, new, "the audio server was replaced");
+            return true;
+        }
+        pacer.sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+/// One poll: the new server's pid if `old` was replaced.
+fn replacement(backend: &dyn DriverBackend, old: u32) -> Option<u32> {
+    let old_gone = backend.process_gone(old);
+    if !old_gone {
+        return None;
+    }
+    let pids = match backend.audio_server_pids() {
+        Ok(pids) => pids,
+        Err(err) => {
+            tracing::debug!(%err, "cannot list the audio server");
+            return None;
+        }
+    };
+    let listed: Vec<(u32, bool)> = pids
+        .iter()
+        .map(|&pid| (pid, pid != old && !backend.process_gone(pid)))
+        .collect();
+    replaced(old, old_gone, &listed)
+        .then(|| {
+            listed
+                .iter()
+                .find(|(pid, _)| *pid != old)
+                .map(|(pid, _)| *pid)
+        })
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -114,18 +214,27 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use super::*;
     use crate::install::driver::RawOutcome;
     use crate::install::driver_flow::RestartRequest;
     use crate::install::manifest::{MismatchKind, verify_tree};
 
-    /// A fake backend: answers `run_elevated` with a canned result and
-    /// records its calls.
+    /// The fake time, shared by [`FakePacer`] and the fake backend's
+    /// timelines: how long the attempt has run.
+    type Elapsed = Arc<Mutex<Duration>>;
+
+    /// A fake backend: answers `run_elevated` with a canned result, and the
+    /// audio server's listing and liveness from timelines over the fake
+    /// time, and records its calls.
     struct FakeBackend {
         answer: Box<dyn Fn() -> io::Result<RawOutcome> + Send + Sync>,
         calls: Arc<Mutex<Vec<(String, String)>>>,
+        elapsed: Elapsed,
+        pids: Box<dyn Fn(Duration) -> io::Result<Vec<u32>> + Send + Sync>,
+        gone: Box<dyn Fn(u32, Duration) -> bool + Send + Sync>,
+        /// When each listing was asked for.
+        listings: Arc<Mutex<Vec<Duration>>>,
     }
 
     impl FakeBackend {
@@ -134,15 +243,43 @@ mod tests {
             FakeBackend::with(move || Ok(RawOutcome::new(Some(0), stdout.as_bytes())))
         }
 
+        /// No server is ever listed, and every pid is gone.
         fn with(answer: impl Fn() -> io::Result<RawOutcome> + Send + Sync + 'static) -> Self {
             FakeBackend {
                 answer: Box::new(answer),
                 calls: Arc::default(),
+                elapsed: Arc::default(),
+                pids: Box::new(|_| Ok(Vec::new())),
+                gone: Box::new(|_, _| true),
+                listings: Arc::default(),
+            }
+        }
+
+        /// A commit of server 301 whose restart was requested, with these
+        /// timelines.
+        fn restarting(
+            pids: impl Fn(Duration) -> io::Result<Vec<u32>> + Send + Sync + 'static,
+            gone: impl Fn(u32, Duration) -> bool + Send + Sync + 'static,
+        ) -> Self {
+            FakeBackend {
+                pids: Box::new(pids),
+                gone: Box::new(gone),
+                ..FakeBackend::answering(&ok(
+                    "SBTX1 committed replaced=no pid=301 restart=requested cleanup=ok",
+                ))
             }
         }
 
         fn calls(&self) -> Vec<(String, String)> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn listings(&self) -> Vec<Duration> {
+            self.listings.lock().unwrap().clone()
+        }
+
+        fn now(&self) -> Duration {
+            *self.elapsed.lock().unwrap()
         }
     }
 
@@ -156,11 +293,29 @@ mod tests {
         }
 
         fn audio_server_pids(&self) -> io::Result<Vec<u32>> {
-            Ok(Vec::new())
+            let now = self.now();
+            self.listings.lock().unwrap().push(now);
+            (self.pids)(now)
         }
 
-        fn process_gone(&self, _pid: u32) -> bool {
-            true
+        fn process_gone(&self, pid: u32) -> bool {
+            (self.gone)(pid, self.now())
+        }
+    }
+
+    /// A fake clock over the shared [`Elapsed`]: `sleep` advances it.
+    struct FakePacer {
+        start: Instant,
+        elapsed: Elapsed,
+    }
+
+    impl Pacer for FakePacer {
+        fn now(&self) -> Instant {
+            self.start + *self.elapsed.lock().unwrap()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            *self.elapsed.lock().unwrap() += duration;
         }
     }
 
@@ -186,7 +341,11 @@ mod tests {
         verify: impl FnOnce(&Path, &Manifest) -> Result<(), Mismatch>,
     ) -> Vec<DriverStep> {
         let sent = RefCell::new(Vec::new());
-        attempt(backend, payload, verify, 7, &|event| {
+        let pacer = FakePacer {
+            start: Instant::now(),
+            elapsed: Arc::clone(&backend.elapsed),
+        };
+        attempt(backend, &pacer, payload, verify, 7, &|event| {
             assert_eq!(event.attempt, 7);
             sent.borrow_mut().push(event.step);
         });
@@ -360,5 +519,154 @@ mod tests {
             ]
         );
         assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    fn secs(seconds: f64) -> Duration {
+        Duration::from_secs_f64(seconds)
+    }
+
+    fn committed(cleanup: Cleanup) -> DriverStep {
+        DriverStep::Committed {
+            pid: Some(301),
+            restart: RestartRequest::Requested,
+            cleanup,
+        }
+    }
+
+    #[test]
+    fn a_server_replaced_after_a_gap_with_none_is_confirmed() {
+        // The old server exits at 1 s; none runs until launchd starts the
+        // new one at 3 s.
+        let backend = FakeBackend::restarting(
+            |now| {
+                Ok(if now < secs(1.0) {
+                    vec![301]
+                } else if now < secs(3.0) {
+                    vec![]
+                } else {
+                    vec![412]
+                })
+            },
+            |pid, now| match pid {
+                301 => now >= secs(1.0),
+                412 => now < secs(3.0),
+                _ => true,
+            },
+        );
+        let sent = steps(&backend, &payload(), |_, _| Ok(()));
+        assert_eq!(
+            sent,
+            vec![
+                committed(Cleanup::Done),
+                DriverStep::ServerReplaced,
+                DriverStep::Finished
+            ]
+        );
+        // Confirmed at the first poll from 3 s on, every 250 ms.
+        assert_eq!(backend.now(), secs(3.0));
+        let listings = backend.listings();
+        assert_eq!(listings.first(), Some(&secs(1.0)));
+        assert!(
+            listings
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == POLL_INTERVAL),
+            "{listings:?}"
+        );
+    }
+
+    #[test]
+    fn a_commit_that_left_staging_behind_is_confirmed_too() {
+        let backend = FakeBackend {
+            answer: Box::new(|| {
+                Ok(RawOutcome::new(
+                    Some(0),
+                    ok("SBTX1 committed replaced=yes pid=301 restart=requested cleanup=failed")
+                        .as_bytes(),
+                ))
+            }),
+            ..FakeBackend::restarting(|_| Ok(vec![412]), |pid, _| pid == 301)
+        };
+        let sent = steps(&backend, &payload(), |_, _| Ok(()));
+        assert_eq!(
+            sent,
+            vec![
+                committed(Cleanup::LeftOver),
+                DriverStep::ServerReplaced,
+                DriverStep::Finished
+            ]
+        );
+        assert_eq!(backend.now(), Duration::ZERO);
+    }
+
+    /// Asserts that the attempt sent no replacement and polled until the
+    /// deadline, then finished.
+    fn unconfirmed(backend: &FakeBackend) {
+        let sent = steps(backend, &payload(), |_, _| Ok(()));
+        assert_eq!(sent, vec![committed(Cleanup::Done), DriverStep::Finished]);
+        assert_eq!(backend.now(), DEVICE_WAIT);
+    }
+
+    #[test]
+    fn the_same_pid_back_is_not_confirmed() {
+        // Gone for a moment, then listed and alive again under its pid.
+        let backend = FakeBackend::restarting(
+            |now| Ok(if now < secs(2.0) { vec![] } else { vec![301] }),
+            |pid, now| pid != 301 || (secs(1.0)..secs(2.0)).contains(&now),
+        );
+        unconfirmed(&backend);
+        assert!(!backend.listings().is_empty());
+    }
+
+    #[test]
+    fn an_old_server_that_never_exits_is_not_confirmed() {
+        let backend = FakeBackend::restarting(|_| Ok(vec![301, 412]), |_, _| false);
+        unconfirmed(&backend);
+        // The listing is only asked for once the old server is gone.
+        assert!(backend.listings().is_empty());
+    }
+
+    #[test]
+    fn several_servers_are_not_confirmed() {
+        let backend =
+            FakeBackend::restarting(|_| Ok(vec![412, 413]), |pid, _| !matches!(pid, 412 | 413));
+        unconfirmed(&backend);
+    }
+
+    #[test]
+    fn a_listed_server_that_is_already_gone_is_not_confirmed() {
+        let backend = FakeBackend::restarting(|_| Ok(vec![412]), |_, _| true);
+        unconfirmed(&backend);
+    }
+
+    #[test]
+    fn failing_listings_until_the_deadline_are_not_confirmed() {
+        let backend = FakeBackend::restarting(
+            |_| Err(io::Error::new(io::ErrorKind::TimedOut, "pgrep timed out")),
+            |pid, _| pid == 301,
+        );
+        unconfirmed(&backend);
+        let listings = backend.listings();
+        // One listing per poll, from the result to the deadline.
+        let polls = (DEVICE_WAIT.as_millis() / POLL_INTERVAL.as_millis()) as usize;
+        assert_eq!(listings.len(), polls);
+        assert!(listings.iter().all(|at| *at < DEVICE_WAIT));
+    }
+
+    #[test]
+    fn nothing_is_polled_without_a_pid_or_after_a_failed_restart() {
+        for result in [
+            "SBTX1 committed replaced=no pid=none restart=requested cleanup=ok",
+            "SBTX1 committed replaced=no pid=301 restart=failed cleanup=ok",
+            "SBTX1 busy",
+        ] {
+            let mut backend = FakeBackend::answering(&ok(result));
+            backend.pids = Box::new(|_| panic!("listed"));
+            backend.gone = Box::new(|_, _| panic!("checked"));
+            let sent = steps(&backend, &payload(), |_, _| Ok(()));
+            assert_eq!(sent.len(), 2, "{result}: {sent:?}");
+            assert_eq!(sent.last(), Some(&DriverStep::Finished), "{result}");
+            assert!(!sent.contains(&DriverStep::ServerReplaced), "{result}");
+            assert_eq!(backend.now(), Duration::ZERO, "{result}");
+        }
     }
 }

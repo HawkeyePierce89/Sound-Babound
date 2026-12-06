@@ -561,8 +561,8 @@ const PACTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Runs `command` with its stdout and stderr captured, and kills it if it
 /// has not finished after `timeout`. `Ok(None)` means it was killed. The
 /// pipes are read on their own threads, so a large output cannot block the
-/// child.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+/// child. Linux runs `pactl` through it, macOS the driver install's `pgrep`.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 fn output_within(
     mut command: std::process::Command,
     timeout: std::time::Duration,
@@ -611,12 +611,12 @@ fn output_within(
 }
 
 /// Reads `pipe` to its end on a new thread.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 fn read_to_end_in_background(
     mut pipe: impl std::io::Read + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<Vec<u8>>> {
     std::thread::Builder::new()
-        .name("babound-pactl-pipe".into())
+        .name("babound-output-pipe".into())
         .spawn(move || {
             let mut bytes = Vec::new();
             // A read error keeps what was read so far.
