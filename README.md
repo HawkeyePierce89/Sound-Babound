@@ -18,7 +18,12 @@ Features:
 - an optional virtual microphone ("Mic to call"): the sounds, mixed with your real microphone, go into a voice or video call through a virtual audio device: on macOS the app's own "Sound-Babound Mic" driver, on Windows VB-CABLE, on Linux devices the app creates itself (see [Virtual microphone](#virtual-microphone))
 - a `mic-check` command that reports whether the virtual microphone can work
 
-Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). So far only macOS has been run on real hardware, and the macOS virtual microphone driver ("Sound-Babound Mic") not yet, nor its install from the app. Windows x64 and Linux x64 are compile-checked (so the one-click VB-CABLE install has not been tried on a real Windows machine yet); Windows arm64 and Linux aarch64 builds have not been tried yet.
+Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). Windows x64, Linux x64 and macOS are built and tested in CI on every pull request (see [CI builds](#ci-builds)), and so far only macOS has been run on real hardware. Still outstanding are the checks on real machines:
+
+- the macOS virtual microphone driver ("Sound-Babound Mic") has not been loaded by a real audio server yet;
+- neither the driver's install from the app (macOS) nor the one-click VB-CABLE install (Windows) has been tried on a real machine;
+- the VB-CABLE setup arguments in the pin (`install_args` in `crates/app/vbcable-release.toml`) still await a check by hand on Windows;
+- Windows arm64 and Linux aarch64 builds have not been tried.
 
 ## Building
 
@@ -63,6 +68,16 @@ sudo pacman -S pkgconf alsa-lib gtk3 libayatana-appindicator  # or libappindicat
 The main window is drawn with OpenGL (or OpenGL ES) through EGL or GLX, which every desktop graphics driver provides; it needs no headers to build. If the window cannot be created (no usable OpenGL driver, as in some VMs and remote sessions), the error is logged and the app keeps running from the tray: sounds and hotkeys still work.
 
 macOS and Windows need no extra system packages.
+
+## CI builds
+
+The GitHub Actions workflow `.github/workflows/ci.yml` checks every pull request, every push to `master` and every manual run on macOS, Linux and Windows. After all three checks of a `master` push (or a manual run) pass, it builds the app for each platform and attaches the builds to that workflow run as artifacts: open the run on the repository's Actions tab and download them from its "Artifacts" list (GitHub asks you to sign in for that). These are CI builds, not releases: GitHub deletes them after 14 days.
+
+Each artifact is named `sound-babound-<version>-<commit>-<platform>`, where `<commit>` is the short commit hash (7 characters, more if 7 would be ambiguous) and `<platform>` is `macos-universal`, `windows-x64` or `linux-x64`. The macOS and Linux artifacts are uploaded as is and named after their file, so their names end in `.zip` and `.tar.gz`.
+
+- macOS: `sound-babound-<version>-<commit>-macos-universal.zip`, uploaded as is, so the download is that zip itself. It holds `Sound-Babound.app`, universal (Apple silicon and Intel), with the Sound-Babound Mic driver inside (see [Installing the driver from the app](#installing-the-driver-from-the-app)); the zip is made with `ditto`. The app is signed ad hoc, not with a Developer ID, and not notarized, so Gatekeeper may refuse to open it until you allow it in System Settings, Privacy & Security, depending on whether the download is quarantined and on your Mac's policy. The Sound-Babound Mic driver inside is signed ad hoc too, and macOS may refuse to load an ad hoc signed driver (the app then reports that the device was not detected after the install); the notarized driver DMG is the alternative (see [Installing the driver with the scripts](#installing-the-driver-with-the-scripts)). Each CI build has a new ad hoc signature, so macOS may ask for the microphone permission again after you update (see the `tccutil reset` command under the microphone permission). `scripts/check-macos-archive.sh <zip>` verifies a downloaded archive: it unpacks it into a temporary directory and checks that it holds only the app, that the app and the driver both carry the arm64 and x86_64 slices, and that the signature verifies.
+- Windows: `sound-babound.exe` for x64, in the zip GitHub makes for the artifact. It carries the VB-CABLE driver pack for the one-click install (see [Windows](#windows)). VB-CABLE is made by VB-Audio and is donationware: <https://www.vb-cable.com>. The executable is not code-signed, so Windows may warn before it runs.
+- Linux: `sound-babound-<version>-<commit>-linux-x64.tar.gz`, uploaded as is, with one directory holding the x64 `sound-babound` binary. It is built on Ubuntu 24.04, so it needs glibc 2.39 or newer, and these runtime libraries (Ubuntu 24.04 package names): ALSA (`libasound2t64`), GTK 3 (`libgtk-3-0t64`), an AppIndicator library (`libayatana-appindicator3-1` or `libappindicator3-1`), and an OpenGL/EGL driver.
 
 ## Running
 
@@ -244,7 +259,7 @@ Upgrading from a version that used BlackHole: the macOS default for `virtual_dev
    scripts/bundle-macos.sh
    ```
 
-   This builds the driver (with `scripts/build-driver-macos.sh`, see below) and the release binary, and assembles `target/release/Sound-Babound.app` with the driver inside (`Contents/PlugIns/SoundBaboundMic.driver`). A list of the driver's files, their sizes and their SHA-256 digests is built into the app, and the app installs the driver only while the bundled copy matches it exactly. The bundle is signed ad hoc for this machine (with `SOUND_BABOUND_SIGN_IDENTITY` set, with that identity, like the driver). It is not notarized, so it is meant to run where it was built. Start it from Finder or with `open target/release/Sound-Babound.app`. macOS only asks for, and remembers, the microphone permission for an app bundle. The bare binary started from a terminal gets the terminal's permission instead, and it carries no driver to install.
+   This builds the driver (with `scripts/build-driver-macos.sh`, see below) and the release binary, and assembles `target/release/Sound-Babound.app` with the driver inside (`Contents/PlugIns/SoundBaboundMic.driver`). The app is built for the driver's architectures: universal (Apple silicon and Intel) when both Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin` are installed (on Apple silicon, `rustup target add x86_64-apple-darwin`), otherwise for this Mac's architecture only. A list of the driver's files, their sizes and their SHA-256 digests is built into the app, and the app installs the driver only while the bundled copy matches it exactly. The bundle is signed ad hoc for this machine (with `SOUND_BABOUND_SIGN_IDENTITY` set, with that identity, like the driver). It is not notarized, so it is meant to run where it was built. Start it from Finder or with `open target/release/Sound-Babound.app`. macOS only asks for, and remembers, the microphone permission for an app bundle. The bare binary started from a terminal gets the terminal's permission instead, and it carries no driver to install.
 2. Install the driver, either from the app (below) or with the scripts (further below). Apps that were already running (the call app in particular) may need a restart to see the new device.
 3. Turn on "Mic to call" if it is not on yet. The first time the app opens the microphone, macOS asks for permission. Allow it.
 4. In the call app, choose "Sound-Babound Mic" as the microphone. Keep the call app's speaker on your headphones or speakers. macOS never offers "Sound-Babound Mic" as the system output, so your other sounds do not end up in the call.
@@ -398,6 +413,7 @@ The window's hotkey field writes these names for you. A hotkey written in the fi
 - `crates/app/macos/Info.plist` and `scripts/bundle-macos.sh`: the macOS app bundle, which carries the driver; `crates/app/macos/driver-install.sh` and `driver-install*.applescript`: the in-app driver install's root transaction and its elevation wrapper.
 - `crates/app/vbcable-release.toml`, `crates/app/build.rs`, `scripts/fetch-vbcable.sh`, `scripts/fetch-vbcable.ps1` and `scripts/build-windows.ps1`: the pinned VB-CABLE driver pack and the Windows build that embeds it.
 - `crates/mic-driver` (`sound-babound-mic`): the macOS "Sound-Babound Mic" driver, a CoreAudio AudioServerPlugIn written in Rust, and the `sound-babound-mic-list` tool; `scripts/build-driver-macos.sh`, `install-driver-macos.sh`, `uninstall-driver-macos.sh` and `notarize-driver-macos.sh` (with the shared `driver-common.sh`) build, install, remove and notarize it.
+- `.github/workflows/ci.yml` and `scripts/ci-toolchain.sh`, `ci-artifact-name.sh`, `package-macos.sh`, `check-macos-archive.sh` and `package-linux.sh`: the CI checks and builds (see [CI builds](#ci-builds)); the scripts run the same way locally.
 - `crates/app/assets/sounds/` and `scripts/convert-sounds.sh`: the built-in sounds (OGG Vorbis) and their credits in `SOURCES.md`, both generated by `scripts/convert-sounds.sh <staging-dir>` (needs `ffmpeg`, `ffprobe` and `oggenc`). Do not edit `SOURCES.md` by hand.
 
 ## License

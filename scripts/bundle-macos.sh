@@ -11,7 +11,11 @@
 #    choice, signing rule and checks are kept; its listing tool stays next
 #    to it and is not packaged).
 # 2. The driver's manifest is written to target/release/driver-manifest.txt.
-# 3. The app is built with that manifest bound.
+# 3. The app is built with that manifest bound, with the driver's slices:
+#    when the driver is universal (arm64 and x86_64, which the driver build
+#    chooses when both Rust targets are installed), the app is built for both
+#    targets and combined with lipo; otherwise for the host only. The app's
+#    slices must equal the driver's.
 # 4. The driver is copied into the bundle without resource forks, extended
 #    attributes, ACLs or quarantine, its manifest regenerated from the copy
 #    and compared with the bound one, and its signature verified.
@@ -55,12 +59,34 @@ write_driver_manifest "$driver" "${slices[@]}" >"$manifest.tmp" ||
     die "cannot write the manifest of $driver"
 mv -f "$manifest.tmp" "$manifest"
 
-SOUND_BABOUND_DRIVER_MANIFEST="$manifest" cargo build --release -p sound-babound
+# The slices as a sorted, space-separated set, for comparing.
+slice_set() {
+    tr ' ' '\n' <<<"$1" | sed '/^$/d' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'
+}
+driver_set="$(slice_set "$archs")"
 
 app="$release/Sound-Babound.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/PlugIns"
-cp "$release/sound-babound" "$app/Contents/MacOS/sound-babound"
+app_exe="$app/Contents/MacOS/sound-babound"
+if [[ "$driver_set" == "arm64 x86_64" ]]; then
+    arm="aarch64-apple-darwin"
+    intel="x86_64-apple-darwin"
+    SOUND_BABOUND_DRIVER_MANIFEST="$manifest" cargo build --release -p sound-babound \
+        --target "$arm" --target "$intel"
+    lipo -create -output "$app_exe" \
+        "$target_dir/$arm/release/sound-babound" "$target_dir/$intel/release/sound-babound"
+    built="$(lipo -archs "$app_exe")" || die "cannot read the slices of $app_exe"
+    [[ "$(slice_set "$built")" == "arm64 x86_64" ]] ||
+        die "the universal app $app_exe lacks a slice (has: $built)"
+else
+    echo "note: the app follows the driver and is built for the host architecture only ($archs)" >&2
+    SOUND_BABOUND_DRIVER_MANIFEST="$manifest" cargo build --release -p sound-babound
+    cp "$release/sound-babound" "$app_exe"
+fi
+app_archs="$(lipo -archs "$app_exe")" || die "cannot read the slices of $app_exe"
+[[ "$(slice_set "$app_archs")" == "$driver_set" ]] ||
+    die "the app's slices ($app_archs) differ from the driver's ($archs)"
 sed "s/@VERSION@/$version/g" crates/app/macos/Info.plist >"$app/Contents/Info.plist"
 printf 'APPL????' >"$app/Contents/PkgInfo"
 plutil -lint "$app/Contents/Info.plist"
@@ -89,4 +115,4 @@ fi
 "${sign[@]}" "$app"
 codesign --verify --strict --deep "$app"
 
-echo "built $app ($version, driver $archs, signed $signed_with)"
+echo "built $app ($version, app $app_archs, driver $archs, signed $signed_with)"
