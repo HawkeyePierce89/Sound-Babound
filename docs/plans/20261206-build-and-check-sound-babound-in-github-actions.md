@@ -201,16 +201,16 @@ Other changes in this plan:
 
 ### Task 6: Verify acceptance criteria
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` (zero warnings)
-- [ ] `cargo test --workspace`
-- [ ] `cargo check --workspace --target x86_64-pc-windows-msvc`, plus `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
-- [ ] The loom run and the no-panic build, with their target dirs
-- [ ] `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`, with a universal app
-- [ ] `bash -n scripts/*.sh` and `sh -n crates/app/macos/driver-install.sh`
-- [ ] The stub-pkg-config Linux cross-check: `cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu`
-- [ ] `actionlint` on the workflow
-- [ ] Check that every new script and test is covered by a test or gate above
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` (zero warnings)
+- [x] `cargo test --workspace`
+- [x] `cargo check --workspace --target x86_64-pc-windows-msvc`, plus `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+- [x] The loom run and the no-panic build, with their target dirs
+- [x] `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`, with a universal app
+- [x] `bash -n scripts/*.sh` and `sh -n crates/app/macos/driver-install.sh`
+- [x] The stub-pkg-config Linux cross-check: `cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu`
+- [x] `actionlint` on the workflow
+- [x] Check that every new script and test is covered by a test or gate above
 
 ### Task 7: Update documentation
 
