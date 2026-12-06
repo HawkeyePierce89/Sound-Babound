@@ -1,7 +1,9 @@
 //! Auditioning a row's sound from the main window.
 //!
 //! The sound plays in a child process, `sound-babound play --output-only`,
-//! which uses the default output only and never the virtual mic. The pure
+//! which uses the default output only and never the virtual mic, at the
+//! committed master gain times the row's own gain ([`AuditionVolume`],
+//! passed as `--master-gain` and `--gain`, fixed when it starts). The pure
 //! [`Auditions`] controller keeps at most one audition running, keyed by
 //! the row's [`SoundId`]; a [`AuditionSpawner`] starts the child
 //! ([`ProcessAudition`] in production, a fake in tests). Removing the row,
@@ -34,6 +36,16 @@ pub fn source_target(source: &SoundSource) -> OsString {
         SoundSource::Builtin(entry) => OsString::from(entry.path),
         SoundSource::File(path) => path.clone().into_os_string(),
     }
+}
+
+/// The volume an audition plays at: the engine plays it at
+/// `master × gain`, as it does for the tray's and the hotkeys' plays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuditionVolume {
+    /// The committed `master_gain` (the "Sounds" volume).
+    pub master: f32,
+    /// The row's own `gain`.
+    pub gain: f32,
 }
 
 /// How an audition's child ended.
@@ -74,10 +86,16 @@ pub trait RunningAudition {
 
 /// Starts auditions.
 pub trait AuditionSpawner {
-    /// Starts `play --output-only` for `target`. Once the child has exited,
-    /// the spawner reports `(id, ExitReport)` (in production on a channel
-    /// the window drains); a failed spawn reports nothing.
-    fn spawn(&mut self, id: u64, target: &OsStr) -> Result<Box<dyn RunningAudition>>;
+    /// Starts `play --output-only` for `target` at `volume`. Once the
+    /// child has exited, the spawner reports `(id, ExitReport)` (in
+    /// production on a channel the window drains); a failed spawn reports
+    /// nothing.
+    fn spawn(
+        &mut self,
+        id: u64,
+        target: &OsStr,
+        volume: AuditionVolume,
+    ) -> Result<Box<dyn RunningAudition>>;
 }
 
 struct Current {
@@ -102,31 +120,38 @@ impl<S: AuditionSpawner> Auditions<S> {
         }
     }
 
+    /// The spawner, for the view's tests.
+    #[cfg(test)]
+    pub fn spawner(&self) -> &S {
+        &self.spawner
+    }
+
     /// The sound whose row's button reads "Stop".
     pub fn playing(&self) -> Option<SoundId> {
         self.current.as_ref().map(|current| current.sound)
     }
 
-    /// Stops the current audition, then plays `target` for `sound`. A
-    /// failed spawn leaves nothing playing.
-    pub fn play(&mut self, sound: SoundId, target: &OsStr) -> Result<()> {
+    /// Stops the current audition, then plays `target` for `sound` at
+    /// `volume`. A failed spawn leaves nothing playing.
+    pub fn play(&mut self, sound: SoundId, target: &OsStr, volume: AuditionVolume) -> Result<()> {
         self.stop();
         let id = self.next_id;
         self.next_id += 1;
-        let child = self.spawner.spawn(id, target)?;
+        let child = self.spawner.spawn(id, target, volume)?;
         self.current = Some(Current { id, sound, child });
         Ok(())
     }
 
     /// The row's Play/Stop button: stops `sound` if it is playing,
-    /// otherwise plays its resolved `source` (stopping another row).
-    /// Returns the message to show when the sound cannot be played; nothing
-    /// is spawned for a source that did not resolve.
+    /// otherwise plays its resolved `source` at `volume` (stopping another
+    /// row). Returns the message to show when the sound cannot be played;
+    /// nothing is spawned for a source that did not resolve.
     pub fn toggle(
         &mut self,
         sound: SoundId,
         name: &str,
         source: &Result<SoundSource, String>,
+        volume: AuditionVolume,
     ) -> Result<(), String> {
         if self.playing() == Some(sound) {
             self.stop();
@@ -135,7 +160,7 @@ impl<S: AuditionSpawner> Auditions<S> {
         let source = source
             .as_ref()
             .map_err(|err| format!("cannot play {name:?}: {err}"))?;
-        self.play(sound, &source_target(source))
+        self.play(sound, &source_target(source), volume)
             .map_err(|err| format!("{err:#}"))
     }
 
@@ -182,9 +207,10 @@ pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// Spawns `play --output-only` processes and a waiter thread per child.
 pub struct ProcessAudition {
-    /// Builds the command for a target (in production, this executable
-    /// with `play --output-only -- <target>`).
-    command: fn(&OsStr) -> Result<Command>,
+    /// Builds the command for a target and a volume (in production, this
+    /// executable with `play --output-only --master-gain <m> --gain <g> --
+    /// <target>`).
+    command: fn(&OsStr, AuditionVolume) -> Result<Command>,
     exits: Sender<(u64, ExitReport)>,
     repaint: Repaint,
 }
@@ -201,11 +227,18 @@ impl ProcessAudition {
     }
 }
 
-/// This executable with `play --output-only -- <target>`.
-fn audition_command(target: &OsStr) -> Result<Command> {
+/// This executable with `play --output-only --master-gain <m> --gain <g>
+/// -- <target>`, the gains in their shortest round-trip text.
+fn audition_command(target: &OsStr, volume: AuditionVolume) -> Result<Command> {
     let exe = std::env::current_exe().context("cannot find the app's executable")?;
     let mut command = Command::new(exe);
-    command.args(["play", "--output-only", "--"]).arg(target);
+    command
+        .args(["play", "--output-only", "--master-gain"])
+        .arg(volume.master.to_string())
+        .arg("--gain")
+        .arg(volume.gain.to_string())
+        .arg("--")
+        .arg(target);
     Ok(command)
 }
 
@@ -234,8 +267,13 @@ impl Drop for ProcessHandle {
 }
 
 impl AuditionSpawner for ProcessAudition {
-    fn spawn(&mut self, id: u64, target: &OsStr) -> Result<Box<dyn RunningAudition>> {
-        let mut command = (self.command)(target)?;
+    fn spawn(
+        &mut self,
+        id: u64,
+        target: &OsStr,
+        volume: AuditionVolume,
+    ) -> Result<Box<dyn RunningAudition>> {
+        let mut command = (self.command)(target, volume)?;
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -331,9 +369,17 @@ mod tests {
         Kill(u64),
     }
 
+    /// The volume most tests play at.
+    const V: AuditionVolume = AuditionVolume {
+        master: 1.0,
+        gain: 1.0,
+    };
+
     #[derive(Default, Clone)]
     struct FakeSpawner {
         events: Rc<RefCell<Vec<Event>>>,
+        /// The volume of every spawn, in order.
+        volumes: Rc<RefCell<Vec<AuditionVolume>>>,
         fail: Rc<RefCell<bool>>,
     }
 
@@ -349,10 +395,16 @@ mod tests {
     }
 
     impl AuditionSpawner for FakeSpawner {
-        fn spawn(&mut self, id: u64, target: &OsStr) -> Result<Box<dyn RunningAudition>> {
+        fn spawn(
+            &mut self,
+            id: u64,
+            target: &OsStr,
+            volume: AuditionVolume,
+        ) -> Result<Box<dyn RunningAudition>> {
             if *self.fail.borrow() {
                 return Err(anyhow::anyhow!("no such program"));
             }
+            self.volumes.borrow_mut().push(volume);
             self.events
                 .borrow_mut()
                 .push(Event::Spawn(id, target.to_os_string()));
@@ -389,7 +441,7 @@ mod tests {
         let (mut auditions, spawner) = auditions();
         assert_eq!(auditions.playing(), None);
         auditions
-            .play(SoundId(2), OsStr::new("builtin:airhorn"))
+            .play(SoundId(2), OsStr::new("builtin:airhorn"), V)
             .unwrap();
         assert_eq!(auditions.playing(), Some(SoundId(2)));
         assert_eq!(
@@ -401,7 +453,7 @@ mod tests {
     #[test]
     fn stop_kills_the_child() {
         let (mut auditions, spawner) = auditions();
-        auditions.play(SoundId(0), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(0), OsStr::new("a"), V).unwrap();
         auditions.stop();
         assert_eq!(auditions.playing(), None);
         assert_eq!(spawner.events.borrow().last(), Some(&Event::Kill(0)));
@@ -413,8 +465,8 @@ mod tests {
     #[test]
     fn switching_rows_kills_the_first_before_spawning_the_second() {
         let (mut auditions, spawner) = auditions();
-        auditions.play(SoundId(0), OsStr::new("a")).unwrap();
-        auditions.play(SoundId(3), OsStr::new("b")).unwrap();
+        auditions.play(SoundId(0), OsStr::new("a"), V).unwrap();
+        auditions.play(SoundId(3), OsStr::new("b"), V).unwrap();
         assert_eq!(auditions.playing(), Some(SoundId(3)));
         assert_eq!(
             *spawner.events.borrow(),
@@ -429,11 +481,11 @@ mod tests {
     #[test]
     fn an_observed_exit_clears_playing_and_reports_failures() {
         let (mut auditions, _) = auditions();
-        auditions.play(SoundId(1), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(1), OsStr::new("a"), V).unwrap();
         assert_eq!(auditions.exited(0, ok()), None);
         assert_eq!(auditions.playing(), None);
 
-        auditions.play(SoundId(1), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(1), OsStr::new("a"), V).unwrap();
         let message = auditions
             .exited(1, failed("Error: cannot decode\nCaused by: bad\n"))
             .unwrap();
@@ -444,11 +496,11 @@ mod tests {
     #[test]
     fn a_stale_exit_after_a_kill_is_ignored() {
         let (mut auditions, _) = auditions();
-        auditions.play(SoundId(0), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(0), OsStr::new("a"), V).unwrap();
         auditions.stop();
         assert_eq!(auditions.exited(0, failed("Error: killed")), None);
         // A stale exit does not clear a newer audition either.
-        auditions.play(SoundId(1), OsStr::new("b")).unwrap();
+        auditions.play(SoundId(1), OsStr::new("b"), V).unwrap();
         assert_eq!(auditions.exited(0, failed("Error: old")), None);
         assert_eq!(auditions.playing(), Some(SoundId(1)));
     }
@@ -456,9 +508,9 @@ mod tests {
     #[test]
     fn a_failed_spawn_leaves_nothing_playing() {
         let (mut auditions, spawner) = auditions();
-        auditions.play(SoundId(0), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(0), OsStr::new("a"), V).unwrap();
         *spawner.fail.borrow_mut() = true;
-        let err = auditions.play(SoundId(1), OsStr::new("b")).unwrap_err();
+        let err = auditions.play(SoundId(1), OsStr::new("b"), V).unwrap_err();
         assert!(err.to_string().contains("no such program"));
         assert_eq!(auditions.playing(), None);
         // The old child was killed before the spawn was tried.
@@ -468,7 +520,7 @@ mod tests {
     #[test]
     fn removing_a_sound_stops_only_its_audition() {
         let (mut auditions, spawner) = auditions();
-        auditions.play(SoundId(2), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(2), OsStr::new("a"), V).unwrap();
         // Another sound's removal leaves it playing, under the same id.
         auditions.sound_removed(SoundId(3));
         auditions.sound_removed(SoundId(0));
@@ -486,7 +538,7 @@ mod tests {
     #[test]
     fn stop_all_stops_the_audition_and_the_row_reads_play_again() {
         let (mut auditions, spawner) = auditions();
-        auditions.play(SoundId(4), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(4), OsStr::new("a"), V).unwrap();
         auditions.stop_all();
         assert_eq!(auditions.playing(), None);
         assert_eq!(
@@ -502,7 +554,7 @@ mod tests {
     #[test]
     fn a_reload_invalidates_the_audition() {
         let (mut auditions, spawner) = auditions();
-        auditions.play(SoundId(1), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(1), OsStr::new("a"), V).unwrap();
         auditions.invalidate();
         assert_eq!(auditions.playing(), None);
         assert_eq!(spawner.events.borrow().last(), Some(&Event::Kill(0)));
@@ -511,7 +563,7 @@ mod tests {
     #[test]
     fn stop_kills_the_running_child() {
         let (mut auditions, spawner) = auditions();
-        auditions.play(SoundId(0), OsStr::new("a")).unwrap();
+        auditions.play(SoundId(0), OsStr::new("a"), V).unwrap();
         auditions.stop();
         assert_eq!(auditions.playing(), None);
         assert_eq!(spawner.events.borrow().last(), Some(&Event::Kill(0)));
@@ -527,9 +579,9 @@ mod tests {
         let (mut auditions, spawner) = auditions();
         let dir = std::env::temp_dir().join("cfg");
         let source = resolved("sounds/a.wav", &dir);
-        auditions.toggle(SoundId(1), "Mine", &source).unwrap();
+        auditions.toggle(SoundId(1), "Mine", &source, V).unwrap();
         assert_eq!(auditions.playing(), Some(SoundId(1)));
-        auditions.toggle(SoundId(1), "Mine", &source).unwrap();
+        auditions.toggle(SoundId(1), "Mine", &source, V).unwrap();
         assert_eq!(auditions.playing(), None);
         assert_eq!(
             *spawner.events.borrow(),
@@ -546,8 +598,8 @@ mod tests {
         let dir = Path::new("/cfg");
         let airhorn = resolved("builtin:airhorn", dir);
         let ding = resolved("builtin:ding", dir);
-        auditions.toggle(SoundId(0), "A", &airhorn).unwrap();
-        auditions.toggle(SoundId(2), "B", &ding).unwrap();
+        auditions.toggle(SoundId(0), "A", &airhorn, V).unwrap();
+        auditions.toggle(SoundId(2), "B", &ding, V).unwrap();
         assert_eq!(auditions.playing(), Some(SoundId(2)));
         assert_eq!(
             *spawner.events.borrow(),
@@ -560,10 +612,29 @@ mod tests {
     }
 
     #[test]
+    fn toggle_spawns_at_the_master_and_the_row_gain() {
+        let (mut auditions, spawner) = auditions();
+        let source = resolved("builtin:airhorn", Path::new("/cfg"));
+        let volume = AuditionVolume {
+            master: 0.8,
+            gain: 0.7,
+        };
+        auditions.toggle(SoundId(0), "A", &source, volume).unwrap();
+        let quiet = AuditionVolume {
+            master: 0.0,
+            gain: 3.5,
+        };
+        auditions.toggle(SoundId(1), "B", &source, quiet).unwrap();
+        assert_eq!(*spawner.volumes.borrow(), [volume, quiet]);
+    }
+
+    #[test]
     fn toggle_names_the_row_when_its_path_does_not_resolve() {
         let (mut auditions, spawner) = auditions();
         let source = resolved("builtin:nope", Path::new("/cfg"));
-        let err = auditions.toggle(SoundId(0), "Horn", &source).unwrap_err();
+        let err = auditions
+            .toggle(SoundId(0), "Horn", &source, V)
+            .unwrap_err();
         assert!(err.starts_with("cannot play \"Horn\": "), "{err}");
         assert!(err.contains("builtin:nope"), "{err}");
         assert_eq!(auditions.playing(), None);
@@ -575,7 +646,7 @@ mod tests {
         let (mut auditions, spawner) = auditions();
         *spawner.fail.borrow_mut() = true;
         let source = resolved("builtin:airhorn", Path::new("/cfg"));
-        let err = auditions.toggle(SoundId(0), "A", &source).unwrap_err();
+        let err = auditions.toggle(SoundId(0), "A", &source, V).unwrap_err();
         assert!(err.contains("no such program"), "{err}");
         assert_eq!(auditions.playing(), None);
     }
@@ -663,20 +734,20 @@ mod tests {
 
     /// Runs this test binary listing no test: a harmless process that exits
     /// at once and prints nothing.
-    fn quiet_child(_target: &OsStr) -> Result<Command> {
+    fn quiet_child(_target: &OsStr, _volume: AuditionVolume) -> Result<Command> {
         let mut command = Command::new(std::env::current_exe()?);
         command.args(["--list", "--exact", "no-such-test"]);
         Ok(command)
     }
 
-    fn missing_program(_target: &OsStr) -> Result<Command> {
+    fn missing_program(_target: &OsStr, _volume: AuditionVolume) -> Result<Command> {
         Ok(Command::new("/nonexistent/sound-babound-audition-test"))
     }
 
     type Reports = mpsc::Receiver<(u64, ExitReport)>;
 
     fn process_audition(
-        command: fn(&OsStr) -> Result<Command>,
+        command: fn(&OsStr, AuditionVolume) -> Result<Command>,
     ) -> (ProcessAudition, Reports, Arc<AtomicUsize>) {
         let (send, receive) = mpsc::channel();
         let repaints = Arc::new(AtomicUsize::new(0));
@@ -694,7 +765,7 @@ mod tests {
     #[test]
     fn the_process_audition_reports_the_exit_once() {
         let (mut spawner, reports, repaints) = process_audition(quiet_child);
-        let mut child = spawner.spawn(7, OsStr::new("ignored")).unwrap();
+        let mut child = spawner.spawn(7, OsStr::new("ignored"), V).unwrap();
         let (id, report) = reports
             .recv_timeout(Duration::from_secs(10))
             .expect("the exit was never reported");
@@ -718,7 +789,7 @@ mod tests {
     #[test]
     fn a_missing_program_fails_to_spawn_and_reports_nothing() {
         let (mut spawner, reports, repaints) = process_audition(missing_program);
-        let Err(err) = spawner.spawn(0, OsStr::new("x")) else {
+        let Err(err) = spawner.spawn(0, OsStr::new("x"), V) else {
             panic!("the spawn should fail");
         };
         assert!(format!("{err:#}").contains("cannot start the audition"));
@@ -730,7 +801,7 @@ mod tests {
 
     /// A harmless child that keeps running until it is killed.
     #[cfg(unix)]
-    fn long_child(_target: &OsStr) -> Result<Command> {
+    fn long_child(_target: &OsStr, _volume: AuditionVolume) -> Result<Command> {
         let mut command = Command::new("sleep");
         command.arg("30");
         Ok(command)
@@ -750,7 +821,7 @@ mod tests {
     #[test]
     fn kill_ends_a_running_child_at_once() {
         let (mut spawner, reports, _) = process_audition(long_child);
-        let mut child = spawner.spawn(3, OsStr::new("ignored")).unwrap();
+        let mut child = spawner.spawn(3, OsStr::new("ignored"), V).unwrap();
         // Still running: nothing reported yet.
         assert!(reports.recv_timeout(Duration::from_millis(100)).is_err());
         let started = Instant::now();
@@ -763,16 +834,81 @@ mod tests {
     #[test]
     fn dropping_the_handle_kills_a_running_child() {
         let (mut spawner, reports, _) = process_audition(long_child);
-        let child = spawner.spawn(4, OsStr::new("ignored")).unwrap();
+        let child = spawner.spawn(4, OsStr::new("ignored"), V).unwrap();
         drop(child);
         assert_killed_report(&reports, 4);
     }
 
     #[test]
-    fn the_production_command_plays_on_the_output_only() {
-        let command = audition_command(OsStr::new("builtin:airhorn")).unwrap();
+    fn the_production_command_plays_on_the_output_only_at_the_volume() {
+        let volume = AuditionVolume {
+            master: 0.8,
+            gain: 0.7,
+        };
+        let command = audition_command(OsStr::new("builtin:airhorn"), volume).unwrap();
         assert_eq!(command.get_program(), std::env::current_exe().unwrap());
         let args: Vec<_> = command.get_args().collect();
-        assert_eq!(args, ["play", "--output-only", "--", "builtin:airhorn"]);
+        assert_eq!(
+            args,
+            [
+                "play",
+                "--output-only",
+                "--master-gain",
+                "0.8",
+                "--gain",
+                "0.7",
+                "--",
+                "builtin:airhorn"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cli_reads_the_command_back_as_an_output_only_play_at_the_volume() {
+        use clap::Parser;
+
+        use crate::cli::{Cli, Command as CliCommand};
+
+        let volume = AuditionVolume {
+            master: 0.8,
+            gain: 1.0 / 3.0,
+        };
+        let command = audition_command(OsStr::new("-x.wav"), volume).unwrap();
+        let args = std::iter::once(OsString::from("sound-babound"))
+            .chain(command.get_args().map(OsStr::to_os_string));
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!(
+            cli.command,
+            Some(CliCommand::Play {
+                file: Some("-x.wav".into()),
+                output_only: true,
+                master_gain: Some(0.8),
+                gain: 1.0 / 3.0,
+            })
+        );
+    }
+
+    #[test]
+    fn the_command_writes_the_gains_in_their_shortest_round_trip_text() {
+        let volume = AuditionVolume {
+            master: 1.0,
+            gain: 1.0 / 3.0,
+        };
+        let command = audition_command(OsStr::new("-x.wav"), volume).unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap().to_string())
+            .collect();
+        let dashes = args.iter().position(|arg| arg == "--").unwrap();
+        // Both flags come before `--`, so a target starting with a dash
+        // stays the target.
+        let master = args.iter().position(|arg| arg == "--master-gain").unwrap();
+        let gain = args.iter().position(|arg| arg == "--gain").unwrap();
+        assert!(master < dashes && gain < dashes, "{args:?}");
+        assert_eq!(args[master + 1], "1");
+        let text = &args[gain + 1];
+        assert_eq!(*text, "0.33333334");
+        assert_eq!(text.parse::<f32>().unwrap(), 1.0_f32 / 3.0);
+        assert_eq!(args.last().map(String::as_str), Some("-x.wav"));
     }
 }

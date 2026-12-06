@@ -193,6 +193,12 @@ pub trait AudioControl {
     fn resume_mic(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Whether the last gains-only [`AudioControl::set_mic`] was refused (a
+    /// full command queue), so the caller should send the same settings
+    /// again. False for a control that never refuses.
+    fn mic_gains_pending(&self) -> bool {
+        false
+    }
 }
 
 impl AudioControl for Engine {
@@ -214,6 +220,10 @@ impl AudioControl for Engine {
 
     fn resume_mic(&mut self) -> Result<()> {
         Engine::resume_mic(self).context("failed to start the mic path")
+    }
+
+    fn mic_gains_pending(&self) -> bool {
+        Engine::mic_gains_pending(self)
     }
 }
 

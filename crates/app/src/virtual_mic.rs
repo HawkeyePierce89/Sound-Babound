@@ -589,6 +589,12 @@ where
         self.control.mic_stopped()
     }
 
+    /// Only a running path can refuse a gains change; settings kept while
+    /// the device is created reach the path with their latest gains.
+    fn mic_gains_pending(&self) -> bool {
+        self.control.mic_gains_pending()
+    }
+
     /// Like a failed start, a failed deferred start turns the mic off and
     /// drops (or retires) the device.
     fn resume_mic(&mut self) -> Result<()> {
@@ -861,6 +867,42 @@ mod tests {
             self.0.borrow_mut().push("mic resumed");
             anyhow::bail!("no thread for you");
         }
+    }
+
+    /// A control whose gains-only changes are refused while `pending` holds.
+    struct PendingGainsAudio(Rc<Cell<bool>>);
+
+    impl AudioControl for PendingGainsAudio {
+        fn play(&self, _sound: &Sound, _gain: f32) -> bool {
+            true
+        }
+
+        fn set_master_gain(&self, _gain: f32) -> bool {
+            true
+        }
+
+        fn set_mic(&mut self, _settings: Option<MicSettings>) -> Result<()> {
+            Ok(())
+        }
+
+        fn mic_gains_pending(&self) -> bool {
+            self.0.get()
+        }
+    }
+
+    #[test]
+    fn pending_mic_gains_are_forwarded() {
+        let pending = Rc::new(Cell::new(false));
+        let mut audio =
+            WithVirtualMic::new(PendingGainsAudio(pending.clone()), FakeRequests::default());
+        let mut host = DeviceHost::new(fake_create(&Log::default()));
+        audio.set_mic(on()).unwrap();
+        run(&mut audio, &mut host);
+        assert!(!audio.mic_gains_pending());
+        pending.set(true);
+        assert!(audio.mic_gains_pending());
+        pending.set(false);
+        assert!(!audio.mic_gains_pending());
     }
 
     #[test]

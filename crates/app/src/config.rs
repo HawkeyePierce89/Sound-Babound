@@ -134,8 +134,8 @@ pub const DEFAULT_CONFIG: &str = r#"# Sound-Babound configuration.
 # tray menu.
 
 # Overall volume applied to every sound, from 0.0 (silent) to 4.0.
-# Default: 1.0.
-master_gain = 1.0
+# Default: 0.5.
+master_gain = 0.5
 
 # Hotkey that stops every sound that is playing. Optional.
 stop_all_hotkey = "CmdOrCtrl+Shift+0"
@@ -241,10 +241,18 @@ fn default_gain() -> f32 {
     1.0
 }
 
+/// The master gain of a file without `master_gain`, of the template, of the
+/// fallback board and of a start without a config path.
+pub const DEFAULT_MASTER_GAIN: f32 = 0.5;
+
+fn default_master_gain() -> f32 {
+    DEFAULT_MASTER_GAIN
+}
+
 /// Config file as written by the user, before validation.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RawConfig {
-    #[serde(default = "default_gain")]
+    #[serde(default = "default_master_gain")]
     pub master_gain: f32,
     #[serde(default)]
     pub stop_all_hotkey: Option<String>,
@@ -264,7 +272,7 @@ fn default_minimize_to_tray() -> bool {
 impl Default for RawConfig {
     fn default() -> Self {
         RawConfig {
-            master_gain: default_gain(),
+            master_gain: default_master_gain(),
             stop_all_hotkey: None,
             sounds: Vec::new(),
             mic: RawMic::default(),
@@ -714,7 +722,7 @@ mod tests {
     #[test]
     fn default_template_lists_the_builtin_set_with_rimshot_on_a_hotkey() {
         let raw = parse(DEFAULT_CONFIG).unwrap();
-        assert_eq!(raw.master_gain, 1.0);
+        assert_eq!(raw.master_gain, DEFAULT_MASTER_GAIN);
         assert_eq!(raw.stop_all_hotkey.as_deref(), Some("CmdOrCtrl+Shift+0"));
         let expected: Vec<(String, String)> = BUILTIN_SOUNDS
             .iter()
@@ -961,7 +969,7 @@ mod tests {
     #[test]
     fn missing_optional_fields_take_defaults() {
         let raw = parse("[[sound]]\nname = \"a\"\npath = \"a.wav\"\n").unwrap();
-        assert_eq!(raw.master_gain, 1.0);
+        assert_eq!(raw.master_gain, 0.5);
         assert_eq!(raw.stop_all_hotkey, None);
         assert_eq!(
             raw.sounds,
@@ -972,6 +980,41 @@ mod tests {
                 gain: 1.0,
             }]
         );
+    }
+
+    #[test]
+    fn the_master_gain_defaults_to_one_half() {
+        assert_eq!(DEFAULT_MASTER_GAIN, 0.5);
+        assert_eq!(parse(DEFAULT_CONFIG).unwrap().master_gain, 0.5);
+        assert!(
+            DEFAULT_CONFIG.contains("# Default: 0.5.\nmaster_gain = 0.5\n"),
+            "the template documents and sets 0.5"
+        );
+        assert_eq!(parse("").unwrap().master_gain, 0.5);
+        assert_eq!(parse("[mic]\nenabled = true\n").unwrap().master_gain, 0.5);
+        assert_eq!(RawConfig::default().master_gain, 0.5);
+    }
+
+    #[test]
+    fn an_explicit_master_gain_of_one_is_kept() {
+        assert_eq!(parse("master_gain = 1.0\n").unwrap().master_gain, 1.0);
+    }
+
+    #[test]
+    fn the_sound_and_mic_gains_still_default_to_one() {
+        let raw =
+            parse("[mic]\nenabled = true\n[[sound]]\nname = \"a\"\npath = \"a.wav\"\n").unwrap();
+        assert_eq!(raw.sounds[0].gain, 1.0);
+        assert_eq!(raw.mic.sound_gain, 1.0);
+        assert_eq!(raw.mic.mic_gain, 1.0);
+        assert_eq!(RawMic::default().sound_gain, 1.0);
+        assert_eq!(RawMic::default().mic_gain, 1.0);
+        assert_eq!(MicConfig::default().sound_gain, 1.0);
+        assert_eq!(MicConfig::default().mic_gain, 1.0);
+        let template = parse(DEFAULT_CONFIG).unwrap();
+        assert_eq!(template.mic.sound_gain, 1.0);
+        assert_eq!(template.mic.mic_gain, 1.0);
+        assert!(template.sounds.iter().all(|sound| sound.gain == 1.0));
     }
 
     #[test]

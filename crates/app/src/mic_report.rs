@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use babound_engine::{BuildError, MicProbe, MicSettings, StreamInfo, probe_mic};
 
 use crate::actions::settings_for;
-use crate::config::MicConfig;
-use crate::hotkeys::resolve_mic;
+use crate::config::{DEFAULT_MASTER_GAIN, MicConfig, RawConfig};
+use crate::hotkeys::{resolve_master_gain, resolve_mic};
 use crate::platform::{self, MicrophoneAccess};
 
 /// The status of the virtual mic with the config file at `path`, for the
@@ -61,29 +61,73 @@ pub fn check_with(
 /// with a note saying so; resolve warnings (clamped gains, a blank device)
 /// are notes too.
 pub fn mic_config_at(path: &Path) -> (MicConfig, Vec<String>) {
-    let shown = path.display();
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let note = format!("no config file at {shown}; using the defaults (mic off)");
-            return (MicConfig::default(), vec![note]);
-        }
-        Err(err) => {
-            let note = format!("cannot read {shown} ({err}); using the defaults (mic off)");
-            return (MicConfig::default(), vec![note]);
-        }
-    };
-    match crate::config::parse(&text) {
+    match raw_config_at(path) {
         Ok(raw) => {
             let mut notes = Vec::new();
             let mic = resolve_mic(&raw.mic, &mut notes);
             (mic, notes)
         }
-        Err(err) => {
-            let note = format!("{shown} is malformed ({err:#}); using the defaults (mic off)");
-            (MicConfig::default(), vec![note])
+        Err(note) => (MicConfig::default(), vec![note]),
+    }
+}
+
+/// What a headless `play` reads from the config: the master gain and the
+/// `[mic]` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayConfig {
+    /// The resolved top-level `master_gain`.
+    pub master_gain: f32,
+    /// The resolved `[mic]` table.
+    pub mic: MicConfig,
+}
+
+impl Default for PlayConfig {
+    /// What `play` uses without a usable config file: the template's master
+    /// gain and the mic off.
+    fn default() -> PlayConfig {
+        PlayConfig {
+            master_gain: DEFAULT_MASTER_GAIN,
+            mic: MicConfig::default(),
         }
     }
+}
+
+/// Reads the play config of the config file at `path` without creating it,
+/// through the same read as [`mic_config_at`]: a missing, unreadable or
+/// malformed file means [`PlayConfig::default`], with a note saying so;
+/// resolve warnings (clamped gains, a blank device) are notes too.
+pub fn play_config_at(path: &Path) -> (PlayConfig, Vec<String>) {
+    match raw_config_at(path) {
+        Ok(raw) => {
+            let mut notes = Vec::new();
+            let master_gain = resolve_master_gain(raw.master_gain, &mut notes);
+            let mic = resolve_mic(&raw.mic, &mut notes);
+            (PlayConfig { master_gain, mic }, notes)
+        }
+        Err(note) => (PlayConfig::default(), vec![note]),
+    }
+}
+
+/// Reads and parses the config file at `path` without creating it. A
+/// missing, unreadable or malformed file is the note saying why the
+/// defaults apply.
+fn raw_config_at(path: &Path) -> Result<RawConfig, String> {
+    let shown = path.display();
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "no config file at {shown}; using the defaults (mic off)"
+            ));
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot read {shown} ({err}); using the defaults (mic off)"
+            ));
+        }
+    };
+    crate::config::parse(&text)
+        .map_err(|err| format!("{shown} is malformed ({err:#}); using the defaults (mic off)"))
 }
 
 /// Everything `mic-check` and the main window report on.
@@ -442,6 +486,71 @@ mod tests {
         assert_eq!(mic.virtual_device, platform::default_virtual_device());
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("virtual_device"), "{notes:?}");
+    }
+
+    #[test]
+    fn play_config_of_a_missing_file_is_the_default_and_creates_nothing() {
+        let dir = TempDir::new("play-config-missing");
+        let path = dir.path().join("config.toml");
+        let (config, notes) = play_config_at(&path);
+        assert_eq!(config, PlayConfig::default());
+        assert_eq!(config.master_gain, 0.5);
+        assert_eq!(config.mic, MicConfig::default());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("no config file"), "{notes:?}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn play_config_of_a_malformed_file_is_the_default_with_a_note() {
+        let dir = TempDir::new("play-config-malformed");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "master_gain = 0.8\n[mic\n").unwrap();
+        let (config, notes) = play_config_at(&path);
+        assert_eq!(config.master_gain, 0.5);
+        assert_eq!(config.mic, MicConfig::default());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("malformed"), "{notes:?}");
+    }
+
+    #[test]
+    fn play_config_reads_the_master_gain_and_the_mic_table() {
+        let dir = TempDir::new("play-config-valid");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "master_gain = 0.8\n\n[mic]\nenabled = true\nsound_gain = 0.7\n",
+        )
+        .unwrap();
+        let (config, notes) = play_config_at(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(config.master_gain, 0.8);
+        assert!(config.mic.enabled);
+        assert_eq!(config.mic.sound_gain, 0.7);
+        assert_eq!(config.mic, mic_config_at(&path).0);
+    }
+
+    #[test]
+    fn play_config_without_the_key_is_the_default_master_gain() {
+        let dir = TempDir::new("play-config-no-key");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[mic]\nenabled = false\n").unwrap();
+        let (config, notes) = play_config_at(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(config.master_gain, DEFAULT_MASTER_GAIN);
+    }
+
+    #[test]
+    fn play_config_clamps_the_master_gain_with_a_note() {
+        let dir = TempDir::new("play-config-clamp");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "master_gain = 9.0\n").unwrap();
+        let (config, notes) = play_config_at(&path);
+        assert_eq!(config.master_gain, crate::hotkeys::MAX_GAIN);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("master_gain"), "{notes:?}");
+        // The mic check reads only the mic table: no note for the master gain.
+        assert!(mic_config_at(&path).1.is_empty());
     }
 
     const HINT: &str = "install the cable";

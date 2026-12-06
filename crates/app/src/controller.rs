@@ -152,7 +152,9 @@ pub fn list_change(edit: &ConfigEdit) -> ListChange {
         | ConfigEdit::SetStopAllHotkey(_)
         | ConfigEdit::SetMasterGain(_)
         | ConfigEdit::SetMinimizeToTray(_)
-        | ConfigEdit::SetMicEnabled(_) => ListChange::Metadata,
+        | ConfigEdit::SetMicEnabled(_)
+        | ConfigEdit::SetMicSoundGain(_)
+        | ConfigEdit::SetMicInputGain(_) => ListChange::Metadata,
     }
 }
 
@@ -332,6 +334,9 @@ pub struct Controller<A, H = GlobalHotKeyManager> {
     suspended: bool,
     generation: HotkeyGeneration,
     gain: GainRetry,
+    /// Whether the audio refused the last mic gains change (a full command
+    /// queue), so [`Controller::retry_gains`] sends the mic settings again.
+    mic_gains_pending: bool,
     /// Turns the microphone permission into the mic path's capture flag.
     capture_gate: CaptureGate,
     /// Reads the microphone permission (the platform's, or a fake).
@@ -365,6 +370,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
             suspended: false,
             generation: HotkeyGeneration::default(),
             gain: GainRetry::default(),
+            mic_gains_pending: false,
             capture_gate: CaptureGate::default(),
             access,
             shutting_down: false,
@@ -560,12 +566,16 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         let Some(audio) = &mut self.audio else {
             return false;
         };
-        actions::recheck_capture(
+        let applied = actions::recheck_capture(
             audio,
             self.board.map().mic(),
             &mut self.capture_gate,
             (self.access)(),
-        )
+        );
+        if applied {
+            self.mic_gains_pending = audio.mic_gains_pending();
+        }
+        applied
     }
 
     /// Whether the mic is on and its capture is kept off because the
@@ -574,13 +584,19 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         self.board.map().mic().enabled && self.capture_gate.denied()
     }
 
-    /// Retries a master gain the engine rejected. Returns whether one is
-    /// still pending, so the loop wakes again for it.
-    pub fn retry_gain(&mut self) -> bool {
-        match &self.audio {
-            Some(audio) => self.gain.retry(audio),
-            None => false,
+    /// Retries a master gain the engine rejected and, while the engine has
+    /// not taken the last mic gains change, sends the board's mic settings
+    /// again. Returns whether either is still pending, so the loop wakes
+    /// again for it.
+    pub fn retry_gains(&mut self) -> bool {
+        let Some(audio) = &self.audio else {
+            return false;
+        };
+        let master = self.gain.retry(audio);
+        if self.mic_gains_pending {
+            self.apply_mic();
         }
+        master || self.mic_gains_pending
     }
 
     /// Starts the shutdown (step 1 of [`lifecycle::Shutdown`]): from now on
@@ -592,10 +608,11 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     }
 
     /// Settles the accepted writes (step 2 of the shutdown). They are
-    /// synchronous, so they are on disk already; only a pending master gain
-    /// retry is dropped.
+    /// synchronous, so they are on disk already; only the pending master
+    /// and mic gain retries are dropped.
     pub fn settle_writes(&mut self) {
         self.gain.clear();
+        self.mic_gains_pending = false;
     }
 
     /// Unregisters every hotkey for good (step 3 of the shutdown).
@@ -689,7 +706,8 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     }
 
     /// Sends the board's mic settings, deciding the capture from the
-    /// microphone permission.
+    /// microphone permission, and remembers whether the audio refused a
+    /// gains change, for [`Controller::retry_gains`].
     fn apply_mic(&mut self) {
         let Some(audio) = &mut self.audio else {
             return;
@@ -697,6 +715,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         let mic = self.board.map().mic();
         let capture = self.capture_gate.capture((self.access)(), mic);
         actions::apply_mic(audio, mic, capture);
+        self.mic_gains_pending = audio.mic_gains_pending();
     }
 
     fn next_revision(&mut self, raw: RawConfig) -> Revision {
@@ -749,7 +768,7 @@ mod tests {
 
     use super::*;
     use crate::actions::mic_settings;
-    use crate::config::{DEFAULT_CONFIG, RawSound, builtin};
+    use crate::config::{DEFAULT_CONFIG, DEFAULT_MASTER_GAIN, RawSound, builtin};
     use crate::config_edit::EditError;
     use crate::test_support::TempDir;
 
@@ -761,6 +780,9 @@ mod tests {
         gains: RefCell<Vec<f32>>,
         accept_gain: Cell<bool>,
         mics: Vec<Option<MicSettings>>,
+        /// What `mic_gains_pending` reports: the engine refused the last
+        /// gains change.
+        mic_gains_pending: Cell<bool>,
     }
 
     impl FakeAudio {
@@ -770,6 +792,7 @@ mod tests {
                 gains: RefCell::new(Vec::new()),
                 accept_gain: Cell::new(true),
                 mics: Vec::new(),
+                mic_gains_pending: Cell::new(false),
             }
         }
     }
@@ -788,6 +811,10 @@ mod tests {
         fn set_mic(&mut self, settings: Option<MicSettings>) -> Result<()> {
             self.mics.push(settings);
             Ok(())
+        }
+
+        fn mic_gains_pending(&self) -> bool {
+            self.mic_gains_pending.get()
         }
     }
 
@@ -1051,6 +1078,8 @@ mod tests {
             ConfigEdit::SetMasterGain(0.5),
             ConfigEdit::SetMinimizeToTray(false),
             ConfigEdit::SetMicEnabled(true),
+            ConfigEdit::SetMicSoundGain(0.7),
+            ConfigEdit::SetMicInputGain(1.3),
         ] {
             assert_eq!(list_change(&edit), ListChange::Metadata, "{edit:?}");
         }
@@ -1063,10 +1092,10 @@ mod tests {
         let dir = TempDir::new("controller-startup");
         let (controller, _) = started(
             &dir,
-            "master_gain = 0.5\nminimize_to_tray = false\n\
+            "master_gain = 0.8\nminimize_to_tray = false\n\
              [mic]\nenabled = true\nvirtual_device = \"Cable\"\n",
         );
-        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.8]);
         assert_eq!(
             audio(&controller).mics,
             [mic_settings(controller.map().mic(), true)]
@@ -1115,6 +1144,38 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_file_at_start_sends_the_default_master_gain() {
+        let dir = TempDir::new("controller-broken-start-gain");
+        let (controller, _) = started(&dir, "master_gain = 0.8\n[[sound]\n");
+        assert!(matches!(
+            controller.config_state(),
+            ConfigState::Broken { .. }
+        ));
+        assert_eq!(controller.map().master_gain(), 0.5);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+    }
+
+    #[test]
+    fn a_start_without_a_config_path_sends_the_default_master_gain() {
+        let controller = TestController::start(None, FakeAudio::new(), granted).unwrap();
+        assert_eq!(controller.map().master_gain(), 0.5);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_committed_master_gain_and_sends_none() {
+        let dir = TempDir::new("controller-reload-keeps-gain");
+        let (mut controller, path) = started(&dir, "master_gain = 0.8\n");
+        assert_eq!(*audio(&controller).gains.borrow(), [0.8]);
+
+        fs::write(&path, "master_gain = [\n").unwrap();
+        assert!(controller.reload().is_err());
+        assert_eq!(controller.map().master_gain(), 0.8);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.8]);
+        assert_eq!(controller.gain.pending(), None);
+    }
+
+    #[test]
     fn a_broken_file_at_start_gives_the_fallback_board_and_refuses_edits() {
         let dir = TempDir::new("controller-broken-start");
         for (text, tag) in [
@@ -1126,7 +1187,11 @@ mod tests {
         ] {
             let (mut controller, path) = started(&dir, text);
             assert_eq!(labels(&controller), template_labels(), "{tag}");
-            assert_eq!(*audio(&controller).gains.borrow(), [1.0], "{tag}");
+            assert_eq!(
+                *audio(&controller).gains.borrow(),
+                [DEFAULT_MASTER_GAIN],
+                "{tag}"
+            );
             assert!(controller.minimize_to_tray(), "{tag}");
             assert_eq!(controller.revision(), None, "{tag}");
             assert_eq!(controller.config_path(), Some(path.as_path()), "{tag}");
@@ -1249,9 +1314,9 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(*audio(&controller).gains.borrow(), [DEFAULT_MASTER_GAIN]);
         assert_eq!(audio(&controller).mics, [None]);
-        assert_eq!(controller.map().master_gain(), 1.0);
+        assert_eq!(controller.map().master_gain(), DEFAULT_MASTER_GAIN);
         assert!(!controller.map().mic().enabled);
         assert_eq!(ids_by_label(&controller), ids);
         assert_eq!(live(&controller.hotkeys), live_before);
@@ -1308,7 +1373,7 @@ mod tests {
         assert!(fs::read_to_string(&path).unwrap().contains("\"Ours\""));
         // Nothing else was applied: no hotkey, gain or mic.
         assert_eq!(registrations(&controller.hotkeys), registered);
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(*audio(&controller).gains.borrow(), [DEFAULT_MASTER_GAIN]);
         assert_eq!(audio(&controller).mics, [None]);
         assert_eq!(revision_number(&controller), Some(1));
     }
@@ -1326,7 +1391,7 @@ mod tests {
             "[[sound]]\nname = \"Hand\"\npath = \"builtin:demo\"\n[[sound]]\nname = \"Mine\"",
         );
         fs::write(&path, text).unwrap();
-        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+        controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
 
         let after = ids_by_label(&controller);
         assert!(after.contains_key("Hand"));
@@ -1334,7 +1399,7 @@ mod tests {
         for (label, id) in &after {
             assert!(!ids.values().any(|old| old == id), "{label} kept an old id");
         }
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5]);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5, 0.75]);
         assert_eq!(revision_number(&controller), Some(1));
 
         // The next edit on the unchanged file is a diff again: ids stay.
@@ -1507,13 +1572,13 @@ mod tests {
     fn a_rejected_master_gain_is_retried_and_superseded() {
         let dir = TempDir::new("controller-gain-retry");
         let (mut controller, _) = started(&dir, EDITABLE);
-        assert!(!controller.retry_gain());
+        assert!(!controller.retry_gains());
         audio(&controller).accept_gain.set(false);
 
-        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
-        assert_eq!(controller.gain.pending(), Some(0.5));
-        assert!(controller.retry_gain());
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5, 0.5]);
+        controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
+        assert_eq!(controller.gain.pending(), Some(0.75));
+        assert!(controller.retry_gains());
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5, 0.75, 0.75]);
 
         // A newer revision replaces the pending value.
         controller.edit(ConfigEdit::SetMasterGain(0.25)).unwrap();
@@ -1525,13 +1590,129 @@ mod tests {
         assert_eq!(controller.gain.pending(), Some(0.25));
 
         audio(&controller).accept_gain.set(true);
-        assert!(!controller.retry_gain());
+        assert!(!controller.retry_gains());
         assert_eq!(controller.gain.pending(), None);
         assert_eq!(audio(&controller).gains.borrow().last(), Some(&0.25));
         // Nothing left to send.
         let sent = audio(&controller).gains.borrow().len();
-        assert!(!controller.retry_gain());
+        assert!(!controller.retry_gains());
         assert_eq!(audio(&controller).gains.borrow().len(), sent);
+    }
+
+    /// [`MIC_CONFIG`] with the mic on.
+    fn mic_on_config() -> String {
+        MIC_CONFIG.replace("enabled = false", "enabled = true")
+    }
+
+    #[test]
+    fn a_mic_sound_gain_edit_changes_only_the_sound_gain_of_the_mic_settings() {
+        let dir = TempDir::new("controller-mic-sound-gain");
+        let (mut controller, _) = started(&dir, &mic_on_config());
+        let before = audio(&controller).mics.last().cloned().flatten().unwrap();
+
+        controller.edit(ConfigEdit::SetMicSoundGain(0.7)).unwrap();
+        let mics = &audio(&controller).mics;
+        assert_eq!(mics.len(), 2);
+        let after = mics[1].clone().unwrap();
+        assert_eq!(
+            after,
+            MicSettings {
+                sound_gain: 0.7,
+                ..before
+            }
+        );
+        // The master gain was not sent again.
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+    }
+
+    #[test]
+    fn a_mic_input_gain_edit_changes_only_the_mic_gain_of_the_mic_settings() {
+        let dir = TempDir::new("controller-mic-input-gain");
+        let (mut controller, _) = started(&dir, &mic_on_config());
+        let before = audio(&controller).mics.last().cloned().flatten().unwrap();
+
+        controller.edit(ConfigEdit::SetMicInputGain(1.3)).unwrap();
+        let mics = &audio(&controller).mics;
+        assert_eq!(mics.len(), 2);
+        let after = mics[1].clone().unwrap();
+        assert_eq!(
+            after,
+            MicSettings {
+                mic_gain: 1.3,
+                ..before
+            }
+        );
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+    }
+
+    #[test]
+    fn a_refused_mic_gains_change_is_retried_until_accepted() {
+        let dir = TempDir::new("controller-mic-gain-retry");
+        let (mut controller, _) = started(&dir, &mic_on_config());
+        assert!(!controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), 1);
+
+        controller.audio_mut().unwrap().mic_gains_pending.set(true);
+        controller.edit(ConfigEdit::SetMicSoundGain(0.7)).unwrap();
+        assert_eq!(audio(&controller).mics.len(), 2);
+        let wanted = audio(&controller).mics[1].clone();
+        assert_eq!(wanted.as_ref().unwrap().sound_gain, 0.7);
+
+        // Every retry sends the same settings again while they are refused.
+        assert!(controller.retry_gains());
+        assert!(controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), 4);
+        assert!(audio(&controller).mics[2..].iter().all(|m| *m == wanted));
+
+        // Accepted: nothing is pending, and nothing more is sent.
+        controller.audio_mut().unwrap().mic_gains_pending.set(false);
+        assert!(!controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), 5);
+        assert_eq!(audio(&controller).mics[4], wanted);
+        assert!(!controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), 5);
+        // The master gain was never resent.
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+    }
+
+    #[test]
+    fn settle_writes_drops_a_pending_mic_gains_retry() {
+        let dir = TempDir::new("controller-mic-gain-settle");
+        let (mut controller, _) = started(&dir, &mic_on_config());
+        controller.audio_mut().unwrap().mic_gains_pending.set(true);
+        controller.edit(ConfigEdit::SetMicInputGain(1.3)).unwrap();
+        controller.begin_shutdown();
+        controller.settle_writes();
+        let sent = audio(&controller).mics.len();
+        assert!(!controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), sent);
+    }
+
+    #[test]
+    fn a_mic_gain_edit_while_the_mic_is_off_carries_over_to_the_next_mic_on() {
+        let dir = TempDir::new("controller-mic-gain-off");
+        let (mut controller, _) = started(&dir, MIC_CONFIG);
+        assert_eq!(audio(&controller).mics, [None]);
+
+        controller.edit(ConfigEdit::SetMicSoundGain(0.7)).unwrap();
+        assert_eq!(audio(&controller).mics, [None, None]);
+        controller.edit(ConfigEdit::SetMicInputGain(1.3)).unwrap();
+        assert_eq!(audio(&controller).mics, [None, None, None]);
+
+        controller.edit(ConfigEdit::SetMicEnabled(true)).unwrap();
+        let on = audio(&controller).mics[3].clone().unwrap();
+        assert_eq!(on.sound_gain, 0.7);
+        assert_eq!(on.mic_gain, 1.3);
+    }
+
+    #[test]
+    fn a_master_gain_edit_sends_only_the_master_gain() {
+        let dir = TempDir::new("controller-master-only");
+        let (mut controller, _) = started(&dir, &mic_on_config());
+        controller.edit(ConfigEdit::SetMasterGain(0.8)).unwrap();
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5, 0.8]);
+        assert_eq!(audio(&controller).mics.len(), 1);
+        assert!(audio(&controller).plays.borrow().is_empty());
     }
 
     #[test]
@@ -1539,12 +1720,12 @@ mod tests {
         let dir = TempDir::new("controller-shutdown");
         let (mut controller, path) = started(&dir, EDITABLE);
         audio(&controller).accept_gain.set(false);
-        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+        controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
         let text = fs::read_to_string(&path).unwrap();
 
         controller.begin_shutdown();
         // Each step does only its own part.
-        assert_eq!(controller.gain.pending(), Some(0.5));
+        assert_eq!(controller.gain.pending(), Some(0.75));
         controller.settle_writes();
         assert_eq!(controller.gain.pending(), None);
         assert!(!live(&controller.hotkeys).is_empty());
@@ -1560,10 +1741,10 @@ mod tests {
             assert_eq!(refusal(&err), Some(Refusal::ShuttingDown));
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        assert!(!controller.retry_gain());
+        assert!(!controller.retry_gains());
 
         let audio = controller.take_audio().unwrap();
-        assert_eq!(*audio.gains.borrow(), [1.0, 0.5]);
+        assert_eq!(*audio.gains.borrow(), [0.5, 0.75]);
         assert!(controller.take_audio().is_none());
         // Without the audio nothing plays.
         controller.play(SoundId(0));
@@ -1723,7 +1904,7 @@ mod tests {
             controller.config_state(),
             ConfigState::Broken { .. }
         ));
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(*audio(&controller).gains.borrow(), [DEFAULT_MASTER_GAIN]);
         assert_eq!(audio(&controller).mics, [None]);
         // Editing waits for the fix.
         let err = controller.toggle_mic().unwrap_err();
@@ -1751,14 +1932,17 @@ mod tests {
         let (mut controller, path) = started(&dir, "master_gain = [\n");
         fs::write(
             &path,
-            "master_gain = 0.5\n[[sound]]\nname = \"fixed\"\npath = \"builtin:demo\"\n",
+            "master_gain = 0.8\n[[sound]]\nname = \"fixed\"\npath = \"builtin:demo\"\n",
         )
         .unwrap();
         let _ = controller.reload().unwrap();
         let labels = labels(&controller);
         assert_eq!(labels.len(), 13);
         assert_eq!(labels.last().map(String::as_str), Some("fixed"));
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5]);
+        assert_eq!(
+            *audio(&controller).gains.borrow(),
+            [DEFAULT_MASTER_GAIN, 0.8]
+        );
         assert!(matches!(controller.config_state(), ConfigState::Ok(_)));
         controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
     }
@@ -1820,7 +2004,10 @@ mod tests {
         assert_eq!(mics[0].as_ref().unwrap().mic_gain, 1.0);
         assert_eq!(mics[1].as_ref().unwrap().mic_gain, 0.5);
         // The master gain is re-sent unchanged.
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 1.0]);
+        assert_eq!(
+            *audio(&controller).gains.borrow(),
+            [DEFAULT_MASTER_GAIN, DEFAULT_MASTER_GAIN]
+        );
         assert_eq!(live(&controller.hotkeys).len(), 3);
     }
 
@@ -1835,6 +2022,34 @@ mod tests {
         assert!(controller.recheck_capture());
         assert!(!audio(&controller).mics[1].as_ref().unwrap().capture);
         assert!(controller.capture_denied());
+    }
+
+    #[test]
+    fn a_rechecked_permission_updates_the_pending_mic_gains() {
+        let dir = TempDir::new("controller-recheck-gains");
+        let path = write_config(&dir, "[mic]\nenabled = true\nvirtual_device = \"Cable\"\n");
+        let mut controller = TestController::start(Some(path), FakeAudio::new(), granted).unwrap();
+        controller.audio_mut().unwrap().mic_gains_pending.set(true);
+        controller.edit(ConfigEdit::SetMicSoundGain(0.7)).unwrap();
+        assert!(controller.retry_gains());
+
+        // The re-apply after a permission change was taken: nothing more
+        // to retry.
+        controller.audio_mut().unwrap().mic_gains_pending.set(false);
+        controller.access = denied;
+        assert!(controller.recheck_capture());
+        let sent = audio(&controller).mics.len();
+        assert!(!controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), sent);
+
+        // A re-apply the engine refuses is retried.
+        controller.audio_mut().unwrap().mic_gains_pending.set(true);
+        controller.access = granted;
+        assert!(controller.recheck_capture());
+        let sent = audio(&controller).mics.len();
+        assert!(controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), sent + 1);
+        assert!(audio(&controller).mics[sent].as_ref().unwrap().capture);
     }
 
     #[test]

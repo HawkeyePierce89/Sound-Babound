@@ -6,7 +6,7 @@ Playback keeps going when the default output changes. Switch it in the OS settin
 
 Features:
 
-- a main window that lists the sounds and edits them in place: audition a sound, set its hotkey, rename, add or remove sounds, set the master volume; every change is saved to the config file at once
+- a main window that lists the sounds and edits them in place: audition a sound, set its hotkey, rename, add or remove sounds, set the volumes of the sounds and of the call; every change is saved to the config file at once
 - a tray icon with a menu listing every configured sound, plus the virtual mic status, "Mic to call", "Open Sound-Babound", "Stop all", "Reload config", "Open config folder" and "Quit"
 - one global hotkey per sound and an optional stop-all hotkey
 - one running copy at a time: starting the app again shows the running app's window
@@ -96,10 +96,18 @@ On macOS the hotkeys use the Carbon hotkey API, so no Accessibility permission i
 The window lists the sounds in the same order as the tray menu: the twelve built-in sounds first, Rimshot first, whether or not the config lists them, then every other configured sound in file order. Each row has:
 
 - the name. The built-in sounds keep their own names and cannot be removed; other sounds can be renamed (press Enter or click elsewhere to save) and removed;
-- Play (Stop while it plays), which auditions the sound on this computer's default output only, never into the call, at full volume (the master volume does not apply). One sound plays at a time; "Stop all" stops it too. A sound that cannot play (an unknown `builtin:` name, or a file that is missing or cannot be decoded) has Play greyed out, and its tooltip says why;
+- Play (Stop while it plays), which auditions the sound on this computer's default output only, never into the call, at the "Sounds" volume times the sound's own `gain`, as a hotkey would play it (the volume is taken when it starts). One sound plays at a time; "Stop all" stops it too. A sound that cannot play (an unknown `builtin:` name, or a file that is missing or cannot be decoded) has Play greyed out, and its tooltip says why;
 - the hotkey field. Click it, then press the hotkey; Escape clears it, and clicking the field again or anywhere else cancels. While the field waits for a key, the global hotkeys are paused, so pressing a hotkey that is already in use does not play its sound. A hotkey needs a modifier other than Shift unless it is a function key (F1–F24), so typing is never taken as one. An invalid hotkey, or one another sound or "Stop all" already uses, is shown in red under the row and is not saved. A hotkey that is saved but that the OS refused (another application holds it) is marked under the row.
 
-"Add sound…" under the list picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and "Settings", which switches to the settings: "Minimize to tray", the "Stop all" hotkey and the master volume.
+"Add sound…" under the list picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and "Settings", which switches to the settings: "Minimize to tray" and the "Stop all" hotkey.
+
+Just under the header, above the list, three volume sliders stay in view while the list scrolls (the settings page does not show them):
+
+- "Sounds" (`master_gain`): the volume of every sound, on this computer and in the call, the Play buttons included; your microphone does not change;
+- "Sounds in call" (`[mic] sound_gain`): how loud the sounds are in the call, on top of "Sounds"; what you hear on this computer does not change;
+- "My mic in call" (`[mic] mic_gain`): how loud your microphone is in the call; the sounds and what you hear on this computer do not change.
+
+The two call sliders sit under a small "Mic to call" caption. While "Mic to call" is off their labels are greyed, but they still work, and the new volume applies when you turn it on. Each slider goes from 0% to 200%, and the percentage beside it shows the saved value. A slider saves when you release it (or change it with the arrow keys), rounded to a whole percent, and applies at once, without interrupting anything. The config file allows up to 400% (4.0): such a value shows its own percentage with the slider at its right end, and it is kept until you move that slider. Hovering a label or a slider shows what it changes.
 
 On macOS and Windows the app checks every few seconds whether the virtual device that `[mic] virtual_device` names is there, whether "Mic to call" is on or off and whether the window is shown or not. While it is missing, "Mic to call" cannot be turned on (in the window and in the tray; its tooltip and the tray item say why), though it can always be turned off, and the window shows a block above the list that explains what is missing and how to get it (see [Virtual microphone](#virtual-microphone)). If you set `virtual_device` yourself, the block names that device and offers nothing to install; any value you write counts as your own choice, even the default spelled out, so remove the key (or leave it blank) to get the install button back (VB-CABLE on Windows, the Sound-Babound Mic driver on macOS). On Linux the app creates the device itself, so none of this appears.
 
@@ -128,11 +136,14 @@ sound-babound play               # plays the built-in Rimshot
 sound-babound play path/to/file.mp3
 sound-babound play builtin:airhorn   # a built-in sound
 sound-babound play --output-only builtin:airhorn   # never into the virtual mic
+sound-babound play --master-gain 1.0 --gain 0.5 builtin:airhorn   # set the volumes
 ```
 
 `builtin:<name>` is resolved the same way as in the config file, ignoring case; the names are listed in [`SOURCES.md`](crates/app/assets/sounds/SOURCES.md), plus `builtin:demo`, a short chime; `play` without an argument plays `builtin:rimshot`, and an unknown name fails with the list of available ones. `play` decodes the file first, so a bad file fails right away with an error that names it. It then plays the sound through the default output device and exits when the sound has finished. Ctrl+C stops it. If no output stream comes up within 10 seconds, it exits with an error. If the sound is still playing 10 seconds after its own length (for example because the output device went away and no other device took over), it exits with an error too. Any failure prints a readable message and exits with code 1.
 
-With `[mic] enabled = true` in the config file, `play` also plays the sound into the virtual microphone. It waits up to 3 seconds for the virtual device; if that does not come up, it warns and plays on the default output only. `play` never opens your real microphone, and on Linux it does not create the virtual device (only the app does). It reads the config file but never creates it; a missing or malformed file means the defaults (mic off), with a note. With `--output-only`, `play` plays on the default output only and never into the virtual microphone, even when `[mic] enabled = true`; it does not wait for the virtual device either.
+With `[mic] enabled = true` in the config file, `play` also plays the sound into the virtual microphone. It waits up to 3 seconds for the virtual device; if that does not come up, it warns and plays on the default output only. `play` never opens your real microphone, and on Linux it does not create the virtual device (only the app does). It reads the config file but never creates it; a missing or malformed file means the defaults (mic off, `master_gain` 0.5), with a note. With `--output-only`, `play` plays on the default output only and never into the virtual microphone, even when `[mic] enabled = true`; it does not wait for the virtual device either.
+
+`play` plays at the config file's `master_gain` (the "Sounds" volume), on the default output and in the call alike. `--master-gain <G>` overrides it for this play, and `--gain <G>` sets the sound's own gain (default 1.0); the sound plays at their product, like a hotkey play at the sound's `gain`. Both take a number from 0 to 4; a larger or smaller one is clamped, and anything that is not a finite number is refused. `play` waits for the output to take the volume before it plays; if that does not happen within 10 seconds, it warns and plays anyway. In the call, `[mic] sound_gain` applies on top, as in the app.
 
 ### Checking the virtual microphone
 
@@ -183,8 +194,8 @@ At startup, the window and the tray come up. If the config file does not parse, 
 Example:
 
 ```toml
-# Overall volume applied to every sound, 0.0 (silent) to 4.0. Default 1.0.
-master_gain = 1.0
+# Overall volume applied to every sound, 0.0 (silent) to 4.0. Default 0.5.
+master_gain = 0.5
 
 # Hotkey that stops every sound that is playing. Optional.
 stop_all_hotkey = "CmdOrCtrl+Shift+0"
@@ -227,7 +238,7 @@ mic_gain = 1.0                 # volume of your microphone in the call, 0.0 to 4
 | `sound_gain`     | `1.0`   | Volume of the sounds in the call, on top of their own gain and `master_gain`. It does not change what you hear. |
 | `mic_gain`       | `1.0`   | Volume of your microphone in the call. |
 
-Gains outside [0, 4] are clamped, with a warning in the log. "Reload config" applies a changed `[mic]` section without interrupting the sounds you hear; only the virtual microphone is restarted, and a change of the gains alone restarts nothing.
+`master_gain` defaults to 0.5; earlier versions used 1.0, so a config file without the key now plays at half the volume it did (add `master_gain = 1.0`, or move the "Sounds" slider, to keep the old level). Gains outside [0, 4] are clamped, with a warning in the log. "Reload config" applies a changed `[mic]` section without interrupting the sounds you hear; only the virtual microphone is restarted, and a change of the gains alone restarts nothing.
 
 Path forms:
 

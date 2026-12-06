@@ -41,6 +41,18 @@ pub const ROW_HEIGHT: f32 = 28.0;
 /// The vertical scroll bar's width, kept free at the right of the list.
 pub const SCROLL_BAR_WIDTH: f32 = 10.0;
 
+/// The volume panel's label column ("Sounds", "Sounds in call", "My mic
+/// in call").
+pub const VOLUME_LABEL_WIDTH: f32 = 112.0;
+/// The volume panel's percent readout column ("400%").
+pub const PERCENT_WIDTH: f32 = 44.0;
+/// The narrowest a volume slider may get at the window's minimum size.
+#[cfg(test)]
+pub const MIN_SLIDER_WIDTH: f32 = 150.0;
+/// What a group frame takes on each side: its inner margin and stroke.
+#[cfg(test)]
+pub const GROUP_INSET: f32 = 7.0;
+
 /// The ellipsis that replaces elided text.
 pub const ELLIPSIS: char = '…';
 
@@ -72,6 +84,40 @@ pub fn columns(width: f32) -> Columns {
         hotkey: HOTKEY_WIDTH,
         remove: REMOVE_WIDTH,
     }
+}
+
+/// The widths of a volume row's cells, left to right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeColumns {
+    pub label: f32,
+    pub slider: f32,
+    pub percent: f32,
+}
+
+impl VolumeColumns {
+    /// The width of every cell plus the gaps between them.
+    #[cfg(test)]
+    pub fn total(&self) -> f32 {
+        self.label + self.slider + self.percent + 2.0 * COLUMN_GAP
+    }
+}
+
+/// The cells of a volume row `width` points wide: the fixed label and
+/// readout, and the rest for the slider, never less than zero.
+pub fn volume_columns(width: f32) -> VolumeColumns {
+    let fixed = VOLUME_LABEL_WIDTH + PERCENT_WIDTH + 2.0 * COLUMN_GAP;
+    VolumeColumns {
+        label: VOLUME_LABEL_WIDTH,
+        slider: (width - fixed).max(0.0),
+        percent: PERCENT_WIDTH,
+    }
+}
+
+/// The width a volume row gets in a window `window_width` points wide:
+/// inside the margins and the panel's group frame.
+#[cfg(test)]
+pub fn volume_width(window_width: f32) -> f32 {
+    (window_width - 2.0 * MARGIN - 2.0 * GROUP_INSET).max(0.0)
 }
 
 /// The width the sound list gets in a window `window_width` points wide.
@@ -206,6 +252,22 @@ mod tests {
         // negative width.
         assert_eq!(columns(100.0).name, 0.0);
         assert_eq!(list_width(10.0), 0.0);
+    }
+
+    #[test]
+    fn the_volume_rows_fit_the_minimum_width() {
+        for window in [MIN_SIZE.width, DEFAULT_SIZE.width, 1200.0] {
+            let width = volume_width(window);
+            let columns = volume_columns(width);
+            assert_eq!(columns.total(), width, "window {window}");
+            assert_eq!(columns.label, VOLUME_LABEL_WIDTH);
+            assert_eq!(columns.percent, PERCENT_WIDTH);
+            assert!(columns.slider >= MIN_SLIDER_WIDTH, "window {window}");
+        }
+        // Narrower than the fixed cells: the slider gets nothing, never a
+        // negative width.
+        assert_eq!(volume_columns(100.0).slider, 0.0);
+        assert_eq!(volume_width(10.0), 0.0);
     }
 
     #[test]

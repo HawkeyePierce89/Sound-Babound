@@ -30,14 +30,14 @@ use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
     Align, Atom, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel,
-    RichText, ScrollArea, Slider, TextEdit, TextStyle, ThemePreference, Ui, Vec2, Visuals,
+    RichText, ScrollArea, Slider, SliderClamping, TextEdit, TextStyle, ThemePreference, Ui, Vec2,
+    Visuals,
 };
 
 use crate::config_edit::ConfigEdit;
 use crate::controller::Invalidated;
 use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
-use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
 use crate::install;
 use crate::install::flow::InstallView;
 use crate::mic_report::ProbeResult;
@@ -45,17 +45,19 @@ use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
 use crate::tray::{Indicator, IndicatorState, mic_indicator};
-use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
+use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, ExitReport};
 use crate::window::device_block::{
     self, BlockView, DOWNLOAD_LINK_TEXT, Line, MIC_ACCESS_DENIED_NOTE, Offer, PostInstallNote,
     VB_CABLE_URL,
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, columns, elide_end, elide_middle,
+    COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, VolumeColumns, columns, elide_end,
+    elide_middle, volume_columns,
 };
 use crate::window::model::{
-    AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, Snapshot, WindowModel,
+    AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
+    WindowModel, percent_text,
 };
 use crate::window::report::{ReportPanel, ReportText};
 
@@ -66,9 +68,26 @@ pub const TITLE: &str = "Sound-Babound";
 pub const WAYLAND_NOTICE: &str = "Global hotkeys are not available in this Wayland session. \
      Play sounds from the tray menu or with the Play buttons.";
 
-/// The master volume slider's tooltip: auditions do not follow it.
-pub const GAIN_TOOLTIP: &str = "The volume of the sounds sent to the call and played \
-     on this computer. The window's Play buttons always play at full volume (1.0).";
+/// The volume panel's "Sounds" row.
+const SOUNDS_LABEL: &str = "Sounds";
+
+/// The "Sounds" row's tooltip.
+const SOUNDS_TOOLTIP: &str = "The volume of every sound, on this computer and in the call, \
+     the Play buttons included; your microphone does not change.";
+
+/// The volume panel's "Sounds in call" row.
+const CALL_SOUNDS_LABEL: &str = "Sounds in call";
+
+/// The "Sounds in call" row's tooltip.
+const CALL_SOUNDS_TOOLTIP: &str = "How loud the sounds are in the call, on top of Sounds; \
+     what you hear on this computer does not change.";
+
+/// The volume panel's "My mic in call" row.
+const CALL_MIC_LABEL: &str = "My mic in call";
+
+/// The "My mic in call" row's tooltip.
+const CALL_MIC_TOOLTIP: &str = "How loud your microphone is in the call; \
+     the sounds and what you hear on this computer do not change.";
 
 /// The hotkey field's tooltip.
 const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
@@ -77,9 +96,13 @@ const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
 /// The room the banner keeps for its Reload button, beside the path.
 const RELOAD_WIDTH: f32 = 72.0;
 
+/// The height the list (or the settings page) keeps under the banner, the
+/// block and the note when they do not fit: about four rows.
+const NOTICES_PAGE_RESERVE: f32 = 4.0 * ROW_HEIGHT;
+
 /// The Play button's tooltip.
 const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
-     never into the call.";
+     never into the call, at the Sounds volume.";
 
 /// The "Mic to call" box.
 const MIC_BOX_LABEL: &str = "Mic to call";
@@ -139,9 +162,6 @@ const MINIMIZE_TOOLTIP: &str =
 
 /// The label of the Stop all hotkey field.
 const STOP_ALL_LABEL: &str = "Stop all hotkey";
-
-/// The label of the master volume slider.
-const MASTER_VOLUME_LABEL: &str = "Master volume";
 
 /// A hotkey field until its capture is armed.
 const WAITING: &str = "Waiting…";
@@ -272,7 +292,7 @@ pub struct PickerResult {
 enum Page {
     /// The sound list.
     List,
-    /// The settings: minimize to tray, the Stop all hotkey, the volume.
+    /// The settings: minimize to tray and the Stop all hotkey.
     Settings,
 }
 
@@ -292,8 +312,10 @@ enum Intent {
     Reload,
     ToggleReport,
     SwitchPage,
-    GainDraft(f32),
-    GainCommit(f32),
+    /// A volume slider moved (its position while dragged).
+    VolumeDraft(VolumeControl, f32),
+    /// A volume slider was released or changed by the keyboard.
+    VolumeCommit(VolumeControl, f32),
     DismissMessage,
     /// A link of the missing-device block.
     OpenUrl(&'static str),
@@ -313,8 +335,8 @@ pub struct WindowView<S> {
     page: Page,
     /// The last failed edit, audition or pick.
     message: Option<String>,
-    /// The master volume while its slider is dragged.
-    gain_draft: Option<f32>,
+    /// The volume slider being dragged, with its position.
+    volume_draft: Option<(VolumeControl, f32)>,
     /// The window generation: async results tagged with an older one land
     /// on no window and are dropped. Bumped by
     /// [`forget_async_tags`](WindowView::forget_async_tags).
@@ -349,6 +371,41 @@ pub struct WindowView<S> {
     /// button.
     #[cfg(test)]
     last_note: Option<(Vec<String>, egui::Rect)>,
+    /// The header panel, the missing-device block and the post-install
+    /// note where the last frame drew them.
+    #[cfg(test)]
+    last_header: Option<egui::Rect>,
+    #[cfg(test)]
+    last_block_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    last_note_rect: Option<egui::Rect>,
+    /// The scroll area of the banner, the block and the note in the last
+    /// frame (its viewport), when any of them showed.
+    #[cfg(test)]
+    last_notices_rect: Option<egui::Rect>,
+    /// The list's scroll area (its viewport) in the last frame.
+    #[cfg(test)]
+    last_list_rect: Option<egui::Rect>,
+    /// The volume sliders the last frame drew, in order.
+    #[cfg(test)]
+    last_sliders: Vec<SliderRecord>,
+    /// The volume readouts the last frame drew, in order, with their
+    /// cells.
+    #[cfg(test)]
+    last_readouts: Vec<(VolumeControl, String, egui::Rect)>,
+    /// The list's vertical scroll offset in the last frame.
+    #[cfg(test)]
+    last_list_offset: f32,
+}
+
+/// A volume slider as a frame drew it, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct SliderRecord {
+    control: VolumeControl,
+    rect: egui::Rect,
+    enabled: bool,
+    id: egui::Id,
 }
 
 impl<S: AuditionSpawner> WindowView<S> {
@@ -362,7 +419,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             platform,
             page: Page::List,
             message: None,
-            gain_draft: None,
+            volume_draft: None,
             generation: 0,
             picker_open: false,
             last_columns: None,
@@ -382,6 +439,22 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_install_lines: Vec::new(),
             #[cfg(test)]
             last_note: None,
+            #[cfg(test)]
+            last_header: None,
+            #[cfg(test)]
+            last_block_rect: None,
+            #[cfg(test)]
+            last_note_rect: None,
+            #[cfg(test)]
+            last_notices_rect: None,
+            #[cfg(test)]
+            last_list_rect: None,
+            #[cfg(test)]
+            last_sliders: Vec::new(),
+            #[cfg(test)]
+            last_readouts: Vec::new(),
+            #[cfg(test)]
+            last_list_offset: 0.0,
         }
     }
 
@@ -411,7 +484,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     pub fn config_reloaded(&mut self, host: &mut impl WindowHost, ok: bool) {
         self.model.reload(host.snapshot());
         self.report.invalidate();
-        self.gain_draft = None;
+        self.volume_draft = None;
         if ok {
             self.auditions.invalidate();
             self.finish_capture(CaptureEnd::Reload, host);
@@ -489,7 +562,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     /// Hiding: drops every draft (names, hotkeys and the volume).
     pub fn drop_drafts(&mut self) {
         self.model.drop_drafts();
-        self.gain_draft = None;
+        self.volume_draft = None;
     }
 
     /// Hiding: forgets the window's async work. A picker or probe result
@@ -531,9 +604,26 @@ impl<S: AuditionSpawner> WindowView<S> {
             device_block::activity(&install.state),
         );
         let note = host.note();
-        Panel::top("header")
+        let _header = Panel::top("header")
             .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| self.header(ui, &status, toggle, &mut intents));
+        #[cfg(test)]
+        {
+            self.last_header = Some(_header.response.rect);
+            self.last_sliders.clear();
+            self.last_readouts.clear();
+        }
+        // The volumes sit under the header, above the central panel, so
+        // they never scroll and never overlap the block, the note or the
+        // list.
+        if self.page == Page::List {
+            Panel::top("volume")
+                .frame(
+                    Frame::side_top_panel(ui.style())
+                        .inner_margin(egui::Margin::symmetric(MARGIN as i8, (MARGIN / 2.0) as i8)),
+                )
+                .show(ui, |ui| self.volumes(ui, &mut intents));
+        }
         if self.message.is_some() {
             Panel::bottom("message")
                 .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
@@ -542,9 +632,35 @@ impl<S: AuditionSpawner> WindowView<S> {
         CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| {
-                self.banner(ui, &mut intents);
-                self.device_block(ui, block, &install, presence, &mut intents);
-                self.install_note(ui, note, &mut intents);
+                // The banner, the block and the note scroll in an area of
+                // their own, capped so the page under them keeps at least
+                // `NOTICES_PAGE_RESERVE` (or half the height): in a short
+                // window the install button, the note's Dismiss and the
+                // list all stay reachable under the volume panel.
+                #[cfg(test)]
+                {
+                    self.last_notices_rect = None;
+                }
+                if self.model.banner().is_some() || block.is_some() || note.is_some() {
+                    let height = ui.available_height();
+                    let cap = (height - NOTICES_PAGE_RESERVE).max(height / 2.0);
+                    let _notices = ScrollArea::vertical()
+                        .id_salt("notices")
+                        .max_height(cap)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            self.banner(ui, &mut intents);
+                            self.device_block(ui, block, &install, presence, &mut intents);
+                            self.install_note(ui, note, &mut intents);
+                        });
+                    #[cfg(test)]
+                    {
+                        self.last_notices_rect = Some(_notices.inner_rect);
+                    }
+                } else {
+                    self.device_block(ui, None, &install, presence, &mut intents);
+                    self.install_note(ui, None, &mut intents);
+                }
                 match self.page {
                     Page::List => self.list(ui, &mut intents),
                     Page::Settings => self.settings(ui, &mut intents),
@@ -588,10 +704,15 @@ impl<S: AuditionSpawner> WindowView<S> {
             }
             Intent::Audition(id) => {
                 let name = self.model.row(id).map(|row| row.name).unwrap_or_default();
-                let Some(source) = self.model.source(id) else {
+                let (Some(source), Some(gain)) = (self.model.source(id), self.model.sound_gain(id))
+                else {
                     return;
                 };
-                match self.auditions.toggle(id, &name, source) {
+                let volume = AuditionVolume {
+                    master: self.model.volume(VolumeControl::Sounds).gain,
+                    gain,
+                };
+                match self.auditions.toggle(id, &name, source, volume) {
                     Ok(()) if self.auditions.playing().is_some() => self.message = None,
                     Ok(()) => {}
                     Err(message) => self.message = Some(message),
@@ -619,16 +740,18 @@ impl<S: AuditionSpawner> WindowView<S> {
             Intent::ToggleReport => self.report.toggle(),
             Intent::SwitchPage => {
                 self.finish_capture(CaptureEnd::ViewSwitch, host);
-                self.gain_draft = None;
+                self.volume_draft = None;
                 self.page = match self.page {
                     Page::List => Page::Settings,
                     Page::Settings => Page::List,
                 };
             }
-            Intent::GainDraft(gain) => self.gain_draft = Some(gain),
-            Intent::GainCommit(gain) => {
-                self.gain_draft = None;
-                if let Some(edit) = self.model.set_master_gain(gain) {
+            Intent::VolumeDraft(control, position) => {
+                self.volume_draft = Some((control, position));
+            }
+            Intent::VolumeCommit(control, position) => {
+                self.volume_draft = None;
+                if let Some(edit) = self.model.set_volume(control, position) {
                     self.apply(edit, host);
                 }
             }
@@ -854,6 +977,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     ) {
         #[cfg(test)]
         {
+            self.last_block_rect = None;
             self.last_block = None;
             self.last_block_links.clear();
             self.last_install_button = None;
@@ -868,7 +992,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             self.last_block = Some(block.clone());
         }
         let warn = ui.visuals().warn_fg_color;
-        Frame::group(ui.style()).stroke((1.0, warn)).show(ui, |ui| {
+        let _frame = Frame::group(ui.style()).stroke((1.0, warn)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for (index, line) in block.lines().iter().enumerate() {
                 match line {
@@ -929,6 +1053,10 @@ impl<S: AuditionSpawner> WindowView<S> {
                 None => {}
             }
         });
+        #[cfg(test)]
+        {
+            self.last_block_rect = Some(_frame.response.rect);
+        }
         ui.add_space(COLUMN_GAP);
     }
 
@@ -944,11 +1072,12 @@ impl<S: AuditionSpawner> WindowView<S> {
         #[cfg(test)]
         {
             self.last_note = None;
+            self.last_note_rect = None;
         }
         let Some(note) = note else {
             return;
         };
-        Frame::group(ui.style()).show(ui, |ui| {
+        let _frame = Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let text = device_block::note_text(self.platform.setup);
             ui.label(text);
@@ -976,6 +1105,10 @@ impl<S: AuditionSpawner> WindowView<S> {
                 intents.push(Intent::DismissNote);
             }
         });
+        #[cfg(test)]
+        {
+            self.last_note_rect = Some(_frame.response.rect);
+        }
         ui.add_space(COLUMN_GAP);
     }
 
@@ -1002,7 +1135,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         let columns = columns(width);
         self.last_columns = Some(columns);
         let rows = self.model.rows();
-        ScrollArea::vertical()
+        let _output = ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = COLUMN_GAP;
@@ -1021,6 +1154,11 @@ impl<S: AuditionSpawner> WindowView<S> {
                     intents.push(Intent::AddSound);
                 }
             });
+        #[cfg(test)]
+        {
+            self.last_list_offset = _output.state.clamped_offset().y;
+            self.last_list_rect = Some(_output.inner_rect);
+        }
     }
 
     /// One row: name, Play/Stop, the hotkey field and remove, then its
@@ -1127,23 +1265,93 @@ impl<S: AuditionSpawner> WindowView<S> {
         if stop_all.refused {
             ui.colored_label(ui.visuals().warn_fg_color, REFUSED_TEXT);
         }
+    }
 
+    /// The volume panel: the Sounds row, a separator, the weak "Mic to
+    /// call" caption, then the two call rows. While the mic is off the call
+    /// rows' labels and readouts are weak, but their sliders stay enabled;
+    /// every slider is disabled while the config is broken.
+    fn volumes(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let columns = volume_columns(ui.available_width());
+            ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+            self.volume_row(ui, VolumeControl::Sounds, columns, false, intents);
+            ui.separator();
+            ui.label(RichText::new(MIC_BOX_LABEL).small().weak());
+            let weak = !self.model.mic_enabled();
+            for control in [VolumeControl::CallSounds, VolumeControl::CallMic] {
+                self.volume_row(ui, control, columns, weak, intents);
+            }
+        });
+    }
+
+    /// One volume row: the label, the slider and the percent readout (the
+    /// committed gain, or the draft while the slider is dragged).
+    fn volume_row(
+        &mut self,
+        ui: &mut Ui,
+        control: VolumeControl,
+        columns: VolumeColumns,
+        weak: bool,
+        intents: &mut Vec<Intent>,
+    ) {
+        let (label, tooltip) = volume_texts(control);
+        let volume = self.model.volume(control);
+        let draft = self
+            .volume_draft
+            .filter(|(drafted, _)| *drafted == control)
+            .map(|(_, position)| position);
+        let readout = match draft {
+            Some(position) => percent_text(position),
+            None => volume.text,
+        };
+        let styled = |text: &str| {
+            let text = RichText::new(text);
+            if weak { text.weak() } else { text }
+        };
+        let editable = self.model.editable();
         ui.horizontal(|ui| {
-            ui.label(MASTER_VOLUME_LABEL);
-            let mut gain = self.gain_draft.unwrap_or(self.model.master_gain());
-            let response = ui
-                .add_enabled(
-                    editable,
-                    Slider::new(&mut gain, MIN_GAIN..=MAX_GAIN).fixed_decimals(2),
-                )
-                .on_hover_text(GAIN_TOOLTIP);
-            if response.changed() {
-                intents.push(Intent::GainDraft(gain));
-            }
-            // Committed on release; a keyboard change has no drag.
-            if response.drag_stopped() || (response.changed() && !response.dragged()) {
-                intents.push(Intent::GainCommit(gain));
-            }
+            cell(ui, columns.label, |ui| {
+                ui.label(styled(label)).on_hover_text(tooltip);
+            });
+            cell(ui, columns.slider, |ui| {
+                ui.spacing_mut().slider_width = columns.slider;
+                let mut position = draft.unwrap_or(volume.position);
+                // `Edits`: egui's default re-stores the value snapped to
+                // the step on every frame, which reports a change for a
+                // committed gain off the 0.01 grid (0.105) with no input.
+                let slider = Slider::new(&mut position, 0.0..=SLIDER_MAX)
+                    .step_by(0.01)
+                    .clamping(SliderClamping::Edits)
+                    .show_value(false);
+                let response = ui.add_enabled(editable, slider).on_hover_text(tooltip);
+                #[cfg(test)]
+                self.last_sliders.push(SliderRecord {
+                    control,
+                    rect: response.rect,
+                    enabled: response.enabled(),
+                    id: response.id,
+                });
+                if response.changed() {
+                    intents.push(Intent::VolumeDraft(control, position));
+                }
+                // Committed on release; a keyboard change has no drag.
+                if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                    intents.push(Intent::VolumeCommit(control, position));
+                }
+            });
+            let _cell = ui.allocate_ui_with_layout(
+                Vec2::new(columns.percent, ROW_HEIGHT),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.set_width(columns.percent);
+                    ui.label(styled(&readout));
+                },
+            );
+            #[cfg(test)]
+            self.last_readouts
+                .push((control, readout.clone(), _cell.response.rect));
         });
     }
 
@@ -1209,6 +1417,15 @@ pub fn setup_context(ctx: &egui::Context) {
             style.text_styles.insert(style_name, font);
         }
     });
+}
+
+/// The label and the tooltip of `control`'s row. Pure.
+fn volume_texts(control: VolumeControl) -> (&'static str, &'static str) {
+    match control {
+        VolumeControl::Sounds => (SOUNDS_LABEL, SOUNDS_TOOLTIP),
+        VolumeControl::CallSounds => (CALL_SOUNDS_LABEL, CALL_SOUNDS_TOOLTIP),
+        VolumeControl::CallMic => (CALL_MIC_LABEL, CALL_MIC_TOOLTIP),
+    }
 }
 
 /// The diameter of the indicator chip's status dot, in points.
@@ -1337,7 +1554,9 @@ mod tests {
         DRIVER_INSTALL_BUTTON, DRIVER_NOTE_TEXT, INSTALL_BUTTON, InstallActivity, NOTE_TEXT,
     };
     use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
-    use crate::window::layout::{DEFAULT_SIZE, list_width};
+    use crate::window::layout::{
+        DEFAULT_SIZE, MIN_SIZE, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
+    };
 
     /// Every egui key either maps to a config key name that a hotkey can use
     /// or is listed as unsupported, so a key egui renames or adds shows up
@@ -1381,12 +1600,20 @@ mod tests {
     #[derive(Default)]
     struct FakeSpawner {
         spawned: Vec<(u64, String)>,
+        /// The volume of every spawn, in order.
+        volumes: Vec<AuditionVolume>,
     }
 
     impl AuditionSpawner for FakeSpawner {
-        fn spawn(&mut self, id: u64, target: &OsStr) -> Result<Box<dyn RunningAudition>> {
+        fn spawn(
+            &mut self,
+            id: u64,
+            target: &OsStr,
+            volume: AuditionVolume,
+        ) -> Result<Box<dyn RunningAudition>> {
             self.spawned
                 .push((id, target.to_string_lossy().into_owned()));
+            self.volumes.push(volume);
             Ok(Box::new(Killed))
         }
     }
@@ -1642,10 +1869,14 @@ mod tests {
     }
 
     fn input(events: Vec<Event>) -> egui::RawInput {
+        input_sized(DEFAULT_SIZE, events)
+    }
+
+    fn input_sized(size: Size, events: Vec<Event>) -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                Vec2::new(DEFAULT_SIZE.width, DEFAULT_SIZE.height),
+                Vec2::new(size.width, size.height),
             )),
             events,
             ..egui::RawInput::default()
@@ -1929,6 +2160,34 @@ mod tests {
         assert_eq!(view.auditions.playing(), None);
     }
 
+    #[test]
+    fn an_audition_plays_at_the_master_gain_and_the_row_gain() {
+        let text = format!(
+            "master_gain = 0.8\n{}",
+            "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\ngain = 0.7\n"
+        );
+        let mut host = FakeHost::of(&text);
+        let mut view = view(&host);
+        let rimshot = view.model.rows()[0].id;
+        let mine = view.model.rows().last().unwrap().id;
+        view.carry_out(Intent::Audition(mine), &mut host);
+        view.carry_out(Intent::Audition(rimshot), &mut host);
+        assert_eq!(
+            view.auditions.spawner().volumes,
+            [
+                AuditionVolume {
+                    master: 0.8,
+                    gain: 0.7,
+                },
+                // A built-in without an entry plays at its own gain of 1.0.
+                AuditionVolume {
+                    master: 0.8,
+                    gain: 1.0,
+                },
+            ]
+        );
+    }
+
     /// The default list plus one user entry, "Mine" (entry 0).
     const WITH_MINE: &str = "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\n";
 
@@ -1937,10 +2196,10 @@ mod tests {
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
         let mut view = view(&host);
         host.next_edit = Some(Err("disk full".to_string()));
-        view.carry_out(Intent::GainCommit(0.5), &mut host);
+        view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.75), &mut host);
         assert_eq!(view.message.as_deref(), Some("disk full"));
 
-        view.carry_out(Intent::GainCommit(0.25), &mut host);
+        view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.25), &mut host);
         assert_eq!(view.message, None);
     }
 
@@ -2041,14 +2300,521 @@ mod tests {
     }
 
     #[test]
-    fn the_gain_slider_commits_once_on_release() {
+    fn a_volume_draft_commits_once_and_is_dropped() {
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
         let mut view = view(&host);
-        view.carry_out(Intent::GainDraft(0.5), &mut host);
+        view.carry_out(Intent::VolumeDraft(VolumeControl::CallMic, 0.75), &mut host);
         assert!(host.edits.is_empty());
-        view.carry_out(Intent::GainCommit(0.5), &mut host);
-        assert_eq!(host.edits, vec![ConfigEdit::SetMasterGain(0.5)]);
-        assert_eq!(view.gain_draft, None);
+        assert_eq!(view.volume_draft, Some((VolumeControl::CallMic, 0.75)));
+        view.carry_out(
+            Intent::VolumeCommit(VolumeControl::CallMic, 0.75),
+            &mut host,
+        );
+        assert_eq!(host.edits, vec![ConfigEdit::SetMicInputGain(0.75)]);
+        assert_eq!(view.volume_draft, None);
+
+        // Hiding and a reload drop a draft too.
+        view.carry_out(Intent::VolumeDraft(VolumeControl::Sounds, 0.3), &mut host);
+        view.drop_drafts();
+        assert_eq!(view.volume_draft, None);
+        view.carry_out(Intent::VolumeDraft(VolumeControl::Sounds, 0.3), &mut host);
+        view.config_reloaded(&mut host, true);
+        assert_eq!(view.volume_draft, None);
+    }
+
+    /// The volume tests' file: master 0.8, `sound_gain` 0.7, `mic_gain` 1.3.
+    const VOLUMES: &str = "master_gain = 0.8\n[mic]\nsound_gain = 0.7\nmic_gain = 1.3\n";
+
+    const CONTROLS: [VolumeControl; 3] = [
+        VolumeControl::Sounds,
+        VolumeControl::CallSounds,
+        VolumeControl::CallMic,
+    ];
+
+    /// Runs one frame of `view` in a window of `size`.
+    fn frame_sized(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+        size: Size,
+        events: Vec<Event>,
+    ) {
+        ctx.run_ui(input_sized(size, events), |ui| view.ui(ui, host))
+            .drop_without_applying_deltas();
+    }
+
+    /// A view of `host`'s config, laid out by two frames.
+    fn volume_view(host: &mut FakeHost) -> (egui::Context, WindowView<FakeSpawner>) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut view = view(host);
+        frame(&ctx, &mut view, host, Vec::new());
+        frame(&ctx, &mut view, host, Vec::new());
+        (ctx, view)
+    }
+
+    /// The slider of `control` the last frame drew.
+    fn slider(view: &WindowView<FakeSpawner>, control: VolumeControl) -> SliderRecord {
+        *view
+            .last_sliders
+            .iter()
+            .find(|record| record.control == control)
+            .expect("the slider was drawn")
+    }
+
+    /// Where the handle of a slider drawn in `rect` sits at `position`:
+    /// egui insets the handle's range by its radius (the rect's height
+    /// / 2.5), times the aspect ratio of a rectangular handle.
+    fn handle_at(rect: egui::Rect, position: f32) -> egui::Pos2 {
+        let radius = rect.height() / 2.5;
+        let inset = match egui::Style::default().visuals.handle_shape {
+            egui::style::HandleShape::Circle => radius,
+            egui::style::HandleShape::Rect { aspect_ratio } => radius * aspect_ratio,
+        };
+        let (left, right) = (rect.left() + inset, rect.right() - inset);
+        egui::pos2(
+            left + (right - left) * position / SLIDER_MAX,
+            rect.center().y,
+        )
+    }
+
+    fn pointer(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Drags `control`'s handle from its committed position to `to`
+    /// through two moves, then releases it; returns the edits made before
+    /// the release.
+    fn drag_slider(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+        control: VolumeControl,
+        to: f32,
+    ) -> Vec<ConfigEdit> {
+        let rect = slider(view, control).rect;
+        let from = handle_at(rect, view.model.volume(control).position);
+        let middle = handle_at(rect, (view.model.volume(control).position + to) / 2.0);
+        let end = handle_at(rect, to);
+        frame(
+            ctx,
+            view,
+            host,
+            vec![Event::PointerMoved(from), pointer(from, true)],
+        );
+        frame(ctx, view, host, vec![Event::PointerMoved(middle)]);
+        frame(ctx, view, host, vec![Event::PointerMoved(end)]);
+        let during = host.edits.clone();
+        frame(ctx, view, host, vec![pointer(end, false)]);
+        frame(ctx, view, host, Vec::new());
+        during
+    }
+
+    /// Presses and releases `control`'s handle without moving.
+    fn press_handle(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+        control: VolumeControl,
+    ) {
+        let rect = slider(view, control).rect;
+        let at = handle_at(rect, view.model.volume(control).position);
+        frame(
+            ctx,
+            view,
+            host,
+            vec![Event::PointerMoved(at), pointer(at, true)],
+        );
+        frame(ctx, view, host, vec![pointer(at, false)]);
+        frame(ctx, view, host, Vec::new());
+    }
+
+    /// Gives `control`'s slider the keyboard focus, drawing one frame.
+    fn focus_slider(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+        control: VolumeControl,
+    ) {
+        let id = slider(view, control).id;
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        frame(ctx, view, host, Vec::new());
+        assert!(
+            ctx.memory(|memory| memory.has_focus(id)),
+            "{control:?} has the focus"
+        );
+    }
+
+    #[test]
+    fn the_panel_shows_the_three_committed_volumes() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (_ctx, view) = volume_view(&mut host);
+        let readouts: Vec<_> = view
+            .last_readouts
+            .iter()
+            .map(|(control, text, _)| (*control, text.as_str()))
+            .collect();
+        assert_eq!(
+            readouts,
+            [
+                (VolumeControl::Sounds, "80%"),
+                (VolumeControl::CallSounds, "70%"),
+                (VolumeControl::CallMic, "130%"),
+            ]
+        );
+        let order: Vec<_> = view
+            .last_sliders
+            .iter()
+            .map(|record| record.control)
+            .collect();
+        assert_eq!(order, CONTROLS);
+        assert!(view.last_sliders.iter().all(|record| record.enabled));
+    }
+
+    #[test]
+    fn each_slider_makes_exactly_its_edit_on_release() {
+        for (control, edit) in [
+            (VolumeControl::Sounds, ConfigEdit::SetMasterGain(1.5)),
+            (VolumeControl::CallSounds, ConfigEdit::SetMicSoundGain(1.5)),
+            (VolumeControl::CallMic, ConfigEdit::SetMicInputGain(1.5)),
+        ] {
+            let mut host = FakeHost::of(VOLUMES);
+            let (ctx, mut view) = volume_view(&mut host);
+            let during = drag_slider(&ctx, &mut view, &mut host, control, 1.5);
+            assert!(during.is_empty(), "{control:?}: {during:?}");
+            assert_eq!(host.edits, [edit], "{control:?}");
+            assert_eq!(view.volume_draft, None, "{control:?}");
+        }
+    }
+
+    #[test]
+    fn the_readout_follows_the_draft_while_dragging() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, mut view) = volume_view(&mut host);
+        let rect = slider(&view, VolumeControl::CallMic).rect;
+        let from = handle_at(rect, 1.3);
+        let to = handle_at(rect, 0.5);
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![Event::PointerMoved(from), pointer(from, true)],
+        );
+        frame(&ctx, &mut view, &mut host, vec![Event::PointerMoved(to)]);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let readout = view
+            .last_readouts
+            .iter()
+            .find(|(control, ..)| *control == VolumeControl::CallMic)
+            .map(|(_, text, _)| text.clone());
+        assert_eq!(readout.as_deref(), Some("50%"));
+        assert!(host.edits.is_empty());
+    }
+
+    #[test]
+    fn an_arrow_key_on_a_focused_slider_makes_one_edit() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, mut view) = volume_view(&mut host);
+        focus_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds);
+        assert!(host.edits.is_empty());
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![key(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
+        );
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(host.edits, [ConfigEdit::SetMasterGain(0.79)]);
+    }
+
+    #[test]
+    fn a_press_and_release_without_movement_makes_no_edit() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, mut view) = volume_view(&mut host);
+        for control in CONTROLS {
+            press_handle(&ctx, &mut view, &mut host, control);
+        }
+        assert!(host.edits.is_empty(), "{:?}", host.edits);
+    }
+
+    #[test]
+    fn the_readout_shows_the_committed_volume_after_a_release() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, mut view) = volume_view(&mut host);
+        let saved = VOLUMES.replace("master_gain = 0.8", "master_gain = 1.5");
+        host.next_edit = Some(Ok((saved, ListChange::Metadata)));
+        drag_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds, 1.5);
+        assert_eq!(host.edits, [ConfigEdit::SetMasterGain(1.5)]);
+        assert_eq!(view.volume_draft, None);
+        assert_eq!(view.model.volume(VolumeControl::Sounds).gain, 1.5);
+        assert_eq!(view.last_readouts[0].1, "150%");
+        // A later frame without input makes no second edit.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(host.edits.len(), 1);
+    }
+
+    /// Gains off the slider's 0.01 grid, half-percent ones included.
+    const OFF_GRID: &str = "master_gain = 0.105\n[mic]\nsound_gain = 0.333\nmic_gain = 1.335\n";
+
+    #[test]
+    fn gains_off_the_slider_grid_are_never_saved_without_input() {
+        let mut host = FakeHost::of(OFF_GRID);
+        let (ctx, mut view) = volume_view(&mut host);
+        for _ in 0..3 {
+            frame(&ctx, &mut view, &mut host, Vec::new());
+        }
+        assert!(host.edits.is_empty(), "{:?}", host.edits);
+        assert_eq!(view.volume_draft, None);
+        // Focus and a press at the handle save nothing either.
+        for control in CONTROLS {
+            focus_slider(&ctx, &mut view, &mut host, control);
+            press_handle(&ctx, &mut view, &mut host, control);
+        }
+        assert!(host.edits.is_empty(), "{:?}", host.edits);
+    }
+
+    #[test]
+    fn a_drag_keeps_its_draft_beside_gains_off_the_grid() {
+        let mut host = FakeHost::of(OFF_GRID);
+        let (ctx, mut view) = volume_view(&mut host);
+        let rect = slider(&view, VolumeControl::Sounds).rect;
+        let from = handle_at(rect, 0.105);
+        let to = handle_at(rect, 1.5);
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![Event::PointerMoved(from), pointer(from, true)],
+        );
+        frame(&ctx, &mut view, &mut host, vec![Event::PointerMoved(to)]);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_readouts[0].1, "150%");
+        assert!(host.edits.is_empty(), "{:?}", host.edits);
+        frame(&ctx, &mut view, &mut host, vec![pointer(to, false)]);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(host.edits, [ConfigEdit::SetMasterGain(1.5)]);
+    }
+
+    #[test]
+    fn every_slider_is_disabled_while_the_config_is_broken() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, mut view) = volume_view(&mut host);
+        host.next_reload = Some(Err("bad toml".to_owned()));
+        view.carry_out(Intent::Reload, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_sliders.len(), 3);
+        assert!(view.last_sliders.iter().all(|record| !record.enabled));
+        // A drag changes nothing.
+        drag_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds, 1.5);
+        assert!(host.edits.is_empty(), "{:?}", host.edits);
+    }
+
+    #[test]
+    fn a_master_gain_above_the_slider_survives_focus_presses_and_other_edits() {
+        let text = VOLUMES.replace("master_gain = 0.8", "master_gain = 3.5");
+        let mut host = FakeHost::of(&text);
+        let (ctx, mut view) = volume_view(&mut host);
+        assert_eq!(view.last_readouts[0].1, "350%");
+        focus_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds);
+        press_handle(&ctx, &mut view, &mut host, VolumeControl::Sounds);
+        drag_slider(&ctx, &mut view, &mut host, VolumeControl::CallSounds, 1.5);
+        assert_eq!(host.edits, [ConfigEdit::SetMicSoundGain(1.5)]);
+        assert_eq!(view.last_readouts[0].1, "350%");
+    }
+
+    #[test]
+    fn the_call_sliders_save_with_the_mic_off_and_the_device_absent() {
+        for presence in [Presence::Present, Presence::Absent] {
+            let mut host = FakeHost::of(VOLUMES);
+            host.presence = presence;
+            let (ctx, mut view) = volume_view(&mut host);
+            assert!(!view.model.mic_enabled());
+            let box_enabled = view.last_mic_box.map(|(_, enabled)| enabled);
+            assert_eq!(box_enabled, Some(presence == Presence::Present));
+            assert!(view.last_sliders.iter().all(|record| record.enabled));
+            drag_slider(&ctx, &mut view, &mut host, VolumeControl::CallSounds, 1.0);
+            drag_slider(&ctx, &mut view, &mut host, VolumeControl::CallMic, 0.5);
+            assert_eq!(
+                host.edits,
+                [
+                    ConfigEdit::SetMicSoundGain(1.0),
+                    ConfigEdit::SetMicInputGain(0.5),
+                ],
+                "{presence:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_volume_texts_fit_their_cells() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, _view) = volume_view(&mut host);
+        let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
+        let width = measure(&ctx, &font);
+        for control in CONTROLS {
+            let (label, _) = volume_texts(control);
+            assert!(
+                width(label) <= VOLUME_LABEL_WIDTH,
+                "{label} is {} wide",
+                width(label)
+            );
+        }
+        assert!(width("400%") <= PERCENT_WIDTH, "400% is {}", width("400%"));
+    }
+
+    /// The volume panel at the minimum size, without and with the
+    /// missing-device block and the post-install note: the sliders stay in
+    /// the window, clear of the header, the block and the note, and a
+    /// scroll over the list does not move them.
+    #[test]
+    fn the_sliders_stay_in_place_at_the_minimum_size() {
+        for with_block in [false, true] {
+            let mut host = FakeHost::of(VOLUMES);
+            if with_block {
+                host.presence = Presence::Absent;
+                host.note = Some(PostInstallNote::default());
+            }
+            let ctx = egui::Context::default();
+            setup_context(&ctx);
+            let mut view = view(&host);
+            for _ in 0..2 {
+                frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+            }
+            let window = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(MIN_SIZE.width, MIN_SIZE.height),
+            );
+            let header = view.last_header.expect("the header was drawn");
+            let others: Vec<egui::Rect> = [Some(header), view.last_block_rect, view.last_note_rect]
+                .into_iter()
+                .flatten()
+                .collect();
+            assert_eq!(others.len(), if with_block { 3 } else { 1 });
+            assert_eq!(view.last_sliders.len(), 3);
+            for record in &view.last_sliders {
+                assert!(
+                    window.contains_rect(record.rect),
+                    "{:?} at {:?}, block {with_block}",
+                    record.control,
+                    record.rect
+                );
+                for other in &others {
+                    assert!(
+                        !record.rect.intersects(*other),
+                        "{:?} at {:?} meets {other:?}, block {with_block}",
+                        record.control,
+                        record.rect
+                    );
+                }
+            }
+            // No horizontal overflow: every readout ends inside the margin.
+            for (control, _, rect) in &view.last_readouts {
+                assert!(
+                    rect.right() <= MIN_SIZE.width - MARGIN + 0.5,
+                    "{control:?} readout at {rect:?}, block {with_block}"
+                );
+            }
+
+            let before: Vec<egui::Rect> =
+                view.last_sliders.iter().map(|record| record.rect).collect();
+            assert_eq!(view.last_list_offset, 0.0);
+            let over_list = egui::pos2(MIN_SIZE.width / 2.0, MIN_SIZE.height - 30.0);
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -200.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame_sized(
+                &ctx,
+                &mut view,
+                &mut host,
+                MIN_SIZE,
+                vec![Event::PointerMoved(over_list), wheel],
+            );
+            for _ in 0..3 {
+                frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+            }
+            // The list did scroll, and the sliders stayed.
+            assert!(
+                view.last_list_offset > 0.0,
+                "the list scrolled, block {with_block}"
+            );
+            let after: Vec<egui::Rect> =
+                view.last_sliders.iter().map(|record| record.rect).collect();
+            assert_eq!(before, after, "block {with_block}");
+        }
+    }
+
+    /// At the minimum size the block and the note do not fit under the
+    /// volume panel: they scroll in their own area, so the list keeps its
+    /// room and the install button and the note's Dismiss can each be
+    /// scrolled fully into view.
+    #[test]
+    fn the_block_and_the_note_stay_reachable_at_the_minimum_size() {
+        let mut host = FakeHost::of(VOLUMES);
+        host.presence = Presence::Absent;
+        host.note = Some(PostInstallNote::default());
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut view = view(&host);
+        for _ in 0..2 {
+            frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        }
+        let window =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(MIN_SIZE.width, MIN_SIZE.height));
+        let notices = view.last_notices_rect.expect("the notices were drawn");
+        assert!(window.contains_rect(notices), "notices at {notices:?}");
+        let list = view.last_list_rect.expect("the list was drawn");
+        assert!(
+            list.height() >= 2.0 * ROW_HEIGHT && window.contains_rect(list),
+            "list at {list:?}"
+        );
+        assert!(!notices.intersects(list.shrink(1.0)));
+
+        let (mut button_seen, mut dismiss_seen) = (false, false);
+        let inside = egui::pos2(notices.center().x, notices.center().y);
+        for _ in 0..20 {
+            let (button, _) = view.last_install_button.expect("the button was drawn");
+            let (_, dismiss) = view.last_note.clone().expect("the note was drawn");
+            button_seen |= notices.contains_rect(button);
+            dismiss_seen |= notices.contains_rect(dismiss);
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -20.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame_sized(
+                &ctx,
+                &mut view,
+                &mut host,
+                MIN_SIZE,
+                vec![Event::PointerMoved(inside), wheel],
+            );
+            for _ in 0..2 {
+                frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+            }
+        }
+        assert!(button_seen, "the install button came into view");
+        assert!(dismiss_seen, "the note's Dismiss came into view");
+    }
+
+    #[test]
+    fn the_settings_page_has_no_volume_slider() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, mut view) = volume_view(&mut host);
+        view.carry_out(Intent::SwitchPage, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(view.last_sliders.is_empty());
+        assert!(view.last_readouts.is_empty());
     }
 
     #[test]
@@ -2248,8 +3014,13 @@ mod tests {
             MINIMIZE_LABEL,
             MINIMIZE_TOOLTIP,
             STOP_ALL_LABEL,
-            MASTER_VOLUME_LABEL,
-            GAIN_TOOLTIP,
+            SOUNDS_LABEL,
+            SOUNDS_TOOLTIP,
+            CALL_SOUNDS_LABEL,
+            CALL_SOUNDS_TOOLTIP,
+            CALL_MIC_LABEL,
+            CALL_MIC_TOOLTIP,
+            "350%",
             HOTKEY_TOOLTIP,
             WAITING,
             PRESS_A_KEY,

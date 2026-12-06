@@ -7,8 +7,8 @@ use std::str::FromStr;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic, ResolvedConfig, ResolvedSound,
-    SoundSource,
+    DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic, ResolvedConfig,
+    ResolvedSound, SoundSource,
 };
 use crate::platform;
 
@@ -67,6 +67,18 @@ fn clamp_gain(value: f32, what: &str, warnings: &mut Vec<String>) -> f32 {
         ));
     }
     clamped
+}
+
+/// Resolves the top-level `master_gain`: clamped to [`MIN_GAIN`,
+/// `MAX_GAIN`] with a warning when it changes, NaN read as its default,
+/// [`DEFAULT_MASTER_GAIN`].
+pub fn resolve_master_gain(value: f32, warnings: &mut Vec<String>) -> f32 {
+    if value.is_nan() {
+        let default = DEFAULT_MASTER_GAIN;
+        warnings.push(format!("master_gain is NaN, using {default}"));
+        return default;
+    }
+    clamp_gain(value, "master_gain", warnings)
 }
 
 /// Tracks hotkeys already taken, keyed by the hotkey's id, with the owner's
@@ -155,7 +167,7 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
         taken: HashMap::new(),
     };
 
-    let master_gain = clamp_gain(raw.master_gain, "master_gain", &mut warnings);
+    let master_gain = resolve_master_gain(raw.master_gain, &mut warnings);
     let stop_all_hotkey = registry
         .claim(
             raw.stop_all_hotkey.as_deref(),
@@ -328,7 +340,7 @@ mod tests {
         let raw = config::parse(DEFAULT_CONFIG).unwrap();
         let (resolved, warnings) = resolve(&raw, Path::new("/cfg"));
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(resolved.master_gain, 1.0);
+        assert_eq!(resolved.master_gain, config::DEFAULT_MASTER_GAIN);
         assert_eq!(
             resolved.stop_all_hotkey,
             Some(HotKey::new(
@@ -448,6 +460,22 @@ mod tests {
         let gains: Vec<f32> = resolved.sounds.iter().map(|s| s.gain).collect();
         assert_eq!(gains, [MAX_GAIN, MIN_GAIN, 0.5, 1.0]);
         assert_eq!(warnings.len(), 4, "{warnings:?}");
+    }
+
+    #[test]
+    fn a_nan_master_gain_reads_as_its_default() {
+        let mut warnings = Vec::new();
+        assert_eq!(
+            resolve_master_gain(f32::NAN, &mut warnings),
+            config::DEFAULT_MASTER_GAIN
+        );
+        assert_eq!(warnings, ["master_gain is NaN, using 0.5"]);
+        let raw = RawConfig {
+            master_gain: f32::NAN,
+            ..RawConfig::default()
+        };
+        let (resolved, _) = resolve(&raw, Path::new("/cfg"));
+        assert_eq!(resolved.master_gain, config::DEFAULT_MASTER_GAIN);
     }
 
     #[test]

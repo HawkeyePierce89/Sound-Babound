@@ -71,7 +71,7 @@ use crate::{icon, install, paths, platform};
 /// How often the mic status line is refreshed while the mic is enabled.
 const MIC_POLL: Duration = Duration::from_secs(1);
 
-/// How often a master gain the engine rejected is sent again.
+/// How often a master or mic gain the engine rejected is sent again.
 const GAIN_RETRY: Duration = Duration::from_millis(100);
 
 /// The engine, with the virtual device the app creates itself on Linux,
@@ -256,6 +256,7 @@ pub fn run() -> Result<()> {
         ctx,
         painter: None,
         next_mic_poll: None,
+        next_gain_retry: None,
         repaint_at: None,
         instance: Some(instance),
         shutdown: Shutdown::new(),
@@ -284,10 +285,17 @@ fn mic_poll(enabled: bool, next: Option<Instant>, now: Instant) -> (bool, Option
     }
 }
 
-/// When a master gain the engine rejected is retried next: `None` with
+/// When a master or mic gain the engine rejected is retried next: `None` with
 /// nothing pending. Pure.
 fn gain_retry_deadline(pending: bool, now: Instant) -> Option<Instant> {
     pending.then(|| now + GAIN_RETRY)
+}
+
+/// Whether the gain retry runs now: with no retry scheduled (a refusal not
+/// retried yet), or once the scheduled one is due, so a retry runs at most
+/// once per [`GAIN_RETRY`] however often the loop wakes. Pure.
+fn gain_retry_due(scheduled: Option<Instant>, now: Instant) -> bool {
+    scheduled.is_none_or(|deadline| now >= deadline)
 }
 
 /// The earlier of two optional deadlines. Pure.
@@ -902,14 +910,15 @@ impl Shell {
         status_changed || label_changed
     }
 
-    /// Retries a rejected master gain and refreshes the mic status when
-    /// due. Returns the next deadline of both (the gain retry while one is
-    /// pending; the mic refresh while the mic is enabled or a retired
-    /// virtual device waits for a mic stream that did not stop in time) and
-    /// whether the mic status changed.
+    /// Retries a rejected master or mic gain and refreshes the mic status
+    /// when due. Returns the next deadline of both (the gain retry while one
+    /// is pending, at most once per [`GAIN_RETRY`]; the mic refresh while
+    /// the mic is enabled or a retired virtual device waits for a mic
+    /// stream that did not stop in time) and whether the mic status changed.
     fn poll(
         &mut self,
         next_mic_poll: &mut Option<Instant>,
+        next_gain_retry: &mut Option<Instant>,
         now: Instant,
     ) -> (Option<Instant>, bool) {
         let Some(audio) = self.controller.audio() else {
@@ -933,8 +942,10 @@ impl Shell {
             changed = self.refresh_mic_status();
         }
         *next_mic_poll = next;
-        let gain = gain_retry_deadline(self.controller.retry_gain(), now);
-        (earliest(next, gain), changed)
+        if gain_retry_due(*next_gain_retry, now) {
+            *next_gain_retry = gain_retry_deadline(self.controller.retry_gains(), now);
+        }
+        (earliest(next, *next_gain_retry), changed)
     }
 
     /// Hands a virtual mic worker reply to the audio, which starts the mic
@@ -1095,6 +1106,9 @@ struct App {
     painter: Option<WindowPainter>,
     /// When the mic status line is refreshed next; `None` with the mic off.
     next_mic_poll: Option<Instant>,
+    /// When a rejected master or mic gain is sent again; `None` with nothing
+    /// pending.
+    next_gain_retry: Option<Instant>,
     /// When egui wants its next frame.
     repaint_at: Option<Instant>,
     /// The single-instance lock and listener; taken on quit.
@@ -1452,7 +1466,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.redraw();
         }
         let now = Instant::now();
-        let (mic, changed) = self.shell.poll(&mut self.next_mic_poll, now);
+        let (mic, changed) =
+            self.shell
+                .poll(&mut self.next_mic_poll, &mut self.next_gain_retry, now);
         let (install, install_changed) = self.shell.tick_install(now);
         let (mut next, presence_changed) = self.shell.poll_presence(mic, install, now);
         if changed || presence_changed || install_changed {
@@ -1634,6 +1650,20 @@ mod tests {
         let now = Instant::now();
         assert_eq!(gain_retry_deadline(false, now), None);
         assert_eq!(gain_retry_deadline(true, now), Some(now + GAIN_RETRY));
+    }
+
+    #[test]
+    fn a_gain_retry_runs_at_most_once_per_interval() {
+        let now = Instant::now();
+        // Nothing scheduled: a fresh refusal is retried at once.
+        assert!(gain_retry_due(None, now));
+        // Scheduled: every wake before the deadline skips the retry.
+        let scheduled = gain_retry_deadline(true, now);
+        assert!(!gain_retry_due(scheduled, now));
+        assert!(!gain_retry_due(scheduled, now + GAIN_RETRY / 2));
+        // Due at the deadline and after it.
+        assert!(gain_retry_due(scheduled, now + GAIN_RETRY));
+        assert!(gain_retry_due(scheduled, now + GAIN_RETRY * 3));
     }
 
     #[test]

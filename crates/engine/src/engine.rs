@@ -334,6 +334,9 @@ impl Drop for Silencer {
 struct MicPath {
     settings: MicSettings,
     shared: Arc<MixerShared>,
+    /// A gains-only change found the command queue full: `settings` still
+    /// holds the old gains, and the next [`Engine::set_mic`] retries.
+    gains_pending: bool,
     // Declared before the handles, so dropping the path silences it before
     // their `Drop` stops the supervisors.
     silencer: Silencer,
@@ -496,13 +499,18 @@ impl Engine {
         if let Some(mic) = self.mic.as_mut()
             && mic.settings.same_streams(&settings)
         {
-            if mic.settings != settings {
-                if push(&mic.shared, settings.path_gains()) {
-                    mic.settings = settings;
-                } else {
-                    // The old settings stay, so the next call retries.
+            if mic.settings == settings {
+                // Back to the gains the path already has: nothing to retry.
+                mic.gains_pending = false;
+            } else if push(&mic.shared, settings.path_gains()) {
+                mic.settings = settings;
+                mic.gains_pending = false;
+            } else {
+                // The old settings stay, so the next call retries.
+                if !mic.gains_pending {
                     warn!("mic command queue is full; mic gains not applied");
                 }
+                mic.gains_pending = true;
             }
             return Ok(());
         }
@@ -589,6 +597,7 @@ impl Engine {
         };
         Ok(MicPath {
             settings,
+            gains_pending: false,
             silencer: Silencer {
                 shared: Arc::clone(&shared),
                 passthrough,
@@ -697,6 +706,14 @@ impl Engine {
         self.mic
             .as_ref()
             .map_or(monitor, |mic| monitor.max(mic.shared.output_latency()))
+    }
+
+    /// Whether the last gains-only [`Engine::set_mic`] found the mic path's
+    /// command queue full, so its gains are not applied yet: the caller
+    /// calls `set_mic` again with the same settings until this is false. A
+    /// successful push, a new start or a stop clears it.
+    pub fn mic_gains_pending(&self) -> bool {
+        self.mic.as_ref().is_some_and(|mic| mic.gains_pending)
     }
 
     /// Whether every mic path stopped so far has ended: false while a mic
@@ -1475,6 +1492,36 @@ mod tests {
     }
 
     #[test]
+    fn pending_mic_gains_are_cleared_by_a_revert_a_stop_and_a_new_start() {
+        let (mut engine, backends) = mic_rig();
+        mic_on(&mut engine, &backends, mic_settings());
+        let quieter = MicSettings {
+            sound_gain: 0.5,
+            ..mic_settings()
+        };
+        let fill = |engine: &Engine| {
+            let mic = engine.mic.as_ref().unwrap();
+            while mic.shared.push(Command::StopAll).is_ok() {}
+        };
+
+        // Back to the gains the path already has: nothing left to apply.
+        fill(&engine);
+        engine.set_mic(Some(quieter.clone())).unwrap();
+        assert!(engine.mic_gains_pending());
+        engine.set_mic(Some(mic_settings())).unwrap();
+        assert!(!engine.mic_gains_pending());
+
+        // A stop clears it, and so does the next start.
+        engine.set_mic(Some(quieter.clone())).unwrap();
+        assert!(engine.mic_gains_pending());
+        engine.set_mic(None).unwrap();
+        assert!(!engine.mic_gains_pending());
+        engine.set_mic(Some(quieter)).unwrap();
+        assert!(!engine.mic_gains_pending());
+        engine.shutdown();
+    }
+
+    #[test]
     fn a_gain_change_dropped_by_a_full_queue_is_retried() {
         let (mut engine, backends) = mic_rig();
         mic_on(&mut engine, &backends, mic_settings());
@@ -1488,14 +1535,18 @@ mod tests {
             let mic = engine.mic.as_ref().unwrap();
             while mic.shared.push(Command::StopAll).is_ok() {}
         }
+        assert!(!engine.mic_gains_pending());
         engine.set_mic(Some(quieter.clone())).unwrap();
+        assert!(engine.mic_gains_pending());
         // Drain the queue: the gains did not make it in.
         for _ in 0..4 {
             render(&mixer);
         }
         assert_eq!(mixer.lock().unwrap().path_gains(), (1.0, 1.0));
+        assert!(engine.mic_gains_pending());
 
         engine.set_mic(Some(quieter)).unwrap();
+        assert!(!engine.mic_gains_pending());
         render(&mixer);
         assert_eq!(mixer.lock().unwrap().path_gains(), (0.5, 1.0));
         assert_eq!(backends.mic_sink.builds().len(), 1);
