@@ -14,6 +14,7 @@
 //! data folder), `create_new` is `CREATE_NEW`, and `share_mode` and
 //! `custom_flags` go to `CreateFileW` as they are.
 
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -22,7 +23,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
@@ -142,6 +143,7 @@ impl InstallerOs for WindowsInstaller {
         exe: &Path,
         args: &str,
         dir: &Path,
+        owner: Option<isize>,
     ) -> Result<Box<dyn RunningInstaller>, LaunchError> {
         let other = |err: anyhow::Error| LaunchError::Other(format!("{err:#}"));
         let file = wide_path(exe).map_err(other)?;
@@ -154,6 +156,8 @@ impl InstallerOs for WindowsInstaller {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            // The main window owns the prompt; null (no owner) without one.
+            hwnd: HWND(owner.map_or(std::ptr::null_mut(), |hwnd| hwnd as *mut c_void)),
             lpVerb: w!("runas"),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(parameters.as_ptr()),

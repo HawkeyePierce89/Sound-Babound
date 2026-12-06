@@ -1273,7 +1273,8 @@ mod tests {
     use crate::controller::{ConfigState, Revision};
     use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
     use crate::hotkeys;
-    use crate::install::flow::{InstallState, OfferNote};
+    use crate::install::flow::{InstallFlow, InstallState, OfferNote, SETUP_SLOW_AFTER};
+    use crate::install::runner::{InstallEvent, Step};
     use crate::presence::MIC_ON_REFUSAL;
     use crate::sound_list::ListChange;
     use crate::window::audition::RunningAudition;
@@ -1349,8 +1350,11 @@ mod tests {
         presence: Presence,
         /// The mic status the view reads.
         status: MicStatus,
-        /// The install the view reads.
+        /// The install the view reads, unless `flow` is set.
         install: InstallView,
+        /// A fake-clock install flow whose view the view reads instead of
+        /// `install`.
+        flow: Option<InstallFlow>,
         /// How many times the view started an install.
         installs: usize,
         /// The post-install note the view reads; `dismiss_note` clears it.
@@ -1382,6 +1386,7 @@ mod tests {
                 presence: Presence::Present,
                 status: MicStatus::Off,
                 install: InstallView::default(),
+                flow: None,
                 installs: 0,
                 note: None,
                 dismissals: 0,
@@ -1463,7 +1468,10 @@ mod tests {
         }
 
         fn install_state(&self) -> InstallView {
-            self.install.clone()
+            match &self.flow {
+                Some(flow) => flow.view(),
+                None => self.install.clone(),
+            }
         }
 
         fn start_install(&mut self) {
@@ -2113,6 +2121,9 @@ mod tests {
             INSTALL_BUTTON,
             DOWNLOAD_LINK_TEXT,
             NOTE_TEXT,
+            device_block::RESTART_NEEDED,
+            device_block::SETUP_SLOW,
+            device_block::ALREADY_RUNNING,
         ];
         let mut strings: Vec<(String, FontFamily)> = proportional
             .iter()
@@ -2163,12 +2174,22 @@ mod tests {
                 note: OfferNote::Failed("VB-CABLE setup exited with code 1".to_owned()),
             },
             InstallState::Offer {
+                note: OfferNote::Exited(1),
+            },
+            InstallState::Offer {
                 note: OfferNote::AlreadyRunning,
             },
             InstallState::Preparing,
             InstallState::AwaitingApproval,
-            InstallState::Installing,
+            InstallState::Installing {
+                slow_at: Instant::now(),
+            },
+            InstallState::SetupSlow,
             InstallState::WaitingForDevice {
+                until: Instant::now(),
+            },
+            InstallState::Exited {
+                code: 1,
                 until: Instant::now(),
             },
             InstallState::Installed { enable: None },
@@ -2420,7 +2441,9 @@ mod tests {
     #[test]
     fn the_install_button_is_disabled_while_an_attempt_runs() {
         let install = InstallView {
-            state: InstallState::Installing,
+            state: InstallState::Installing {
+                slow_at: Instant::now(),
+            },
             running: true,
         };
         let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
@@ -2436,7 +2459,9 @@ mod tests {
     #[test]
     fn hiding_and_reopening_during_an_install_shows_its_state() {
         let install = InstallView {
-            state: InstallState::Installing,
+            state: InstallState::Installing {
+                slow_at: Instant::now(),
+            },
             running: true,
         };
         let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
@@ -2470,6 +2495,186 @@ mod tests {
             Some(false)
         );
         assert_eq!(host.installs, 0);
+    }
+
+    #[test]
+    fn the_restart_text_shows_with_the_vendor_link() {
+        let install = InstallView {
+            state: InstallState::RestartNeeded,
+            running: false,
+        };
+        let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
+        // In the same frame: the restart text, the vendor link and an
+        // enabled button.
+        assert_eq!(view.last_install_lines, [device_block::RESTART_NEEDED]);
+        assert_eq!(view.last_block_links.len(), 1);
+        let (url, rect) = view.last_block_links[0];
+        assert_eq!(url, VB_CABLE_URL);
+        assert_eq!(
+            view.last_install_button.map(|(_, enabled)| enabled),
+            Some(true)
+        );
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.urls, [VB_CABLE_URL]);
+        assert_eq!(host.installs, 0);
+        assert!(host.edits.is_empty());
+    }
+
+    #[test]
+    fn the_busy_text_is_drawn() {
+        let install = InstallView {
+            state: InstallState::Offer {
+                note: OfferNote::AlreadyRunning,
+            },
+            running: false,
+        };
+        let (_ctx, view, _host) = install_view(install, Presence::Absent);
+        assert!(view.last_block.is_some());
+        assert_eq!(view.last_install_lines, [device_block::ALREADY_RUNNING]);
+        assert_eq!(
+            view.last_install_button.map(|(_, enabled)| enabled),
+            Some(true)
+        );
+    }
+
+    /// The default config's view over a fresh fake-clock install flow that
+    /// started an attempt for the default target, the device absent.
+    fn flow_view() -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.presence = Presence::Absent;
+        let mut flow = InstallFlow::new();
+        assert!(
+            flow.start(config::MicConfig::default().target(), false)
+                .is_some()
+        );
+        host.flow = Some(flow);
+        let view = view(&host);
+        (ctx, view, host)
+    }
+
+    fn flow_of(host: &mut FakeHost) -> &mut InstallFlow {
+        host.flow.as_mut().expect("a flow")
+    }
+
+    /// Two frames, so the panels are laid out.
+    fn redraw(ctx: &egui::Context, view: &mut WindowView<FakeSpawner>, host: &mut FakeHost) {
+        frame(ctx, view, host, Vec::new());
+        frame(ctx, view, host, Vec::new());
+    }
+
+    /// The window's hide steps, then a reopen (two frames).
+    fn hide_and_reopen(
+        ctx: &egui::Context,
+        view: &mut WindowView<FakeSpawner>,
+        host: &mut FakeHost,
+    ) {
+        view.stop_audition();
+        assert!(!view.end_capture(CaptureEnd::Cancel));
+        view.drop_drafts();
+        view.forget_async_tags();
+        redraw(ctx, view, host);
+    }
+
+    fn button_enabled(view: &WindowView<FakeSpawner>) -> Option<bool> {
+        view.last_install_button.map(|(_, enabled)| enabled)
+    }
+
+    #[test]
+    fn the_slow_setup_warning_shows_survives_a_hide_and_clears_on_the_exit() {
+        for code in [0, 2] {
+            let (ctx, mut view, mut host) = flow_view();
+            let t0 = Instant::now();
+            flow_of(&mut host).event(
+                InstallEvent {
+                    attempt: 1,
+                    step: Step::Installing,
+                },
+                t0,
+            );
+            let slow_at = t0 + SETUP_SLOW_AFTER;
+
+            assert!(!flow_of(&mut host).tick(slow_at - Duration::from_nanos(1)));
+            redraw(&ctx, &mut view, &mut host);
+            assert_eq!(view.last_install_lines, [device_block::INSTALLING]);
+            assert_eq!(button_enabled(&view), Some(false));
+
+            assert!(flow_of(&mut host).tick(slow_at));
+            redraw(&ctx, &mut view, &mut host);
+            assert_eq!(view.last_install_lines, [device_block::SETUP_SLOW]);
+            assert_eq!(button_enabled(&view), Some(false));
+
+            // Hiding cancels nothing; the reopened window still warns.
+            hide_and_reopen(&ctx, &mut view, &mut host);
+            assert_eq!(view.last_install_lines, [device_block::SETUP_SLOW]);
+            assert_eq!(button_enabled(&view), Some(false));
+            assert_eq!(host.installs, 0);
+
+            // The setup's exit replaces the warning.
+            let exited = slow_at + Duration::from_secs(60);
+            flow_of(&mut host).event(
+                InstallEvent {
+                    attempt: 1,
+                    step: Step::Exited(code),
+                },
+                exited,
+            );
+            redraw(&ctx, &mut view, &mut host);
+            let expected: Vec<String> = device_block::install_lines(&flow_of(&mut host).view())
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect();
+            assert!(!expected.is_empty(), "{code}");
+            assert_eq!(view.last_install_lines, expected, "{code}");
+            assert!(
+                !view
+                    .last_install_lines
+                    .iter()
+                    .any(|line| line == device_block::SETUP_SLOW),
+                "{code}"
+            );
+            if code == 0 {
+                assert_eq!(view.last_install_lines, [device_block::FINISHING]);
+            } else {
+                assert_eq!(
+                    view.last_install_lines,
+                    ["The installation failed: VB-CABLE setup exited with code 2"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_and_reopening_while_preparing_keeps_the_attempt() {
+        let (ctx, mut view, mut host) = flow_view();
+        redraw(&ctx, &mut view, &mut host);
+        assert_eq!(view.last_install_lines, [device_block::PREPARING]);
+        assert_eq!(button_enabled(&view), Some(false));
+
+        hide_and_reopen(&ctx, &mut view, &mut host);
+        assert_eq!(view.last_install_lines, [device_block::PREPARING]);
+        assert_eq!(button_enabled(&view), Some(false));
+        assert!(flow_of(&mut host).attempt_running());
+        assert_eq!(host.installs, 0);
+
+        // The same attempt goes on.
+        flow_of(&mut host).event(
+            InstallEvent {
+                attempt: 1,
+                step: Step::AwaitingApproval,
+            },
+            Instant::now(),
+        );
+        redraw(&ctx, &mut view, &mut host);
+        assert_eq!(
+            view.last_install_lines,
+            [
+                device_block::AWAITING_APPROVAL,
+                device_block::DEVICE_SOFTWARE_NOTE
+            ]
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ pub use windows::{
     virtual_mic_hint, virtual_mic_not_found,
 };
 #[cfg(target_os = "windows")]
-pub use windows::{one_click_install_supported, virtual_device_setup};
+pub use windows::{one_click_install_supported, virtual_device_setup, window_owner};
 #[cfg(target_os = "windows")]
 pub use windows_installer::installer_os;
 
@@ -84,6 +84,13 @@ pub fn one_click_install_supported() -> bool {
 /// OS calls elsewhere.
 #[cfg(not(target_os = "windows"))]
 pub fn installer_os() -> Option<Box<dyn crate::install::InstallerOs>> {
+    None
+}
+
+/// Only Windows parents the elevation prompt to a window, so there is no
+/// owner elsewhere.
+#[cfg(not(target_os = "windows"))]
+pub fn window_owner(_window: &winit::window::Window) -> Option<isize> {
     None
 }
 

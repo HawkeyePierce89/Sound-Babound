@@ -449,10 +449,17 @@ fn null_and_foreign_driver_pointers_are_bad_objects() {
                 (t.GetZeroTimeStamp)(bad, DEVICE_OBJECT_ID, 0, &mut s, &mut h, &mut seed),
                 kAudioHardwareBadObjectError
             );
-            let mut out = ptr::null_mut();
+            // `QueryInterface` speaks COM: `E_POINTER`, and `out` cleared.
+            let mut out: *mut c_void = f.unknown();
             assert_eq!(
                 (t.QueryInterface)(bad.cast(), uuid_from_bytes(IUNKNOWN_UUID), &mut out),
-                kAudioHardwareBadObjectError
+                E_POINTER
+            );
+            assert!(out.is_null());
+            // A null `out` with a bad driver too.
+            assert_eq!(
+                (t.QueryInterface)(bad.cast(), uuid_from_bytes(IUNKNOWN_UUID), ptr::null_mut()),
+                E_POINTER
             );
         }
     }
@@ -915,7 +922,8 @@ fn write_mix_and_read_input_round_trip_through_do_io() {
     assert_eq!(later[..512], written[512..]);
     assert!(later[512..].iter().all(|&s| s == 0.0));
 
-    // A cycle longer than the ring is clamped to it, on both sides.
+    // A write longer than the ring is clamped to it: its first
+    // `MAX_IO_FRAMES` frames are kept.
     let max = MAX_IO_FRAMES;
     let mut long_mix: Vec<f32> = (0..2 * (max + 16)).map(|i| i as f32).collect();
     let long_written = long_mix.clone();
@@ -928,7 +936,20 @@ fn write_mix_and_read_input_round_trip_through_do_io() {
         ),
         0
     );
-    let mut long_input = vec![7.0f32; 2 * (max + 16)];
+    // A read of exactly `MAX_IO_FRAMES` is answered with the written frames.
+    let mut full_input = vec![7.0f32; 2 * max];
+    assert_eq!(
+        f.do_io(
+            INPUT_STREAM_OBJECT_ID,
+            AudioServerPlugInIOOperation::ReadInput,
+            1_000_000.0,
+            &mut full_input
+        ),
+        0
+    );
+    assert_eq!(full_input[..], long_written[..2 * max]);
+    // One frame more is refused, and the buffer is left as it was.
+    let mut long_input = vec![7.0f32; 2 * (max + 1)];
     assert_eq!(
         f.do_io(
             INPUT_STREAM_OBJECT_ID,
@@ -936,10 +957,9 @@ fn write_mix_and_read_input_round_trip_through_do_io() {
             1_000_000.0,
             &mut long_input
         ),
-        0
+        kAudioHardwareIllegalOperationError
     );
-    assert_eq!(long_input[..2 * max], long_written[..2 * max]);
-    assert!(long_input[2 * max..].iter().all(|&s| s == 7.0));
+    assert!(long_input.iter().all(|&s| s == 7.0));
 
     // An unaligned buffer is refused.
     let mut floats = [0.0f32; 9];
@@ -1186,9 +1206,10 @@ fn a_panic_in_any_entry_point_returns_its_failure_value() {
         let mut interface: *mut c_void = f.unknown();
         assert_eq!(
             (t.QueryInterface)(f.unknown(), uuid_from_bytes(IUNKNOWN_UUID), &mut interface),
-            failed
+            E_UNEXPECTED,
+            "a COM code, not an OSStatus"
         );
-        assert!(interface.is_null());
+        assert!(interface.is_null(), "a pre-filled out is cleared");
         assert_eq!((t.AddRef)(f.unknown()), 1, "the unchanged count");
         assert_eq!((t.Release)(f.unknown()), 1, "the unchanged count");
         assert_eq!((t.Initialize)(f.r(), host.host_ref()), failed);

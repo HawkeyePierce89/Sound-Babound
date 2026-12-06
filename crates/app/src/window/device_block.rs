@@ -59,14 +59,24 @@ pub const INSTALLING: &str = "Installing VB-CABLE…";
 /// The setup exited; Windows has not added the device yet.
 pub const FINISHING: &str = "Finishing: waiting for Windows to add the VB-CABLE device…";
 
-/// The device did not show up after the setup.
-pub const RESTART_NEEDED: &str = "VB-CABLE is installed, but Windows needs a restart before \
-                                  the device shows up. Restart Windows, then turn \"Mic to \
-                                  call\" on.";
+/// The setup exited with 0, but the device did not show up in time. It
+/// never says "installed": only the note does, once the device is seen.
+/// The block's vendor link line stays above it.
+pub const RESTART_NEEDED: &str = "Setup finished, but Sound-Babound hasn't detected VB-CABLE. \
+                                  Restart Windows. If the device is still missing, use the \
+                                  VB-Audio download page.";
 
-/// Another install runs, or an earlier attempt's setup still does.
-pub const ALREADY_RUNNING: &str =
-    "An installation is already running. Wait for it to finish, then try again.";
+/// The setup has been running for [`SETUP_SLOW_AFTER`] without exiting.
+///
+/// [`SETUP_SLOW_AFTER`]: crate::install::flow::SETUP_SLOW_AFTER
+pub const SETUP_SLOW: &str =
+    "Setup is taking unusually long. It is still running; wait for it to finish.";
+
+/// Another install runs, an earlier attempt's setup still does, or another
+/// user holds the machine-wide installation guard (which reads as busy).
+pub const ALREADY_RUNNING: &str = "An installation is already running, or another user may \
+                                   hold the installation guard. Wait for it to finish, then \
+                                   try again.";
 
 /// The post-install note.
 pub const NOTE_TEXT: &str =
@@ -125,13 +135,21 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
             problem: true,
         }],
         InstallState::Offer {
+            note: OfferNote::Exited(code),
+        }
+        | InstallState::Exited { code, .. } => vec![StatusLine {
+            text: failed_text(&format!("VB-CABLE setup exited with code {code}")),
+            problem: true,
+        }],
+        InstallState::Offer {
             note: OfferNote::AlreadyRunning,
         } => vec![line(ALREADY_RUNNING)],
         InstallState::Preparing => vec![line(PREPARING)],
         InstallState::AwaitingApproval => {
             vec![line(AWAITING_APPROVAL), line(DEVICE_SOFTWARE_NOTE)]
         }
-        InstallState::Installing => vec![line(INSTALLING)],
+        InstallState::Installing { .. } => vec![line(INSTALLING)],
+        InstallState::SetupSlow => vec![line(SETUP_SLOW)],
         InstallState::WaitingForDevice { .. } => vec![line(FINISHING)],
         InstallState::RestartNeeded => vec![line(RESTART_NEEDED)],
     };
@@ -166,8 +184,8 @@ pub enum InstallActivity {
     /// No install is running or waiting for a restart.
     #[default]
     Idle,
-    /// An install is running (preparing, waiting for approval, installing
-    /// or waiting for the device).
+    /// An install is running (preparing, waiting for approval, installing,
+    /// or waiting for the device after the setup exited).
     Running,
     /// The install finished, but the device needs a restart of Windows.
     RestartNeeded,
@@ -179,8 +197,10 @@ pub fn activity(state: &InstallState) -> InstallActivity {
         InstallState::Offer { .. } | InstallState::Installed { .. } => InstallActivity::Idle,
         InstallState::Preparing
         | InstallState::AwaitingApproval
-        | InstallState::Installing
-        | InstallState::WaitingForDevice { .. } => InstallActivity::Running,
+        | InstallState::Installing { .. }
+        | InstallState::SetupSlow
+        | InstallState::WaitingForDevice { .. }
+        | InstallState::Exited { .. } => InstallActivity::Running,
         InstallState::RestartNeeded => InstallActivity::RestartNeeded,
     }
 }
@@ -522,13 +542,19 @@ mod tests {
     #[test]
     fn every_install_state_has_its_lines() {
         let until = std::time::Instant::now();
-        let cases: [(InstallState, &[&str]); 6] = [
+        let cases: [(InstallState, &[&str]); 7] = [
             (InstallState::Preparing, &[PREPARING]),
             (
                 InstallState::AwaitingApproval,
                 &[AWAITING_APPROVAL, DEVICE_SOFTWARE_NOTE],
             ),
-            (InstallState::Installing, &[INSTALLING]),
+            (
+                InstallState::Installing {
+                    slow_at: std::time::Instant::now(),
+                },
+                &[INSTALLING],
+            ),
+            (InstallState::SetupSlow, &[SETUP_SLOW]),
             (InstallState::WaitingForDevice { until }, &[FINISHING]),
             (InstallState::RestartNeeded, &[RESTART_NEEDED]),
             (
@@ -572,8 +598,105 @@ mod tests {
     }
 
     #[test]
+    fn a_non_zero_exit_shows_its_code_as_a_problem() {
+        let until = std::time::Instant::now();
+        for (state, running) in [
+            (InstallState::Exited { code: 3, until }, true),
+            (
+                InstallState::Offer {
+                    note: OfferNote::Exited(3),
+                },
+                false,
+            ),
+        ] {
+            let lines = install_lines(&view_of(state.clone(), running));
+            assert_eq!(
+                lines.lines,
+                [StatusLine {
+                    text: "The installation failed: VB-CABLE setup exited with code 3".to_owned(),
+                    problem: true,
+                }],
+                "{state:?}"
+            );
+            assert_eq!(lines.button_enabled, !running, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_slow_setup_warning_says_it_still_runs() {
+        let lines = install_lines(&view_of(InstallState::SetupSlow, true));
+        assert_eq!(
+            lines.lines,
+            [StatusLine {
+                text: "Setup is taking unusually long. It is still running; wait for it to \
+                       finish."
+                    .to_owned(),
+                problem: false,
+            }]
+        );
+        assert!(!lines.button_enabled);
+    }
+
+    /// The restart text never claims the install: "installed" is only the
+    /// note's, once the device is seen.
+    #[test]
+    fn the_restart_text_points_to_a_restart_and_the_vendor_page() {
+        let lines = install_lines(&view_of(InstallState::RestartNeeded, false));
+        assert_eq!(
+            texts(&lines),
+            [
+                "Setup finished, but Sound-Babound hasn't detected VB-CABLE. Restart Windows. If \
+              the device is still missing, use the VB-Audio download page."
+            ]
+        );
+        assert!(!RESTART_NEEDED.to_lowercase().contains("installed"));
+        assert!(lines.button_enabled);
+        // The block above it keeps the vendor link.
+        let view = block(
+            &default_target(),
+            Presence::Absent,
+            DeviceSetup::VbCable,
+            Offer::Button,
+            activity(&InstallState::RestartNeeded),
+        )
+        .expect("shown");
+        assert!(view.lines().contains(&Line::TextWithLink {
+            text: VB_CABLE_TEXT,
+            link: VB_CABLE_LINK_TEXT,
+            url: VB_CABLE_URL,
+        }));
+    }
+
+    #[test]
+    fn the_busy_text_names_another_user_s_guard() {
+        let lines = install_lines(&view_of(
+            InstallState::Offer {
+                note: OfferNote::AlreadyRunning,
+            },
+            false,
+        ));
+        assert_eq!(
+            texts(&lines),
+            [
+                "An installation is already running, or another user may hold the installation \
+              guard. Wait for it to finish, then try again."
+            ]
+        );
+        assert!(lines.lines.iter().all(|line| !line.problem));
+        assert!(lines.button_enabled);
+    }
+
+    #[test]
     fn the_button_is_disabled_while_an_attempt_runs() {
-        assert!(!install_lines(&view_of(InstallState::Installing, true)).button_enabled);
+        assert!(
+            !install_lines(&view_of(
+                InstallState::Installing {
+                    slow_at: std::time::Instant::now(),
+                },
+                true
+            ))
+            .button_enabled
+        );
         assert!(install_lines(&view_of(InstallState::RestartNeeded, false)).button_enabled);
     }
 
@@ -583,8 +706,12 @@ mod tests {
         for state in [
             InstallState::Preparing,
             InstallState::AwaitingApproval,
-            InstallState::Installing,
+            InstallState::Installing {
+                slow_at: std::time::Instant::now(),
+            },
+            InstallState::SetupSlow,
             InstallState::WaitingForDevice { until },
+            InstallState::Exited { code: 1, until },
         ] {
             assert_eq!(activity(&state), InstallActivity::Running, "{state:?}");
         }
@@ -598,6 +725,12 @@ mod tests {
             },
             InstallState::Offer {
                 note: OfferNote::Failed("x".to_owned()),
+            },
+            InstallState::Offer {
+                note: OfferNote::Exited(1),
+            },
+            InstallState::Offer {
+                note: OfferNote::AlreadyRunning,
             },
             InstallState::Installed { enable: None },
         ] {

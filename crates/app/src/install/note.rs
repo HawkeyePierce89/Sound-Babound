@@ -1,12 +1,17 @@
 //! The post-install note, persisted.
 //!
-//! Once an install from the window found its device, or its setup exited
-//! cleanly but the device needs a restart of Windows, the window says how to
-//! use it ("choose CABLE Output as the microphone") while the device is
-//! there, until the user dismisses it. The state lives in the small `ui-state.toml` next to the config
-//! (`paths::ui_state_file()`), so the note survives a restart (Windows may
-//! need one to finish the install) and a dismissal is remembered. A device
-//! that was there before any install from the window shows no note.
+//! After an install from the window, the window says how to use the device
+//! ("choose CABLE Output as the microphone") while it is there, until the
+//! user dismisses it. The install flow arms the note at most once per
+//! attempt: as soon as the setup exits with 0 (before the device wait, so a
+//! restart of Windows right after the setup cannot lose it), or when the
+//! device is found after a non-zero exit (already there at the exit, or
+//! showing up within the exit's observation window). A wait or window that
+//! runs out arms nothing more. The state lives in the small `ui-state.toml`
+//! next to the config (`paths::ui_state_file()`), so the note survives a
+//! restart (Windows may need one to finish the install) and a dismissal is
+//! remembered. A device that was there before any install from the window
+//! shows no note.
 //!
 //! The note belongs to the platform's own virtual device: the window offers
 //! the install only for it (a pattern the config sets itself gets no
@@ -31,8 +36,8 @@ pub enum NoteState {
     /// No install from the window armed it.
     #[default]
     None,
-    /// An install found its device or needs a restart for it: the note
-    /// shows while the device is present.
+    /// An install's setup exited with 0, or a non-zero exit's device was
+    /// found: the note shows while the device is present.
     Pending,
     /// The user dismissed it.
     Dismissed,
@@ -101,8 +106,8 @@ impl NoteStore {
         self.state == NoteState::Pending && !target.explicit && presence == Presence::Present
     }
 
-    /// An install found its device, or needs a restart for it: the note
-    /// shows whenever the device is there from now on.
+    /// The install flow's [`Effect::ArmNote`](super::flow::Effect::ArmNote):
+    /// the note shows whenever the device is there from now on.
     pub fn arm(&mut self) -> Result<()> {
         self.set(NoteState::Pending)
     }
@@ -192,6 +197,52 @@ mod tests {
         let reloaded = NoteStore::load(Some(path));
         assert_eq!(reloaded.state(), NoteState::Pending);
         assert!(reloaded.shows(&platform_target(), Presence::Present));
+    }
+
+    #[test]
+    fn a_zero_exit_arms_a_note_that_survives_a_restart() {
+        use std::time::Instant;
+
+        use crate::install::flow::{DEVICE_WAIT, Effect, InstallFlow};
+        use crate::install::runner::{InstallEvent, Step};
+
+        let tmp = TempDir::new("note-zero-exit");
+        let (path, mut store) = store_in(&tmp);
+        let now = Instant::now();
+        let mut flow = InstallFlow::new();
+        flow.config_changed(platform_target(), false);
+        flow.presence(Presence::Absent, now);
+        let Some(Effect::Run(attempt)) = flow.start(platform_target(), false) else {
+            panic!("the install did not start");
+        };
+        for step in [Step::AwaitingApproval, Step::Installing] {
+            assert!(flow.event(InstallEvent { attempt, step }, now).is_empty());
+        }
+        let effects = flow.event(
+            InstallEvent {
+                attempt,
+                step: Step::Exited(0),
+            },
+            now,
+        );
+        assert_eq!(effects, [Effect::ArmNote]);
+        for effect in effects {
+            if effect == Effect::ArmNote {
+                store.arm().unwrap();
+            }
+        }
+        // Windows restarts before the device wait is over: the next run
+        // reads the note from the file.
+        assert_eq!(flow.next_due(), Some(now + DEVICE_WAIT));
+        let reloaded = NoteStore::load(Some(path));
+        assert_eq!(reloaded.state(), NoteState::Pending);
+        assert!(reloaded.shows(&platform_target(), Presence::Present));
+        assert!(!reloaded.shows(&platform_target(), Presence::Absent));
+        let own = DeviceTarget {
+            explicit: true,
+            ..platform_target()
+        };
+        assert!(!reloaded.shows(&own, Presence::Present));
     }
 
     #[test]

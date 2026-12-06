@@ -43,12 +43,21 @@ find "$dest" -type d -exec chmod 755 {} +
 find "$dest" -type f -exec chmod 644 {} +
 chmod 755 "$dest/Contents/MacOS/$DRIVER_EXECUTABLE"
 
-restart_audio_server
-
-echo "Waiting up to ${DEVICE_WAIT_SECONDS} s for \"Sound-Babound Mic\" to appear…"
-if ! wait_for_device present "$tool"; then
-    die "the device did not appear within ${DEVICE_WAIT_SECONDS} s; check Console.app for coreaudiod messages about $DRIVER_BUNDLE"
-fi
+status=0
+echo "Waiting up to ${DEVICE_WAIT_SECONDS} s for the audio server to restart and \"Sound-Babound Mic\" to appear…"
+restart_and_confirm present "$tool" || status=$?
+case "$status" in
+"$RESTART_CONFIRMED") ;;
+"$RESTART_REPLACEMENT_UNCONFIRMED")
+    die "the driver files were already copied to $dest, but the restart of the audio server is not confirmed: no new coreaudiod process was seen replacing the old one within ${DEVICE_WAIT_SECONDS} s. $RESTART_ADVICE"
+    ;;
+"$RESTART_UID_UNCONFIRMED")
+    die "the driver files were already copied to $dest and the audio server restarted, but \"Sound-Babound Mic\" was not confirmed: it was not listed, or the listing failed, within ${DEVICE_WAIT_SECONDS} s; check Console.app for coreaudiod messages about $DRIVER_BUNDLE. $RESTART_ADVICE"
+    ;;
+*)
+    die "the driver files were already copied to $dest, but the audio server was not restarted: both restart commands (killall coreaudiod and launchctl kickstart) failed. $RESTART_ADVICE"
+    ;;
+esac
 
 echo "Installed: \"Sound-Babound Mic\" is available."
 echo "Apps that were already running may need a restart to see the device."

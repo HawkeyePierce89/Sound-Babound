@@ -9,17 +9,19 @@
 //! after checking that the pointer is not null and that its first word is the
 //! address of [`DRIVER_TABLE`]: a null or foreign pointer gives
 //! `kAudioHardwareBadObjectError` (false for `HasProperty`, 0 for `AddRef` and
-//! `Release`). Production has one driver in a `OnceLock`, over the mach clock;
-//! tests build and leak their own, over a fake clock, so they never share
-//! state.
+//! `Release`, `E_POINTER` for `QueryInterface`, which returns COM codes and
+//! clears its out-pointer on every failure). Production has one driver in a
+//! `OnceLock`, over the mach clock; tests build and leak their own, over a
+//! fake clock, so they never share state.
 //!
 //! # Panics
 //!
 //! Every entry point runs its body inside `catch_unwind` and returns its
 //! signature's failure value on a panic: `kAudioHardwareUnspecifiedError` for
-//! a status, false for `HasProperty`, null for the factory and the unchanged
-//! count for `AddRef` and `Release`. Unwinding stays enabled (no
-//! `panic = "abort"`), so a panic never crosses the C boundary. The realtime
+//! a status, `E_UNEXPECTED` for `QueryInterface`, false for `HasProperty`,
+//! null for the factory and the unchanged count for `AddRef` and `Release`.
+//! Unwinding stays enabled (no `panic = "abort"`), so a panic never crosses
+//! the C boundary. The realtime
 //! bodies (`do_io_inner`, the zero timestamp, Begin, End and WillDo) carry
 //! `no_panic` and have no panic path at all; the clock is read before the
 //! timestamp's body, so that body makes no dynamic call.
@@ -52,7 +54,7 @@ use objc2_core_foundation::{
 use crate::Status;
 use crate::abi::{
     ClientInfo, DRIVER_INTERFACE_UUID, DriverInterface, DriverRef, E_NOINTERFACE, E_POINTER,
-    HResult, HostRef, IOCycleInfo, IUNKNOWN_UUID, PLUGIN_TYPE_UUID, S_OK, uuid_bytes,
+    E_UNEXPECTED, HResult, HostRef, IOCycleInfo, IUNKNOWN_UUID, PLUGIN_TYPE_UUID, S_OK, uuid_bytes,
     uuid_from_bytes,
 };
 use crate::clock::{HostClock, MachClock};
@@ -255,10 +257,12 @@ unsafe extern "C" fn query_interface(
         // SAFETY: a non-null out-pointer is writable (COM's contract).
         unsafe { write(out, ptr::null_mut()) };
     }
-    status(|| {
+    // A COM call, so COM codes: `E_UNEXPECTED` for a panic, never an
+    // `OSStatus` (the `status` helper is for the HAL callbacks only).
+    let result = guarded(E_UNEXPECTED, || {
         // SAFETY: the HAL passes its driver reference.
         let Some(d) = (unsafe { lookup(driver) }) else {
-            return kAudioHardwareBadObjectError;
+            return E_POINTER;
         };
         d.fault_point();
         if out.is_null() {
@@ -273,7 +277,12 @@ unsafe extern "C" fn query_interface(
         } else {
             E_NOINTERFACE
         }
-    })
+    });
+    if result != S_OK && !out.is_null() {
+        // SAFETY: as above.
+        unsafe { write(out, ptr::null_mut()) };
+    }
+    result
 }
 
 unsafe extern "C" fn add_ref(driver: *mut c_void) -> u32 {
@@ -768,8 +777,11 @@ unsafe extern "C" fn do_io_operation(
 
 /// DoIOOperation's body: ReadInput on the input stream reads the ring at the
 /// cycle's input time, WriteMix on the output stream writes it at the output
-/// time, over `frames` interleaved stereo frames of the main buffer (at most
-/// [`MAX_IO_FRAMES`]). Other operations do nothing. Realtime: no lock, no
+/// time, over `frames` interleaved stereo frames of the main buffer. A read
+/// of more than [`MAX_IO_FRAMES`] is refused with
+/// `kAudioHardwareIllegalOperationError` and leaves the buffer untouched; a
+/// longer write keeps its first [`MAX_IO_FRAMES`]. Other operations do
+/// nothing. Realtime: no lock, no
 /// allocation, no panic path.
 ///
 /// # Safety
@@ -809,9 +821,14 @@ unsafe fn do_io_inner(
     }
     // SAFETY: checked non-null; readable, by the caller.
     let cycle = unsafe { cycle.read_unaligned() };
-    let frames = usize::try_from(frames)
-        .unwrap_or(MAX_IO_FRAMES)
-        .min(MAX_IO_FRAMES);
+    let frames = usize::try_from(frames).unwrap_or(usize::MAX);
+    // A read longer than the ring cannot be answered with the frames of its
+    // sample times, so it is refused, leaving the buffer as it was; a longer
+    // write keeps only what the ring holds.
+    if reading && frames > MAX_IO_FRAMES {
+        return kAudioHardwareIllegalOperationError;
+    }
+    let frames = frames.min(MAX_IO_FRAMES);
     let Some(samples) = frames.checked_mul(CHANNELS as usize) else {
         return kAudioHardwareIllegalOperationError;
     };

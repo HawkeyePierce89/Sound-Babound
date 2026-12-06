@@ -34,6 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::PCWSTR;
 
 use winit::event_loop::ActiveEventLoop;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::Window;
 
 use super::{DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::instance::{IO_TIMEOUT, Listener, Transport};
@@ -44,6 +46,15 @@ use crate::tray_menu::IconTray;
 /// The window lifecycle's platform.
 pub fn open_platform(_event_loop: &ActiveEventLoop) -> OpenPlatform {
     OpenPlatform::Windows
+}
+
+/// The window's `HWND`, which owns the elevation (UAC) prompt of the
+/// VB-CABLE install; `None` if winit gives no Win32 handle.
+pub fn window_owner(window: &Window) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
 }
 
 /// The tray lives on the main thread, whose message loop winit runs;

@@ -83,6 +83,7 @@ struct State {
     machine_busy: bool,
     launch: Launch,
     launches: Vec<(PathBuf, String, PathBuf)>,
+    owners: Vec<Option<isize>>,
     in_use: HashSet<PathBuf>,
     before_lock: Option<Hook>,
     locked_dirs: Vec<PathBuf>,
@@ -116,6 +117,7 @@ impl FakeOs {
                 machine_busy: false,
                 launch: Launch::Exits(0),
                 launches: Vec::new(),
+                owners: Vec::new(),
                 in_use: HashSet::new(),
                 before_lock: None,
                 locked_dirs: Vec::new(),
@@ -161,6 +163,11 @@ impl FakeOs {
         self.state().launches.clone()
     }
 
+    /// The window that owned each launch's prompt, in launch order.
+    pub fn launch_owners(&self) -> Vec<Option<isize>> {
+        self.state().owners.clone()
+    }
+
     /// Marks a directory as in use (or free again) for `remove_dir`.
     /// Makes the next attempt directory someone else's: it is created
     /// behind the code's back, so the code's own create fails.
@@ -196,6 +203,11 @@ impl FakeOs {
     /// The directories removed so far, in order.
     pub fn removed(&self) -> Vec<PathBuf> {
         self.state().removed.clone()
+    }
+
+    /// The paths of the directory locks and file handles still alive.
+    pub fn held(&self) -> Vec<PathBuf> {
+        self.state().held.clone()
     }
 }
 
@@ -307,11 +319,13 @@ impl InstallerOs for FakeOs {
         exe: &Path,
         args: &str,
         dir: &Path,
+        owner: Option<isize>,
     ) -> Result<Box<dyn RunningInstaller>, LaunchError> {
         let mut state = self.state();
         state
             .launches
             .push((exe.to_path_buf(), args.to_owned(), dir.to_path_buf()));
+        state.owners.push(owner);
         match std::mem::replace(&mut state.launch, Launch::Exits(0)) {
             Launch::Exits(code) => Ok(Box::new(Running(None, code))),
             Launch::WaitsFor(exit) => Ok(Box::new(Running(Some(exit), 0))),
@@ -361,17 +375,17 @@ mod tests {
         let (exe, dir) = (Path::new("setup.exe"), tmp.path());
         os.set_launch(Launch::Cancelled);
         assert!(matches!(
-            os.launch_elevated(exe, "-i", dir),
+            os.launch_elevated(exe, "-i", dir, None),
             Err(LaunchError::Cancelled)
         ));
         os.set_launch(Launch::Fails("no".to_owned()));
         assert!(matches!(
-            os.launch_elevated(exe, "-i", dir),
+            os.launch_elevated(exe, "-i", dir, None),
             Err(LaunchError::Other(reason)) if reason == "no"
         ));
         os.set_launch(Launch::Exits(3));
         assert_eq!(
-            os.launch_elevated(exe, "-i", dir)
+            os.launch_elevated(exe, "-i", dir, Some(42))
                 .ok()
                 .unwrap()
                 .wait()
@@ -380,10 +394,11 @@ mod tests {
         );
         let (send, recv) = std::sync::mpsc::channel();
         os.set_launch(Launch::WaitsFor(recv));
-        let running = os.launch_elevated(exe, "-i", dir).ok().unwrap();
+        let running = os.launch_elevated(exe, "-i", dir, None).ok().unwrap();
         send.send(5).unwrap();
         assert_eq!(running.wait().unwrap(), 5);
         assert_eq!(os.launches().len(), 4);
+        assert_eq!(os.launch_owners(), [None, None, Some(42), None]);
     }
 
     #[test]

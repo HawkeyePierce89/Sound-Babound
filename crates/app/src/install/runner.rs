@@ -3,7 +3,9 @@
 //! [`run_attempt`] runs [`attempt`] on a detached thread: take the machine
 //! lock, remove the directories earlier attempts left behind, extract the
 //! pack into a fresh private directory with a random name, lock and verify
-//! it, start the pinned setup program elevated, wait for it, then clean up.
+//! it, start the pinned setup program elevated (the prompt owned by the
+//! window the [`ElevationOwner`] names right then), wait for it, then clean
+//! up.
 //! Each step is reported as an [`InstallEvent`] for the pure
 //! [`InstallFlow`](super::flow::InstallFlow). Nothing is launched unless the
 //! extraction verified, and a failure before the launch always removes the
@@ -21,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::archive::{self, Limits};
 use super::pin::Pin;
-use super::{InstallerOs, LaunchError, RemoveOutcome};
+use super::{ElevationOwner, InstallerOs, LaunchError, RemoveOutcome};
 
 /// The attempt number [`cleanup_leftovers`] reports under; the flow numbers
 /// its attempts from 1.
@@ -76,6 +78,7 @@ pub fn run_attempt<P, F>(
     os: Box<dyn InstallerOs>,
     pack: P,
     pin: Pin,
+    owner: ElevationOwner,
     attempt_number: u64,
     send: F,
 ) -> std::io::Result<()>
@@ -85,7 +88,16 @@ where
 {
     std::thread::Builder::new()
         .name("vbcable-install".to_owned())
-        .spawn(move || attempt(os.as_ref(), pack.as_ref(), &pin, attempt_number, &send))
+        .spawn(move || {
+            attempt(
+                os.as_ref(),
+                pack.as_ref(),
+                &pin,
+                &owner,
+                attempt_number,
+                &send,
+            )
+        })
         .map(drop)
 }
 
@@ -127,11 +139,14 @@ pub fn cleanup(os: &dyn InstallerOs, send: &dyn Fn(InstallEvent)) {
 }
 
 /// One whole attempt, inline. Every attempt sends exactly one step that
-/// [ends](Step::ends_attempt) it, last.
+/// [ends](Step::ends_attempt) it, last. The prompt's owner is read from
+/// `owner` after [`Step::AwaitingApproval`] is reported, right before the
+/// launch: the window may have been hidden or recreated since the click.
 pub fn attempt(
     os: &dyn InstallerOs,
     pack: &[u8],
     pin: &Pin,
+    owner: &ElevationOwner,
     attempt: u64,
     send: &dyn Fn(InstallEvent),
 ) {
@@ -173,19 +188,20 @@ pub fn attempt(
     };
 
     report(Step::AwaitingApproval);
-    let running = match os.launch_elevated(&verified.setup, &pin.install_args, &dir) {
-        Ok(running) => running,
-        Err(error) => {
-            drop(verified);
-            remove_attempt_dir(os, &dir);
-            return report(match error {
-                LaunchError::Cancelled => Step::Cancelled,
-                LaunchError::Other(reason) => {
-                    Step::Failed(format!("cannot start the VB-CABLE setup: {reason}"))
-                }
-            });
-        }
-    };
+    let running =
+        match os.launch_elevated(&verified.setup, &pin.install_args, &dir, owner.current()) {
+            Ok(running) => running,
+            Err(error) => {
+                drop(verified);
+                remove_attempt_dir(os, &dir);
+                return report(match error {
+                    LaunchError::Cancelled => Step::Cancelled,
+                    LaunchError::Other(reason) => {
+                        Step::Failed(format!("cannot start the VB-CABLE setup: {reason}"))
+                    }
+                });
+            }
+        };
     report(Step::Installing);
     let exited = running.wait();
     if let Ok(code) = exited {
@@ -287,10 +303,17 @@ mod tests {
     /// Runs one attempt inline and gives its steps.
     fn steps(os: &FakeOs, pack: &[u8], number: u64) -> Vec<Step> {
         let events = Mutex::new(Vec::new());
-        attempt(os, pack, &test_pin(), number, &|e: InstallEvent| {
-            assert_eq!(e.attempt, number);
-            events.lock().unwrap().push(e.step);
-        });
+        attempt(
+            os,
+            pack,
+            &test_pin(),
+            &ElevationOwner::new(),
+            number,
+            &|e: InstallEvent| {
+                assert_eq!(e.attempt, number);
+                events.lock().unwrap().push(e.step);
+            },
+        );
         events.into_inner().unwrap()
     }
 
@@ -484,6 +507,105 @@ mod tests {
         assert!(!os.machine_locked());
     }
 
+    /// Runs one attempt inline with `owner` as the prompt's owner slot;
+    /// `on_step` runs as each step is reported (as the shell would react to
+    /// it), and the steps are given back.
+    fn steps_with_owner(os: &FakeOs, owner: &ElevationOwner, on_step: impl Fn(&Step)) -> Vec<Step> {
+        let events = Mutex::new(Vec::new());
+        attempt(
+            os,
+            &clean_pack(),
+            &test_pin(),
+            owner,
+            1,
+            &|e: InstallEvent| {
+                on_step(&e.step);
+                events.lock().unwrap().push(e.step);
+            },
+        );
+        events.into_inner().unwrap()
+    }
+
+    #[test]
+    fn the_prompt_owner_is_read_at_the_elevation_not_at_the_start() {
+        let tmp = TempDir::new("runner-owner");
+        let os = FakeOs::new(tmp.path());
+        // The window at the click.
+        let owner = ElevationOwner::new();
+        owner.set(Some(0x100));
+        // The window is recreated while the pack is verified: the slot
+        // holds the new one once the approval is awaited.
+        let shell_side = owner.clone();
+        let steps = steps_with_owner(&os, &owner, |step| {
+            if *step == Step::AwaitingApproval {
+                shell_side.set(Some(0x200));
+            }
+        });
+        assert_eq!(steps.last(), Some(&Step::Finished), "{steps:?}");
+        assert_eq!(os.launch_owners(), [Some(0x200)]);
+    }
+
+    #[test]
+    fn a_cleared_owner_slot_launches_without_an_owner() {
+        let tmp = TempDir::new("runner-owner-cleared");
+        let os = FakeOs::new(tmp.path());
+        // The window is hidden after the click, before the elevation.
+        let owner = ElevationOwner::new();
+        owner.set(Some(0x100));
+        let shell_side = owner.clone();
+        steps_with_owner(&os, &owner, |step| {
+            if *step == Step::AwaitingApproval {
+                shell_side.set(None);
+            }
+        });
+        // A slot never set (no window since the start) gives none either.
+        steps_with_owner(&os, &ElevationOwner::new(), |_| {});
+        assert_eq!(os.launch_owners(), [None, None]);
+    }
+
+    #[test]
+    fn a_dismissed_prompt_with_an_owner_returns_the_flow_to_the_plain_offer() {
+        use crate::config::DeviceTarget;
+        use crate::install::flow::{Effect, InstallFlow, InstallState, OfferNote};
+        use crate::presence::Presence;
+
+        let tmp = TempDir::new("runner-owner-cancel");
+        let os = FakeOs::new(tmp.path());
+        os.set_launch(Launch::Cancelled);
+        let target = DeviceTarget {
+            pattern: "CABLE Input".to_owned(),
+            prefer: None,
+            explicit: false,
+        };
+        let now = std::time::Instant::now();
+        let mut flow = InstallFlow::new();
+        flow.config_changed(target.clone(), false);
+        flow.presence(Presence::Absent, now);
+        assert_eq!(flow.start(target, false), Some(Effect::Run(1)));
+
+        let owner = ElevationOwner::new();
+        owner.set(Some(0x300));
+        let steps = steps_with_owner(&os, &owner, |_| {});
+        assert_eq!(steps, [Step::AwaitingApproval, Step::Cancelled]);
+        assert_eq!(os.launch_owners(), [Some(0x300)]);
+        assert!(attempt_dirs_of(&os).is_empty());
+        assert!(!os.machine_locked());
+
+        for step in steps {
+            assert!(
+                flow.event(InstallEvent { attempt: 1, step }, now)
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            flow.state(),
+            &InstallState::Offer {
+                note: OfferNote::None
+            }
+        );
+        assert!(!flow.attempt_running());
+    }
+
     #[test]
     fn a_failed_launch_is_a_failure_and_cleaned_up() {
         let tmp = TempDir::new("runner-launchfail");
@@ -546,6 +668,7 @@ mod tests {
             Box::new(os.clone()),
             clean_pack(),
             test_pin(),
+            ElevationOwner::new(),
             1,
             move |e| {
                 let _ = events.send(e.step);
@@ -588,6 +711,53 @@ mod tests {
         // Let the old runner end (its sends go nowhere).
         exit.send(0).unwrap();
         wait_until(|| !os.machine_locked());
+    }
+
+    /// A setup that runs for long is waited for without a timeout: until it
+    /// exits, the runner sends no final step and keeps the machine lock,
+    /// the directory lock and the verified files, and removes nothing.
+    #[test]
+    fn a_long_setup_is_waited_for_with_everything_held() {
+        let tmp = TempDir::new("runner-long");
+        let os = FakeOs::new(tmp.path());
+        let (exit, recv) = mpsc::channel();
+        os.set_launch(Launch::WaitsFor(recv));
+        let (events, steps) = mpsc::channel();
+        run_attempt(
+            Box::new(os.clone()),
+            clean_pack(),
+            test_pin(),
+            ElevationOwner::new(),
+            1,
+            move |e| {
+                let _ = events.send(e.step);
+            },
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(10);
+        assert_eq!(steps.recv_timeout(timeout), Ok(Step::AwaitingApproval));
+        assert_eq!(steps.recv_timeout(timeout), Ok(Step::Installing));
+
+        // Held: nothing more is sent, and nothing is released or removed.
+        assert_eq!(
+            steps.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let dir = os.launches()[0].2.clone();
+        assert!(os.machine_locked());
+        assert!(os.held().contains(&dir), "{:?}", os.held());
+        assert!(os.held().contains(&dir.join(SETUP)), "{:?}", os.held());
+        assert!(os.removed().is_empty());
+        assert!(dir.join(SETUP).exists());
+
+        // Released: the exit and the end arrive, and the directory goes.
+        exit.send(5).unwrap();
+        assert_eq!(steps.recv_timeout(timeout), Ok(Step::Exited(5)));
+        assert_eq!(steps.recv_timeout(timeout), Ok(Step::Finished));
+        wait_until(|| !os.machine_locked());
+        assert!(os.held().is_empty(), "{:?}", os.held());
+        assert_eq!(os.removed(), std::slice::from_ref(&dir));
+        assert!(!dir.exists());
     }
 
     #[test]

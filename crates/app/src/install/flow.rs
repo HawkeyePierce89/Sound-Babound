@@ -6,11 +6,26 @@
 //! runner, turn "Mic to call" on, arm the post-install note.
 //!
 //! The vendor's exit codes are not documented, so presence stays the source
-//! of truth once the setup has exited: a zero exit waits up to
-//! [`DEVICE_WAIT`] for the device (then a restart is needed, as the pack's
-//! own readme says a reboot finalizes the install), and a device that shows
-//! up after a non-zero exit clears the failure like a device that appeared
-//! on its own.
+//! of truth once the setup has exited. A zero exit arms the post-install
+//! note at once (so it survives the restart of Windows the pack's own readme
+//! says may finalize the install), then waits up to [`DEVICE_WAIT`] for the
+//! device; without it, a restart is needed. A non-zero exit opens an
+//! observation window of the same length: a device that shows up strictly
+//! before its end (or was already there at the exit) is credited to the
+//! attempt like a zero exit's, and once it is over the exit code is shown
+//! until a device, a retry or a target change clears it. The attribution
+//! does not depend on the order of the events: a presence processed at or
+//! after the window's end expires the window first, even if
+//! [`tick`](InstallFlow::tick) has not run yet.
+//!
+//! The note is armed at most once per attempt, so no later event of that
+//! attempt undoes a dismissal.
+//!
+//! A setup still running [`SETUP_SLOW_AFTER`] after it started is shown as
+//! taking unusually long ([`InstallState::SetupSlow`]). That is only a
+//! warning: nothing is killed or abandoned (the runner keeps waiting for the
+//! elevated process, holding its locks and verified files), and the setup's
+//! real result replaces it.
 //!
 //! Turning the mic on after the install is the user's intent when they
 //! clicked install: it is recorded with the attempt and the device target,
@@ -19,12 +34,12 @@
 //!
 //! The presence the flow is told is the committed target's, so the attempt's
 //! result is tracked only while that target is the one the button was
-//! clicked for. A target change stops the tracking for good: a device wait
-//! or a restart note goes back to the plain offer, and a setup still running
-//! is shown until it exits, but its result (any exit code, a failure or a
-//! busy machine) then goes to the plain offer and only to the log: the
-//! block shown is another device's, and its presence would decide nothing
-//! about this attempt.
+//! clicked for. A target change stops the tracking for good: a device wait,
+//! an exit window or a restart note goes back to the plain offer, and a
+//! setup still running is shown until it exits, but its result (any exit
+//! code, a failure or a busy machine) then goes to the plain offer and only
+//! to the log: the block shown is another device's, and its presence would
+//! decide nothing about this attempt.
 
 use std::time::{Duration, Instant};
 
@@ -32,9 +47,15 @@ use super::runner::{CLEANUP_ATTEMPT, InstallEvent, Step};
 use crate::config::DeviceTarget;
 use crate::presence::Presence;
 
-/// How long the flow waits for the device after the setup exited with 0
-/// before it says a restart is needed.
+/// How long the flow waits for the device after the setup exited: with 0,
+/// before it says a restart is needed; otherwise, the window in which a
+/// device that shows up is credited to the attempt.
 pub const DEVICE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long the setup may run, from the processing of
+/// [`Step::Installing`], before the block warns that it takes unusually
+/// long ([`InstallState::SetupSlow`]).
+pub const SETUP_SLOW_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// The note the offer shows above its button.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +63,9 @@ pub enum OfferNote {
     None,
     /// The last attempt failed, with the reason.
     Failed(String),
+    /// The last attempt's setup exited with this non-zero code and no device
+    /// showed up within its window.
+    Exited(u32),
     /// Another install runs (here or in another session), or an earlier
     /// attempt's setup still runs.
     AlreadyRunning,
@@ -56,10 +80,17 @@ pub enum InstallState {
     Preparing,
     /// The elevation (UAC) prompt is up.
     AwaitingApproval,
-    /// The setup program runs.
-    Installing,
+    /// The setup program runs; it counts as slow from `slow_at` on.
+    Installing { slow_at: Instant },
+    /// The setup program still runs [`SETUP_SLOW_AFTER`] after it started.
+    /// Only a warning: the runner keeps waiting for it, and its result
+    /// replaces this state.
+    SetupSlow,
     /// The setup exited with 0; waiting for the device until `until`.
     WaitingForDevice { until: Instant },
+    /// The setup exited with `code` (not 0) and the device was not there: a
+    /// device that shows up before `until` still counts as installed.
+    Exited { code: u32, until: Instant },
     /// The device is there. `enable` is the result of turning the mic on
     /// afterwards, if the flow asked for it.
     Installed { enable: Option<Result<(), String>> },
@@ -119,6 +150,9 @@ pub struct InstallFlow {
     /// The target the last attempt was started for, while its result is
     /// tracked: `None` once the committed target moved away from it.
     attempt_target: Option<DeviceTarget>,
+    /// The attempt the post-install note was armed for, so it is armed at
+    /// most once per attempt.
+    note_armed: Option<u64>,
     /// The committed `[mic]` target and `enabled`, as last told.
     config: Option<(DeviceTarget, bool)>,
     presence: Presence,
@@ -140,6 +174,7 @@ impl InstallFlow {
             runner_running: false,
             intent: None,
             attempt_target: None,
+            note_armed: None,
             config: None,
             presence: Presence::Unknown,
         }
@@ -169,9 +204,14 @@ impl InstallFlow {
     }
 
     /// Whether an attempt runs: its runner has not ended, or the flow still
-    /// waits for its device. The install button is disabled meanwhile.
+    /// waits for its device (after a zero exit, or within a non-zero exit's
+    /// window). The install button is disabled meanwhile.
     pub fn attempt_running(&self) -> bool {
-        self.runner_running || matches!(self.state, InstallState::WaitingForDevice { .. })
+        self.runner_running
+            || matches!(
+                self.state,
+                InstallState::WaitingForDevice { .. } | InstallState::Exited { .. }
+            )
     }
 
     /// The install button. Refused (`None`, nothing changes) while an
@@ -211,36 +251,45 @@ impl InstallFlow {
             Step::Failed(reason) => self.offer(OfferNote::Failed(reason)),
             Step::Cancelled => self.offer(OfferNote::None),
             Step::AwaitingApproval => self.state = InstallState::AwaitingApproval,
-            Step::Installing => self.state = InstallState::Installing,
+            Step::Installing => {
+                self.state = InstallState::Installing {
+                    slow_at: now + SETUP_SLOW_AFTER,
+                }
+            }
+            // A device already there counts at once (the code stays in the
+            // log only); otherwise the device is waited for.
+            Step::Exited(_) if self.presence == Presence::Present => return self.found(),
             Step::Exited(0) => {
                 self.state = InstallState::WaitingForDevice {
                     until: now + DEVICE_WAIT,
                 };
-                if self.presence == Presence::Present {
-                    return self.found();
-                }
+                // Armed now, before the wait: a restart of Windows may be
+                // what brings the device, and the note must survive it.
+                return self.arm_note().into_iter().collect();
             }
             Step::Exited(code) => {
-                self.offer(OfferNote::Failed(format!(
-                    "VB-CABLE setup exited with code {code}"
-                )));
-                if self.presence == Presence::Present {
-                    self.state = InstallState::Offer {
-                        note: OfferNote::None,
-                    };
-                }
+                self.state = InstallState::Exited {
+                    code,
+                    until: now + DEVICE_WAIT,
+                };
             }
             Step::Finished => {}
         }
         Vec::new()
     }
 
-    /// The device's presence changed (or is told again).
-    pub fn presence(&mut self, presence: Presence) -> Vec<Effect> {
+    /// The device's presence changed (or is told again) at `now`. A window
+    /// that is over by `now` expires first, whether or not
+    /// [`tick`](Self::tick) has run, so only a presence processed strictly
+    /// before a non-zero exit's window ends is credited to the attempt.
+    pub fn presence(&mut self, presence: Presence, now: Instant) -> Vec<Effect> {
+        self.tick(now);
         self.presence = presence;
         match (&self.state, presence) {
             (
-                InstallState::WaitingForDevice { .. } | InstallState::RestartNeeded,
+                InstallState::WaitingForDevice { .. }
+                | InstallState::Exited { .. }
+                | InstallState::RestartNeeded,
                 Presence::Present,
             ) => {
                 return self.found();
@@ -258,58 +307,83 @@ impl InstallFlow {
         Vec::new()
     }
 
-    /// Moves to [`InstallState::RestartNeeded`] once the device wait is over,
-    /// the only change it makes. Then it returns [`Effect::ArmNote`]: the
-    /// note shows once the device is there, which may be after a restart of
-    /// Windows (a new process with no intent, so no `EnableMic`). Otherwise
-    /// it returns nothing.
-    pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
-        if let InstallState::WaitingForDevice { until } = self.state
-            && now >= until
-        {
-            self.state = InstallState::RestartNeeded;
-            return vec![Effect::ArmNote];
+    /// Ends a window that is over by `now`: a setup running since
+    /// [`SETUP_SLOW_AFTER`] moves to [`InstallState::SetupSlow`], a zero
+    /// exit's device wait to [`InstallState::RestartNeeded`], a non-zero
+    /// exit's window to the offer with its exit code (and the intent is
+    /// dropped). Returns whether the state changed, so the shell redraws and
+    /// refreshes the tray; an expiry has no effects (a zero exit armed the
+    /// note already).
+    pub fn tick(&mut self, now: Instant) -> bool {
+        match self.state {
+            InstallState::Installing { slow_at } if now >= slow_at => {
+                self.state = InstallState::SetupSlow;
+                true
+            }
+            InstallState::WaitingForDevice { until } if now >= until => {
+                self.state = InstallState::RestartNeeded;
+                true
+            }
+            InstallState::Exited { code, until } if now >= until => {
+                self.offer(OfferNote::Exited(code));
+                true
+            }
+            _ => false,
         }
-        Vec::new()
     }
 
     /// The loop's deadline for [`tick`](Self::tick).
     pub fn next_due(&self) -> Option<Instant> {
         match self.state {
-            InstallState::WaitingForDevice { until } => Some(until),
+            InstallState::Installing { slow_at: until }
+            | InstallState::WaitingForDevice { until }
+            | InstallState::Exited { until, .. } => Some(until),
             _ => None,
         }
     }
 
     /// Whether the presence tracker should poll fast: while the setup runs
-    /// and while the flow waits for the device.
+    /// (slow or not), while the flow waits for the device after a zero exit
+    /// and during a non-zero exit's observation window.
     pub fn fast_presence(&self) -> bool {
         matches!(
             self.state,
-            InstallState::Installing | InstallState::WaitingForDevice { .. }
+            InstallState::Installing { .. }
+                | InstallState::SetupSlow
+                | InstallState::WaitingForDevice { .. }
+                | InstallState::Exited { .. }
         )
     }
 
     /// The committed `[mic]` target and `enabled` (after every edit, tray
     /// toggle and reload). A target change, or the mic turned off, withdraws
-    /// the intent. A target change also stops tracking the attempt's result:
-    /// the presence the flow is told from then on is another device's.
+    /// the intent. A target change also stops tracking the attempt's result
+    /// and clears a shown exit code, failure or busy note: the block shown
+    /// from then on is another device's.
     pub fn config_changed(&mut self, target: DeviceTarget, enabled: bool) {
         let was_enabled = self.config.as_ref().is_some_and(|(_, on)| *on);
         let target_moved = self.intent.as_ref().is_some_and(|i| i.target != target);
         if target_moved || (was_enabled && !enabled) {
             self.intent = None;
         }
-        if self.attempt_target.as_ref().is_some_and(|t| *t != target) {
+        let committed_moved = self.config.as_ref().is_some_and(|(t, _)| *t != target);
+        let tracking_lost = self.attempt_target.as_ref().is_some_and(|t| *t != target);
+        if tracking_lost {
             self.attempt_target = None;
-            if matches!(
-                self.state,
-                InstallState::WaitingForDevice { .. } | InstallState::RestartNeeded
-            ) {
-                self.state = InstallState::Offer {
-                    note: OfferNote::None,
-                };
-            }
+        }
+        let reset = match &self.state {
+            InstallState::WaitingForDevice { .. }
+            | InstallState::Exited { .. }
+            | InstallState::RestartNeeded => tracking_lost,
+            InstallState::Offer {
+                note: OfferNote::Exited(_) | OfferNote::Failed(_) | OfferNote::AlreadyRunning,
+            } => tracking_lost || committed_moved,
+            _ => false,
+        };
+        if reset {
+            self.state = InstallState::Offer {
+                note: OfferNote::None,
+            };
         }
         self.config = Some((target, enabled));
     }
@@ -333,8 +407,21 @@ impl InstallFlow {
         self.intent = None;
     }
 
+    /// [`Effect::ArmNote`] for the tracked attempt, once per attempt.
+    fn arm_note(&mut self) -> Option<Effect> {
+        if self.untracked()
+            || self.attempt == CLEANUP_ATTEMPT
+            || self.note_armed == Some(self.attempt)
+        {
+            return None;
+        }
+        self.note_armed = Some(self.attempt);
+        Some(Effect::ArmNote)
+    }
+
     /// The installed device is there: turn the mic on if the intent still
-    /// holds and it is off, and arm the note.
+    /// holds and it is off, and arm the note unless this attempt already
+    /// did.
     fn found(&mut self) -> Vec<Effect> {
         self.state = InstallState::Installed { enable: None };
         let mut effects = Vec::new();
@@ -346,7 +433,7 @@ impl InstallFlow {
         {
             effects.push(Effect::EnableMic);
         }
-        effects.push(Effect::ArmNote);
+        effects.extend(self.arm_note());
         effects
     }
 }
@@ -357,9 +444,9 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::install::InstallerOs;
     use crate::install::fake::{FakeOs, Launch, SETUP, clean_pack, pack_of, test_pin};
     use crate::install::runner::{self, CLEANUP_ATTEMPT};
+    use crate::install::{ElevationOwner, InstallerOs};
     use crate::test_support::TempDir;
 
     fn target(pattern: &str) -> DeviceTarget {
@@ -393,14 +480,15 @@ mod tests {
         fn new(tag: &str) -> Rig {
             let tmp = TempDir::new(tag);
             let os = FakeOs::new(tmp.path());
+            let now = Instant::now();
             let mut flow = InstallFlow::new();
             flow.config_changed(cable(), false);
-            flow.presence(Presence::Absent);
+            flow.presence(Presence::Absent, now);
             Rig {
                 _tmp: tmp,
                 os,
                 flow,
-                now: Instant::now(),
+                now,
             }
         }
 
@@ -413,9 +501,14 @@ mod tests {
             assert_eq!(self.flow.state(), &InstallState::Preparing);
             assert!(self.flow.attempt_running());
             let events = Mutex::new(Vec::new());
-            runner::attempt(&self.os, pack, &test_pin(), attempt, &|e: InstallEvent| {
-                events.lock().unwrap().push(e)
-            });
+            runner::attempt(
+                &self.os,
+                pack,
+                &test_pin(),
+                &ElevationOwner::new(),
+                attempt,
+                &|e: InstallEvent| events.lock().unwrap().push(e),
+            );
             let mut effects = Vec::new();
             for e in events.into_inner().unwrap() {
                 effects.extend(self.flow.event(e, self.now));
@@ -428,6 +521,11 @@ mod tests {
                 .unwrap()
                 .map(|e| e.unwrap().path())
                 .collect()
+        }
+
+        /// The presence at the rig's clock.
+        fn presence(&mut self, presence: Presence) -> Vec<Effect> {
+            self.flow.presence(presence, self.now)
         }
 
         fn assert_nothing_launched(&self) {
@@ -450,7 +548,8 @@ mod tests {
     fn the_happy_path_installs_and_turns_the_mic_on() {
         let mut rig = Rig::new("flow-happy");
         assert!(!rig.flow.fast_presence());
-        assert!(rig.install(&clean_pack(), false).is_empty());
+        // The note is armed at the exit, before the device wait.
+        assert_eq!(rig.install(&clean_pack(), false), [Effect::ArmNote]);
         let until = rig.now + DEVICE_WAIT;
         assert_eq!(rig.flow.state(), &InstallState::WaitingForDevice { until });
         assert!(rig.flow.fast_presence());
@@ -459,10 +558,7 @@ mod tests {
         assert_eq!(rig.os.launches().len(), 1);
         assert!(rig.attempt_dirs().is_empty());
 
-        assert_eq!(
-            rig.flow.presence(Presence::Present),
-            [Effect::EnableMic, Effect::ArmNote]
-        );
+        assert_eq!(rig.presence(Presence::Present), [Effect::EnableMic]);
         assert_eq!(rig.flow.state(), &InstallState::Installed { enable: None });
         assert!(!rig.flow.fast_presence());
         assert!(!rig.flow.attempt_running());
@@ -476,7 +572,7 @@ mod tests {
             }
         );
         // Told again, the presence changes nothing.
-        assert!(rig.flow.presence(Presence::Present).is_empty());
+        assert!(rig.presence(Presence::Present).is_empty());
     }
 
     #[test]
@@ -488,12 +584,92 @@ mod tests {
         assert_eq!(flow.state(), &InstallState::AwaitingApproval);
         assert!(!flow.fast_presence());
         flow.event(event(1, Step::Installing), now);
-        assert_eq!(flow.state(), &InstallState::Installing);
+        assert_eq!(
+            flow.state(),
+            &InstallState::Installing {
+                slow_at: now + SETUP_SLOW_AFTER
+            }
+        );
         assert!(flow.fast_presence());
         flow.event(event(1, Step::Exited(0)), now);
         assert!(flow.attempt_running());
         flow.event(event(1, Step::Finished), now);
         assert!(flow.attempt_running(), "still waiting for the device");
+    }
+
+    #[test]
+    fn a_setup_running_long_is_shown_as_slow() {
+        let now = Instant::now();
+        let slow_at = now + SETUP_SLOW_AFTER;
+        let mut flow = installing(now);
+        assert_eq!(flow.next_due(), Some(slow_at));
+
+        // Just before the warning nothing changes.
+        assert!(!flow.tick(slow_at - Duration::from_nanos(1)));
+        assert_eq!(flow.state(), &InstallState::Installing { slow_at });
+
+        // At it, the setup is shown as slow: still running, the button
+        // disabled, the presence still polled fast, nothing more due.
+        assert!(flow.tick(slow_at));
+        assert_eq!(flow.state(), &InstallState::SetupSlow);
+        assert!(flow.view().running);
+        assert!(flow.fast_presence());
+        assert_eq!(flow.next_due(), None);
+        assert!(flow.start(cable(), false).is_none());
+        assert!(!flow.tick(slow_at + DEVICE_WAIT));
+        // A presence change while it runs decides nothing yet.
+        assert!(flow.presence(Presence::Unknown, slow_at).is_empty());
+        assert_eq!(flow.state(), &InstallState::SetupSlow);
+    }
+
+    #[test]
+    fn the_setups_result_replaces_the_slow_warning() {
+        let now = Instant::now();
+        let later = now + SETUP_SLOW_AFTER + Duration::from_secs(60);
+        let slow = || {
+            let mut flow = installing(now);
+            assert!(flow.tick(now + SETUP_SLOW_AFTER));
+            flow
+        };
+
+        let mut flow = slow();
+        assert_eq!(
+            flow.event(event(1, Step::Exited(0)), later),
+            [Effect::ArmNote]
+        );
+        assert_eq!(
+            flow.state(),
+            &InstallState::WaitingForDevice {
+                until: later + DEVICE_WAIT
+            }
+        );
+
+        let mut flow = slow();
+        assert!(flow.event(event(1, Step::Exited(4)), later).is_empty());
+        assert_eq!(
+            flow.state(),
+            &InstallState::Exited {
+                code: 4,
+                until: later + DEVICE_WAIT
+            }
+        );
+
+        let mut flow = slow();
+        flow.event(event(1, Step::Failed("lost".to_owned())), later);
+        assert_eq!(failure(flow.state()), "lost");
+        assert!(!flow.attempt_running());
+    }
+
+    #[test]
+    fn the_slow_warning_survives_a_target_change_until_the_exit() {
+        let now = Instant::now();
+        let mut flow = installing(now);
+        assert!(flow.tick(now + SETUP_SLOW_AFTER));
+        flow.config_changed(target("Speakers"), false);
+        assert_eq!(flow.state(), &InstallState::SetupSlow);
+        assert!(flow.attempt_running());
+        assert!(flow.event(event(1, Step::Exited(0)), now).is_empty());
+        assert_eq!(flow.state(), &offer(OfferNote::None));
     }
 
     #[test]
@@ -503,7 +679,7 @@ mod tests {
         flow.config_changed(cable(), false);
         flow.start(cable(), false);
         flow.event(event(1, Step::Installing), now);
-        flow.presence(Presence::Present);
+        flow.presence(Presence::Present, now);
         assert_eq!(
             flow.event(event(1, Step::Exited(0)), now),
             [Effect::EnableMic, Effect::ArmNote]
@@ -573,43 +749,237 @@ mod tests {
         assert!(rig.attempt_dirs().is_empty());
         assert!(!rig.flow.attempt_running());
         // The device appearing later is not this install's: no effects.
-        assert!(rig.flow.presence(Presence::Present).is_empty());
+        assert!(rig.presence(Presence::Present).is_empty());
     }
 
-    #[test]
-    fn a_non_zero_exit_is_a_failure() {
-        let mut rig = Rig::new("flow-exit");
-        rig.os.set_launch(Launch::Exits(3));
-        assert!(rig.install(&clean_pack(), false).is_empty());
-        assert_eq!(
-            rig.flow.state(),
-            &offer(OfferNote::Failed(
-                "VB-CABLE setup exited with code 3".to_owned()
-            ))
-        );
-        assert!(!rig.flow.attempt_running());
-        assert!(!rig.flow.fast_presence());
-    }
-
-    #[test]
-    fn a_device_after_a_non_zero_exit_clears_the_failure_without_effects() {
-        let mut rig = Rig::new("flow-exit-present");
-        rig.os.set_launch(Launch::Exits(1));
-        rig.install(&clean_pack(), false);
-        failure(rig.flow.state());
-        assert!(rig.flow.presence(Presence::Present).is_empty());
-        assert_eq!(rig.flow.state(), &offer(OfferNote::None));
-        assert!(rig.flow.presence(Presence::Absent).is_empty());
-        assert_eq!(rig.flow.state(), &offer(OfferNote::None));
-    }
-
-    #[test]
-    fn a_device_already_there_at_a_non_zero_exit_shows_no_failure() {
+    /// A flow whose attempt 1 runs its setup for `cable()`, mic off, the
+    /// device absent.
+    fn installing(now: Instant) -> InstallFlow {
         let mut flow = InstallFlow::new();
+        flow.config_changed(cable(), false);
+        flow.presence(Presence::Absent, now);
+        assert_eq!(flow.start(cable(), false), Some(Effect::Run(1)));
+        flow.event(event(1, Step::AwaitingApproval), now);
+        flow.event(event(1, Step::Installing), now);
+        flow
+    }
+
+    fn exited(code: u32) -> InstallState {
+        offer(OfferNote::Exited(code))
+    }
+
+    #[test]
+    fn a_non_zero_exit_opens_an_observation_window() {
+        for presence in [Presence::Absent, Presence::Unknown] {
+            let mut rig = Rig::new("flow-exit");
+            rig.presence(presence);
+            rig.os.set_launch(Launch::Exits(3));
+            assert!(rig.install(&clean_pack(), false).is_empty());
+            let until = rig.now + DEVICE_WAIT;
+            assert_eq!(
+                rig.flow.state(),
+                &InstallState::Exited { code: 3, until },
+                "{presence:?}"
+            );
+            // The runner finished, but the window blocks a retry.
+            assert!(rig.flow.attempt_running());
+            assert!(rig.flow.fast_presence());
+            assert_eq!(rig.flow.next_due(), Some(until));
+            assert_eq!(rig.flow.start(cable(), false), None);
+            assert!(rig.attempt_dirs().is_empty());
+
+            assert!(!rig.flow.tick(until - Duration::from_nanos(1)));
+            assert!(rig.flow.tick(until));
+            assert_eq!(rig.flow.state(), &exited(3));
+            assert!(!rig.flow.attempt_running());
+            assert!(!rig.flow.fast_presence());
+            assert_eq!(rig.flow.next_due(), None);
+            assert!(!rig.flow.tick(until), "expires once");
+        }
+    }
+
+    #[test]
+    fn a_device_present_at_a_non_zero_exit_counts_as_installed() {
         let now = Instant::now();
-        flow.start(cable(), false);
-        flow.presence(Presence::Present);
-        assert!(flow.event(event(1, Step::Exited(2)), now).is_empty());
+        let mut flow = installing(now);
+        assert!(flow.presence(Presence::Present, now).is_empty());
+        assert_eq!(
+            flow.event(event(1, Step::Exited(2)), now),
+            [Effect::EnableMic, Effect::ArmNote]
+        );
+        // The code stays in the log only.
+        assert_eq!(flow.state(), &InstallState::Installed { enable: None });
+        assert!(flow.event(event(1, Step::Finished), now).is_empty());
+        assert!(!flow.attempt_running());
+        assert_eq!(flow.next_due(), None);
+    }
+
+    #[test]
+    fn a_device_just_before_the_window_ends_is_credited_to_the_attempt() {
+        let now = Instant::now();
+        let mut flow = installing(now);
+        flow.event(event(1, Step::Exited(4)), now);
+        flow.event(event(1, Step::Finished), now);
+        let until = now + DEVICE_WAIT;
+        assert!(
+            flow.presence(Presence::Unknown, until - Duration::from_nanos(1))
+                .is_empty()
+        );
+        assert_eq!(
+            flow.presence(Presence::Present, until - Duration::from_nanos(1)),
+            [Effect::EnableMic, Effect::ArmNote]
+        );
+        assert_eq!(flow.state(), &InstallState::Installed { enable: None });
+        assert!(!flow.attempt_running());
+        assert!(!flow.tick(until));
+    }
+
+    #[test]
+    fn a_device_at_the_window_end_is_not_credited_whatever_the_order() {
+        let now = Instant::now();
+        let until = now + DEVICE_WAIT;
+        for tick_first in [true, false] {
+            let mut flow = installing(now);
+            flow.event(event(1, Step::Exited(4)), now);
+            flow.event(event(1, Step::Finished), now);
+            if tick_first {
+                assert!(flow.tick(until));
+                assert_eq!(flow.state(), &exited(4));
+            }
+            assert!(flow.presence(Presence::Present, until).is_empty());
+            assert!(!flow.tick(until));
+            // The failure is cleared by the device, with no install effects.
+            assert_eq!(flow.state(), &offer(OfferNote::None), "{tick_first}");
+            assert!(!flow.attempt_running());
+            // The intent went with the window: a later device does nothing.
+            assert!(flow.presence(Presence::Absent, until).is_empty());
+            assert!(flow.presence(Presence::Present, until).is_empty());
+            assert_eq!(flow.state(), &offer(OfferNote::None));
+        }
+    }
+
+    #[test]
+    fn an_expired_exit_code_shows_until_a_device_a_retry_or_a_target_change() {
+        let now = Instant::now();
+        let until = now + DEVICE_WAIT;
+        let expired = || {
+            let mut flow = installing(now);
+            flow.event(event(1, Step::Exited(7)), now);
+            flow.event(event(1, Step::Finished), now);
+            assert!(flow.tick(until));
+            flow
+        };
+
+        // An absent or unknown device and an unrelated config change keep it.
+        let mut flow = expired();
+        assert!(flow.presence(Presence::Unknown, until).is_empty());
+        assert!(flow.presence(Presence::Absent, until).is_empty());
+        flow.config_changed(cable(), true);
+        assert!(!flow.tick(until + DEVICE_WAIT));
+        assert_eq!(flow.state(), &exited(7));
+        // A device clears it.
+        assert!(flow.presence(Presence::Present, until).is_empty());
+        assert_eq!(flow.state(), &offer(OfferNote::None));
+
+        // A retry clears it.
+        let mut flow = expired();
+        assert_eq!(flow.start(cable(), false), Some(Effect::Run(2)));
+        assert_eq!(flow.state(), &InstallState::Preparing);
+
+        // A target change clears it.
+        let mut flow = expired();
+        flow.config_changed(target("Other Cable"), false);
+        assert_eq!(flow.state(), &offer(OfferNote::None));
+    }
+
+    #[test]
+    fn a_target_change_during_the_exit_window_drops_the_tracking() {
+        let now = Instant::now();
+        let mut flow = installing(now);
+        flow.event(event(1, Step::Exited(7)), now);
+        flow.config_changed(target("Other Cable"), false);
+        assert_eq!(flow.state(), &offer(OfferNote::None));
+        assert!(flow.attempt_running(), "the runner has not finished");
+        flow.event(event(1, Step::Finished), now);
+        assert!(!flow.attempt_running());
+        assert!(!flow.fast_presence());
+        assert_eq!(flow.next_due(), None);
+        // Even back on the old target, within the old window, nothing counts.
+        flow.config_changed(cable(), false);
+        assert!(flow.presence(Presence::Present, now).is_empty());
+        assert_eq!(flow.state(), &offer(OfferNote::None));
+    }
+
+    #[test]
+    fn a_retry_waits_for_both_the_window_and_the_cleanup() {
+        let now = Instant::now();
+        let until = now + DEVICE_WAIT;
+        // The cleanup ends first: the window still blocks.
+        let mut flow = installing(now);
+        flow.event(event(1, Step::Exited(1)), now);
+        assert_eq!(flow.start(cable(), false), None);
+        flow.event(event(1, Step::Finished), now);
+        assert_eq!(flow.start(cable(), false), None);
+        flow.tick(until);
+        assert_eq!(flow.start(cable(), false), Some(Effect::Run(2)));
+
+        // The window ends first: the cleanup still blocks.
+        let mut flow = installing(now);
+        flow.event(event(1, Step::Exited(1)), now);
+        assert!(flow.tick(until));
+        assert_eq!(flow.state(), &exited(1));
+        assert_eq!(flow.start(cable(), false), None);
+        flow.event(event(1, Step::Finished), now);
+        assert_eq!(flow.start(cable(), false), Some(Effect::Run(2)));
+    }
+
+    #[test]
+    fn a_zero_exit_arms_the_note_once() {
+        let now = Instant::now();
+        let mut flow = installing(now);
+        assert_eq!(
+            flow.event(event(1, Step::Exited(0)), now),
+            [Effect::ArmNote]
+        );
+        assert!(flow.event(event(1, Step::Finished), now).is_empty());
+        // The user dismisses the note (the shell's store); the device found
+        // afterwards turns the mic on but does not arm it again.
+        assert_eq!(flow.presence(Presence::Present, now), [Effect::EnableMic]);
+        assert!(flow.presence(Presence::Absent, now).is_empty());
+        assert!(flow.presence(Presence::Present, now).is_empty());
+
+        // Through a restart note too.
+        let mut flow = installing(now);
+        assert_eq!(
+            flow.event(event(1, Step::Exited(0)), now),
+            [Effect::ArmNote]
+        );
+        flow.event(event(1, Step::Finished), now);
+        assert!(flow.tick(now + DEVICE_WAIT));
+        assert_eq!(flow.state(), &InstallState::RestartNeeded);
+        assert_eq!(flow.presence(Presence::Present, now), [Effect::EnableMic]);
+
+        // A later attempt arms it again.
+        flow.presence(Presence::Absent, now);
+        assert_eq!(flow.start(cable(), false), Some(Effect::Run(2)));
+        assert_eq!(
+            flow.event(event(2, Step::Exited(0)), now),
+            [Effect::ArmNote]
+        );
+    }
+
+    #[test]
+    fn a_device_reached_while_untracked_arms_nothing() {
+        let now = Instant::now();
+        let mut flow = installing(now);
+        flow.config_changed(target("Other Cable"), false);
+        assert!(flow.presence(Presence::Present, now).is_empty());
+        assert!(flow.event(event(1, Step::Exited(0)), now).is_empty());
+        assert!(flow.event(event(1, Step::Finished), now).is_empty());
+        flow.config_changed(cable(), false);
+        assert!(flow.presence(Presence::Absent, now).is_empty());
+        assert!(flow.presence(Presence::Present, now).is_empty());
+        assert!(!flow.tick(now + DEVICE_WAIT));
         assert_eq!(flow.state(), &offer(OfferNote::None));
     }
 
@@ -618,24 +988,23 @@ mod tests {
         let mut rig = Rig::new("flow-restart");
         rig.install(&clean_pack(), false);
         let until = rig.now + DEVICE_WAIT;
-        rig.flow.presence(Presence::Absent);
-        assert!(rig.flow.tick(until - Duration::from_millis(1)).is_empty());
+        rig.presence(Presence::Absent);
+        assert!(!rig.flow.tick(until - Duration::from_millis(1)));
         assert_eq!(rig.flow.state(), &InstallState::WaitingForDevice { until });
-        // The note is armed for the device a restart may bring.
-        assert_eq!(rig.flow.tick(until), [Effect::ArmNote]);
+        // The expiry has no effects: the note was armed at the exit.
+        assert!(rig.flow.tick(until));
         assert_eq!(rig.flow.state(), &InstallState::RestartNeeded);
-        assert!(rig.flow.tick(until).is_empty(), "armed once");
+        assert!(!rig.flow.tick(until), "expires once");
         assert_eq!(rig.flow.next_due(), None);
         assert!(!rig.flow.fast_presence());
         assert!(!rig.flow.attempt_running());
-        rig.flow.presence(Presence::Absent);
+        rig.presence(Presence::Absent);
         assert_eq!(rig.flow.state(), &InstallState::RestartNeeded);
 
-        // The device showing up later still counts as installed.
-        assert_eq!(
-            rig.flow.presence(Presence::Present),
-            [Effect::EnableMic, Effect::ArmNote]
-        );
+        // The device showing up later still counts as installed, and the
+        // intent still turns the mic on in this process.
+        assert_eq!(rig.presence(Presence::Present), [Effect::EnableMic]);
+        assert_eq!(rig.flow.state(), &InstallState::Installed { enable: None });
     }
 
     #[test]
@@ -689,19 +1058,17 @@ mod tests {
         let mut rig = Rig::new("flow-intent-kept");
         rig.install(&clean_pack(), false);
         rig.flow.config_changed(cable(), false);
-        assert_eq!(
-            rig.flow.presence(Presence::Present),
-            [Effect::EnableMic, Effect::ArmNote]
-        );
+        assert_eq!(rig.presence(Presence::Present), [Effect::EnableMic]);
     }
 
     #[test]
     fn turning_the_mic_off_withdraws_the_intent() {
         let mut rig = Rig::new("flow-intent-off");
         rig.flow.config_changed(cable(), true);
-        rig.install(&clean_pack(), true);
+        assert_eq!(rig.install(&clean_pack(), true), [Effect::ArmNote]);
         rig.flow.config_changed(cable(), false);
-        assert_eq!(rig.flow.presence(Presence::Present), [Effect::ArmNote]);
+        assert!(rig.presence(Presence::Present).is_empty());
+        assert_eq!(rig.flow.state(), &InstallState::Installed { enable: None });
     }
 
     #[test]
@@ -714,20 +1081,52 @@ mod tests {
         assert!(!rig.flow.fast_presence());
         // Even back on the old target, nothing is tracked or turned on.
         rig.flow.config_changed(cable(), false);
-        assert!(rig.flow.presence(Presence::Present).is_empty());
+        assert!(rig.presence(Presence::Present).is_empty());
         assert_eq!(rig.flow.state(), &offer(OfferNote::None));
-        assert!(rig.flow.tick(rig.now + DEVICE_WAIT).is_empty());
+        assert!(!rig.flow.tick(rig.now + DEVICE_WAIT));
+    }
+
+    #[test]
+    fn a_target_change_clears_a_failure_or_busy_note() {
+        let now = Instant::now();
+        let failed = |step: Step| {
+            let mut flow = installing(now);
+            flow.event(event(1, step), now);
+            flow
+        };
+        for (step, note) in [
+            (
+                Step::Failed("no".to_owned()),
+                OfferNote::Failed("no".to_owned()),
+            ),
+            (Step::Busy, OfferNote::AlreadyRunning),
+        ] {
+            // An unrelated config change keeps it.
+            let mut flow = failed(step.clone());
+            flow.config_changed(cable(), true);
+            assert_eq!(flow.state(), &offer(note.clone()));
+            // A target change clears it.
+            let mut flow = failed(step);
+            flow.config_changed(target("Other Cable"), false);
+            assert_eq!(flow.state(), &offer(OfferNote::None), "{note:?}");
+        }
+        // The startup cleanup's busy note too.
+        let mut flow = InstallFlow::new();
+        flow.config_changed(cable(), false);
+        flow.event(event(CLEANUP_ATTEMPT, Step::Busy), now);
+        flow.config_changed(target("Other Cable"), false);
+        assert_eq!(flow.state(), &offer(OfferNote::None));
     }
 
     #[test]
     fn a_target_change_clears_the_restart_note() {
         let mut rig = Rig::new("flow-target-restart");
         rig.install(&clean_pack(), false);
-        assert_eq!(rig.flow.tick(rig.now + DEVICE_WAIT), [Effect::ArmNote]);
+        assert!(rig.flow.tick(rig.now + DEVICE_WAIT));
         assert_eq!(rig.flow.state(), &InstallState::RestartNeeded);
         rig.flow.config_changed(target("Other Cable"), false);
         assert_eq!(rig.flow.state(), &offer(OfferNote::None));
-        assert!(rig.flow.presence(Presence::Present).is_empty());
+        assert!(rig.presence(Presence::Present).is_empty());
     }
 
     #[test]
@@ -743,21 +1142,26 @@ mod tests {
         for presence in [Presence::Present, Presence::Absent, Presence::Unknown] {
             let mut flow = InstallFlow::new();
             flow.config_changed(cable(), false);
-            flow.presence(Presence::Absent);
+            flow.presence(Presence::Absent, now);
             assert_eq!(flow.start(cable(), false), Some(Effect::Run(1)));
             flow.event(event(1, Step::AwaitingApproval), now);
             flow.event(event(1, Step::Installing), now);
             flow.config_changed(other.clone(), false);
             // The setup still runs, and the window still shows it.
-            assert_eq!(flow.state(), &InstallState::Installing);
+            assert_eq!(
+                flow.state(),
+                &InstallState::Installing {
+                    slow_at: now + SETUP_SLOW_AFTER
+                }
+            );
             assert!(flow.attempt_running());
-            assert!(flow.presence(presence).is_empty());
+            assert!(flow.presence(presence, now).is_empty());
             assert!(flow.event(event(1, Step::Exited(0)), now).is_empty());
             assert_eq!(flow.state(), &offer(OfferNote::None), "{presence:?}");
             assert!(flow.event(event(1, Step::Finished), now).is_empty());
             assert!(!flow.attempt_running());
-            assert!(flow.tick(now + DEVICE_WAIT).is_empty());
-            assert!(flow.presence(Presence::Present).is_empty());
+            assert!(!flow.tick(now + DEVICE_WAIT));
+            assert!(flow.presence(Presence::Present, now).is_empty());
             assert_eq!(flow.state(), &offer(OfferNote::None));
         }
         // Any other result after the target moved goes to the plain offer
@@ -772,15 +1176,15 @@ mod tests {
             for presence_first in [true, false] {
                 let mut flow = InstallFlow::new();
                 flow.config_changed(cable(), false);
-                flow.presence(Presence::Absent);
+                flow.presence(Presence::Absent, now);
                 flow.start(cable(), false);
                 flow.config_changed(other.clone(), false);
                 if presence_first {
-                    flow.presence(Presence::Present);
+                    flow.presence(Presence::Present, now);
                 }
                 assert!(flow.event(event(1, step.clone()), now).is_empty());
                 if !presence_first {
-                    assert!(flow.presence(Presence::Present).is_empty());
+                    assert!(flow.presence(Presence::Present, now).is_empty());
                 }
                 assert!(flow.event(event(1, Step::Finished), now).is_empty());
                 assert_eq!(flow.state(), &offer(OfferNote::None), "{step:?}");
@@ -793,8 +1197,8 @@ mod tests {
     fn no_enable_when_the_mic_is_already_on() {
         let mut rig = Rig::new("flow-intent-on");
         rig.flow.config_changed(cable(), true);
-        rig.install(&clean_pack(), true);
-        assert_eq!(rig.flow.presence(Presence::Present), [Effect::ArmNote]);
+        assert_eq!(rig.install(&clean_pack(), true), [Effect::ArmNote]);
+        assert!(rig.presence(Presence::Present).is_empty());
         assert_eq!(rig.flow.state(), &InstallState::Installed { enable: None });
     }
 
@@ -805,7 +1209,7 @@ mod tests {
         flow.config_changed(cable(), false);
         flow.start(cable(), false);
         flow.event(event(1, Step::Cancelled), now);
-        flow.presence(Presence::Present);
+        flow.presence(Presence::Present, now);
         assert_eq!(flow.state(), &offer(OfferNote::None));
     }
 
@@ -813,7 +1217,7 @@ mod tests {
     fn a_failed_enable_is_recorded_while_the_install_reads_installed() {
         let mut rig = Rig::new("flow-enable-failed");
         rig.install(&clean_pack(), false);
-        rig.flow.presence(Presence::Present);
+        rig.presence(Presence::Present);
         rig.flow
             .enable_result(Err("the config is read-only".to_owned()));
         assert_eq!(
@@ -832,10 +1236,10 @@ mod tests {
     fn a_device_gone_after_the_install_shows_the_offer_again() {
         let mut rig = Rig::new("flow-gone");
         rig.install(&clean_pack(), false);
-        rig.flow.presence(Presence::Present);
-        rig.flow.presence(Presence::Unknown);
+        rig.presence(Presence::Present);
+        rig.presence(Presence::Unknown);
         assert!(matches!(rig.flow.state(), InstallState::Installed { .. }));
-        rig.flow.presence(Presence::Absent);
+        rig.presence(Presence::Absent);
         assert_eq!(rig.flow.state(), &offer(OfferNote::None));
     }
 }

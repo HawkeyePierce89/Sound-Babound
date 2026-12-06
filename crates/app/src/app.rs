@@ -36,6 +36,7 @@ use crate::actions::{self, Action, AudioControl, MENU_OPEN};
 use crate::config_edit::ConfigEdit;
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
+use crate::install::ElevationOwner;
 use crate::install::flow::{Effect, InstallFlow, InstallView};
 use crate::install::note::NoteStore;
 use crate::install::runner::{self, InstallEvent, Step};
@@ -46,7 +47,8 @@ use crate::lifecycle::{
 };
 use crate::mic_report::{self, ProbeResult, ProbeWorker};
 use crate::presence::{
-    MicToggle, Presence, PresenceResult, PresenceTracker, PresenceWorker, mic_toggle, refuse_edit,
+    MicToggle, Presence, PresenceRequest, PresenceResult, PresenceTracker, PresenceWorker,
+    mic_toggle, refuse_edit,
 };
 use crate::tray::{TrayHost, TrayModel, tray_mic_status};
 use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
@@ -205,6 +207,7 @@ pub fn run() -> Result<()> {
                 .map_err(|err| tracing::warn!("{err:#}"))
                 .ok(),
         ),
+        elevation_owner: ElevationOwner::new(),
         tray: None,
         mic_label: String::new(),
         last_mic_status: MicStatus::Off,
@@ -273,6 +276,23 @@ fn background_deadline(
     presence: Option<Instant>,
 ) -> Option<Instant> {
     earliest(earliest(mic, install), presence)
+}
+
+/// The loop's one scheduling step for its background work: asks the
+/// presence tracker for the lookup due `now` (it is then in flight; the
+/// caller hands it to the worker), takes the tracker's next deadline and
+/// picks the next wake-up from it, the mic poll's and the install's. The
+/// shell's `poll_presence` and the loop's `about_to_wait` reach the
+/// background wake-up only through here. Pure.
+fn schedule_background(
+    tracker: &mut PresenceTracker,
+    mic: Option<Instant>,
+    install: Option<Instant>,
+    now: Instant,
+) -> (Option<PresenceRequest>, Option<Instant>) {
+    let request = tracker.poll(now);
+    let next = background_deadline(mic, install, tracker.next_due(now));
+    (request, next)
 }
 
 /// The event loop's control flow for the next wake-up deadline. Pure.
@@ -376,6 +396,10 @@ struct Shell {
     install: InstallFlow,
     /// The post-install note's persisted state.
     note: NoteStore,
+    /// The window that owns the install's elevation prompt: set when a
+    /// window is created, cleared before it is destroyed, read by the
+    /// install runner right before the launch.
+    elevation_owner: ElevationOwner,
     /// The tray icon; `None` before `resumed`, after quit, or when it could
     /// not be created.
     tray: Option<Box<dyn TrayHost>>,
@@ -466,7 +490,8 @@ impl Shell {
                 .context("the one-click install is not available on this system")?;
             let pack = install::embedded_pack().context("this build has no VB-CABLE pack")?;
             let pin = install::release_pin()?;
-            runner::run_attempt(os, pack, pin, attempt, move |event| {
+            let owner = self.elevation_owner.clone();
+            runner::run_attempt(os, pack, pin, owner, attempt, move |event| {
                 let _ = proxy.send_event(UserEvent::Install(event));
             })
             .context("cannot start the install thread")
@@ -528,14 +553,16 @@ impl Shell {
         }
     }
 
-    /// Moves the install on once its device wait is over. Returns its next
-    /// deadline and whether its state changed.
+    /// Moves the install on at its timers: the slow-setup warning, the end
+    /// of a zero exit's device wait or of a non-zero exit's window. Returns
+    /// its next deadline and whether its state changed: the window is then
+    /// redrawn and the tray refreshed, whether or not the change had
+    /// effects.
     fn tick_install(&mut self, now: Instant) -> (Option<Instant>, bool) {
-        // `tick` returns effects exactly when it changed the state.
-        let effects = self.install.tick(now);
-        let changed = !effects.is_empty();
+        let changed = self.install.tick(now);
         if changed {
-            self.install_effects(effects);
+            self.presence.set_fast(self.install.fast_presence());
+            self.refresh_tray();
         }
         (self.install.next_due(), changed)
     }
@@ -549,18 +576,26 @@ impl Shell {
             })
     }
 
-    /// Asks for a presence lookup when one is due. Returns the tracker's
-    /// next deadline and whether the presence changed (a lookup that hangs
-    /// turns it unknown).
-    fn poll_presence(&mut self, now: Instant) -> (Option<Instant>, bool) {
+    /// Asks for a presence lookup when one is due, through
+    /// [`schedule_background`] with the mic poll's (`mic`) and the
+    /// install's (`install`) deadlines. Returns the loop's next background
+    /// wake-up and whether the presence changed (a lookup that hangs turns
+    /// it unknown).
+    fn poll_presence(
+        &mut self,
+        mic: Option<Instant>,
+        install: Option<Instant>,
+        now: Instant,
+    ) -> (Option<Instant>, bool) {
         let before = self.presence.state();
-        if let Some(request) = self.presence.poll(now)
+        let (request, next) = schedule_background(&mut self.presence, mic, install, now);
+        if let Some(request) = request
             && !self.presence_worker.request(request)
         {
             tracing::warn!("the presence thread is gone; the virtual device is not looked up");
         }
         let changed = self.presence_changed(before);
-        (self.presence.next_due(now), changed)
+        (next, changed)
     }
 
     /// Takes a presence lookup's answer; returns whether the presence
@@ -584,7 +619,7 @@ impl Shell {
             return false;
         }
         tracing::debug!(?before, ?now, "virtual device presence changed");
-        let effects = self.install.presence(now);
+        let effects = self.install.presence(now, Instant::now());
         self.install_effects(effects);
         self.refresh_tray();
         true
@@ -894,6 +929,7 @@ impl App {
                 WindowOp::Activate => platform::activate(),
                 WindowOp::Create { token } => self.create_window(event_loop, token.as_deref()),
                 WindowOp::Recreate { token } => {
+                    self.shell.elevation_owner.set(None);
                     self.painter = None;
                     self.create_window(event_loop, Some(&token));
                 }
@@ -938,6 +974,9 @@ impl App {
         match WindowPainter::create(event_loop, window_attributes(token), &self.ctx) {
             Ok(painter) => {
                 painter.window().request_redraw();
+                self.shell
+                    .elevation_owner
+                    .set(platform::window_owner(painter.window()));
                 self.painter = Some(painter);
                 // The view reads the committed state again: the tray may
                 // have changed it while the window was hidden.
@@ -1206,10 +1245,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.redraw();
         }
         let now = Instant::now();
-        let (mut next, changed) = self.shell.poll(&mut self.next_mic_poll, now);
+        let (mic, changed) = self.shell.poll(&mut self.next_mic_poll, now);
         let (install, install_changed) = self.shell.tick_install(now);
-        let (presence, presence_changed) = self.shell.poll_presence(now);
-        next = background_deadline(next, install, presence);
+        let (mut next, presence_changed) = self.shell.poll_presence(mic, install, now);
         if changed || presence_changed || install_changed {
             self.request_redraw();
         }
@@ -1263,6 +1301,7 @@ impl HideSteps for AppHide<'_> {
     }
 
     fn destroy_window(&mut self) {
+        self.shell.elevation_owner.set(None);
         *self.painter = None;
     }
 
@@ -1305,6 +1344,7 @@ impl ShutdownSteps for AppShutdown<'_> {
 
     /// The window goes, then the tray icon (on Linux its GTK thread ends).
     fn close_window_and_tray(&mut self) {
+        self.shell.elevation_owner.set(None);
         *self.painter = None;
         self.shell.tray = None;
     }
@@ -1458,11 +1498,10 @@ mod tests {
     }
 
     /// Runs the loop's deadlines with a fake clock: the mic poll
-    /// (`mic_on`), the presence tracker, the report panel's probes while the
-    /// window is shown, and a fake worker that answers each lookup 100 ms
-    /// later from `device_at`. Returns `(time, presence)` at every wake-up.
-    /// Every wake-up's deadline is never later than the presence's due
-    /// time.
+    /// (`mic_on`) and the presence tracker through the production
+    /// [`schedule_background`], the report panel's probes while the window
+    /// is shown, and a fake worker that answers each lookup 100 ms later
+    /// from `device_at`. Returns `(time, presence)` at every wake-up.
     fn run_loop(
         mic_on: bool,
         window_shown: bool,
@@ -1472,7 +1511,6 @@ mod tests {
     ) -> Vec<(Instant, Presence)> {
         use crate::config::MicConfig;
         use crate::mic_report::ReportRefresher;
-        use crate::presence::PresenceRequest;
 
         const ANSWER: Duration = Duration::from_millis(100);
         let mut tracker = PresenceTracker::new(true);
@@ -1494,12 +1532,12 @@ mod tests {
             // `about_to_wait`.
             let (_, mic_next) = mic_poll(mic_on, next_mic_poll, now);
             next_mic_poll = mic_next;
-            if let Some(request) = tracker.poll(now) {
+            // The production step: oversleeping the presence lookup would
+            // show a change late and fail the five-second limit.
+            let (request, mut next) = schedule_background(&mut tracker, mic_next, None, now);
+            if let Some(request) = request {
                 pending = Some((request, now + ANSWER));
             }
-            // The loop's own deadline: oversleeping the presence lookup would
-            // show a change late and fail the five-second limit.
-            let mut next = background_deadline(mic_next, None, tracker.next_due(now));
             if window_shown {
                 if let Some(id) = report.poll(now) {
                     report.finished(id, now);
@@ -1532,6 +1570,44 @@ mod tests {
         assert_eq!(background_deadline(at(10), None, at(20)), at(10));
         assert_eq!(background_deadline(None, at(20), None), at(20));
         assert_eq!(background_deadline(None, None, at(5)), at(5));
+    }
+
+    #[test]
+    fn the_background_step_requests_the_due_lookup_and_wakes_for_the_presence() {
+        use crate::config::MicConfig;
+        use crate::presence::{PRESENCE_INTERVAL, PRESENCE_STALE};
+
+        let now = Instant::now();
+        let late = Some(now + Duration::from_secs(60));
+        let mut tracker = PresenceTracker::new(true);
+        tracker.set_target(MicConfig::default().target());
+        // A new target: the lookup is due at once and goes in flight. The
+        // presence is unknown until its answer, which wakes the loop, so the
+        // later deadlines stand.
+        let (request, next) = schedule_background(&mut tracker, late, late, now);
+        let request = request.expect("a new target's lookup is due at once");
+        assert_eq!(next, late);
+        // In flight: nothing more is requested.
+        assert_eq!(schedule_background(&mut tracker, late, None, now).0, None);
+        // Answered: the next lookup is the next wake-up.
+        tracker.finished(request.id, request.generation, &Ok(None), now);
+        let due = now + PRESENCE_INTERVAL;
+        assert_eq!(
+            schedule_background(&mut tracker, late, late, now),
+            (None, Some(due))
+        );
+        // At that wake-up the lookup goes out, and with a known presence the
+        // loop wakes again when it would turn stale.
+        let (request, next) = schedule_background(&mut tracker, late, late, due);
+        assert!(request.is_some());
+        assert_eq!(next, Some(due + PRESENCE_STALE));
+        // Earlier mic and install deadlines still win.
+        let soon = Some(now + Duration::from_millis(10));
+        assert_eq!(schedule_background(&mut tracker, soon, late, now).1, soon);
+        assert_eq!(schedule_background(&mut tracker, late, soon, now).1, soon);
+        // A tracker that does not apply adds nothing.
+        let mut off = PresenceTracker::new(false);
+        assert_eq!(schedule_background(&mut off, None, None, now), (None, None));
     }
 
     #[test]
