@@ -214,23 +214,23 @@ Other changes in this plan:
 
 ### Task 7: Update documentation
 
-- [ ] `README.md`, platform-status paragraph: Windows x64, Linux x64 and macOS are built and tested in CI on every pull request. The real-machine checks stay outstanding:
+- [x] `README.md`, platform-status paragraph: Windows x64, Linux x64 and macOS are built and tested in CI on every pull request. The real-machine checks stay outstanding:
   - the driver has not been loaded by a real audio server;
   - neither the in-app driver install nor the one-click VB-CABLE install has been tried on a real machine;
   - the pin's installer arguments still await a human check;
   - Windows arm64 and Linux aarch64 are untried.
-- [ ] `README.md`, a new "CI builds" section (not "releases"):
+- [x] `README.md`, a new "CI builds" section (not "releases"):
   - where to download them (the workflow run's artifacts on `master`), the naming, and the 14-day retention;
   - macOS: the universal ad hoc signed `.app` with the driver inside, in a `ditto` zip. Gatekeeper may require the user's override, depending on quarantine and local policy. `scripts/check-macos-archive.sh` verifies a downloaded archive;
   - Windows: `sound-babound.exe` x64, carrying VB-CABLE (VB-Audio, donationware, credited with a link to https://www.vb-cable.com);
   - Linux: the x64 binary in a tarball, built on Ubuntu 24.04 (so it needs glibc 2.39 or newer), with its runtime libraries: ALSA (`libasound2t64`), GTK 3 (`libgtk-3-0t64`), an AppIndicator library (`libayatana-appindicator3-1` or `libappindicator3-1`), and an OpenGL/EGL driver.
-- [ ] `CLAUDE.md`, "Verification": the workflow `.github/workflows/ci.yml` runs these gates on macOS (all of them), Linux and Windows (clippy and tests). A change to the gates is made in both places, and `crates/app/tests/ci_workflow.rs` checks that the workflow carries every listed command. Add the local Windows clippy pre-check.
-- [ ] `CLAUDE.md`, "No real audio from agents": the rules apply to CI too, with two exceptions:
+- [x] `CLAUDE.md`, "Verification": the workflow `.github/workflows/ci.yml` runs these gates on macOS (all of them), Linux and Windows (clippy and tests). A change to the gates is made in both places, and `crates/app/tests/ci_workflow.rs` checks that the workflow carries every listed command. Add the local Windows clippy pre-check.
+- [x] `CLAUDE.md`, "No real audio from agents": the rules apply to CI too, with two exceptions:
   - the Windows release job runs `scripts/build-windows.ps1`, the only step in any job that contacts the vendor;
   - the Linux jobs use `sudo` for the package manager.
 
   List what stays forbidden in every job. Agents working locally still never fetch and never elevate.
-- [ ] `CLAUDE.md`, scripts and layout:
+- [x] `CLAUDE.md`, scripts and layout:
   - describe the CI scripts, `ci_scripts.rs` and `ci_workflow.rs`;
   - describe the universal app in `bundle-macos.sh` and the bundle gate's slice and archive checks;
   - the `x86_64-apple-darwin` target is needed for a universal local build.
