@@ -133,8 +133,8 @@ Other changes in this plan:
 - Create: `.github/workflows/ci.yml`
 - Create: `crates/app/tests/ci_workflow.rs`
 
-- [ ] Write the header: `name`, the triggers, `concurrency`, `permissions: contents: read`, and `env` (`CARGO_TERM_COLOR: always`, `CARGO_INCREMENTAL: 0`).
-- [ ] Job `macos` (`macos-15`). Steps, in order:
+- [x] Write the header: `name`, the triggers, `concurrency`, `permissions: contents: read`, and `env` (`CARGO_TERM_COLOR: always`, `CARGO_INCREMENTAL: 0`).
+- [x] Job `macos` (`macos-15`). Steps, in order:
   1. Checkout with `persist-credentials: false`.
   2. `bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc`.
   3. The `check` cache.
@@ -148,15 +148,15 @@ Other changes in this plan:
      - `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`
      - `for f in scripts/*.sh; do bash -n "$f"; done`
      - `sh -n crates/app/macos/driver-install.sh`
-- [ ] Job `linux` (`ubuntu-24.04`):
+- [x] Job `linux` (`ubuntu-24.04`):
   1. Checkout.
   2. `sudo apt-get update` and `sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libgtk-3-dev libayatana-appindicator3-dev`, plus anything the first run shows is missing.
   3. The toolchain.
   4. The `check` cache.
   5. Clippy with `-D warnings`, then `cargo test --workspace`.
-- [ ] Job `windows` (`windows-2025`, `defaults.run.shell: bash`): checkout, the toolchain, the `check` cache, clippy with `-D warnings`, `cargo test --workspace`. No fetch and no `SOUND_BABOUND_REQUIRE_VBCABLE`.
-- [ ] Add a comment at the top of the file: the no-real-audio rules apply, with the two exceptions named in Task 5.
-- [ ] `crates/app/tests/ci_workflow.rs` is a text-only test that runs on every OS. It reads `.github/workflows/ci.yml` and `CLAUDE.md` from `CARGO_MANIFEST_DIR/../..` and asserts:
+- [x] Job `windows` (`windows-2025`, `defaults.run.shell: bash`): checkout, the toolchain, the `check` cache, clippy with `-D warnings`, `cargo test --workspace`. No fetch and no `SOUND_BABOUND_REQUIRE_VBCABLE`.
+- [x] Add a comment at the top of the file: the no-real-audio rules apply, with the two exceptions named in Task 5.
+- [x] `crates/app/tests/ci_workflow.rs` is a text-only test that runs on every OS. It reads `.github/workflows/ci.yml` and `CLAUDE.md` from `CARGO_MANIFEST_DIR/../..` and asserts:
   - the top-level `permissions:` is `contents: read`, and no line grants `write`;
   - there is no `pull_request_target`;
   - every `uses:` is `owner/repo@<40 hex> # v…`;
@@ -165,8 +165,8 @@ Other changes in this plan:
   - `SOUND_BABOUND_REQUIRE_VBCABLE` and `fetch-vbcable` never appear, and `build-windows.ps1` appears exactly once;
   - every `upload-artifact` step sets `retention-days`;
   - every command line of the sh blocks in `CLAUDE.md`'s "Verification" section appears in the workflow. The clippy line is matched with `-- -D warnings` appended, and the `bash -n`/`sh -n` sentence is matched by the two script-syntax commands.
-- [ ] Run `actionlint .github/workflows/ci.yml` (installed locally); it must be clean.
-- [ ] Run the project's test suite; it must pass before Task 5.
+- [x] Run `actionlint .github/workflows/ci.yml` (installed locally); it must be clean.
+- [x] Run the project's test suite; it must pass before Task 5.
 
 ### Task 5: The workflow's release jobs
 

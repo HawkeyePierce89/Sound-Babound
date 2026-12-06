@@ -1,0 +1,421 @@
+//! Text-only checks of the GitHub Actions workflow `.github/workflows/ci.yml`:
+//! its safety rules (read-only permissions, pinned actions, no persisted
+//! credentials, no event data, no VB-CABLE fetch outside the Windows release
+//! job) and that its macOS job carries every command of `CLAUDE.md`'s
+//! "Verification" section. Nothing here runs a workflow or a command; it
+//! reads two files, so it runs on every OS.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn read(relative: &str) -> String {
+    let path = repo().join(relative);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+fn workflow() -> String {
+    read(".github/workflows/ci.yml")
+}
+
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+fn is_comment_or_blank(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+/// The workflow's lines that are neither blank nor whole-line comments.
+fn code_lines(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| !is_comment_or_blank(l)).collect()
+}
+
+/// A line's mapping key and its value, with a leading `- ` (a sequence item)
+/// dropped and a trailing ` # comment` kept in the value.
+fn key_value(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    let trimmed = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+    let (key, value) = trimmed.split_once(':')?;
+    if key.is_empty() || key.contains(' ') {
+        return None;
+    }
+    Some((key, value.trim()))
+}
+
+struct Job<'a> {
+    name: &'a str,
+    lines: Vec<&'a str>,
+}
+
+/// The jobs under the top-level `jobs:` key, each with its body's code lines.
+fn jobs(text: &str) -> Vec<Job<'_>> {
+    let lines = code_lines(text);
+    let start = lines
+        .iter()
+        .position(|l| *l == "jobs:")
+        .expect("no top-level jobs:");
+    let mut jobs: Vec<Job> = Vec::new();
+    for line in &lines[start + 1..] {
+        match indent(line) {
+            0 => break,
+            2 => {
+                let name = line.trim().strip_suffix(':').expect("a job key");
+                jobs.push(Job {
+                    name,
+                    lines: Vec::new(),
+                });
+            }
+            _ => jobs.last_mut().expect("a job").lines.push(line),
+        }
+    }
+    jobs
+}
+
+/// A job's steps, each as its lines (the `- ` line first).
+fn steps<'a>(job: &Job<'a>) -> Vec<Vec<&'a str>> {
+    let Some(start) = job.lines.iter().position(|l| l.trim() == "steps:") else {
+        return Vec::new();
+    };
+    let base = indent(job.lines[start]);
+    let mut steps: Vec<Vec<&str>> = Vec::new();
+    for line in &job.lines[start + 1..] {
+        if indent(line) <= base && !line.trim_start().starts_with("- ") {
+            break;
+        }
+        if line.trim_start().starts_with("- ") && indent(line) <= base + 2 {
+            steps.push(vec![line]);
+        } else {
+            steps.last_mut().expect("a step").push(line);
+        }
+    }
+    steps
+}
+
+/// A step's `run:` text: the inline value, or a block scalar's lines.
+fn run_lines<'a>(step: &[&'a str]) -> Vec<&'a str> {
+    let Some(at) = step
+        .iter()
+        .position(|l| key_value(l).is_some_and(|(k, _)| k == "run"))
+    else {
+        return Vec::new();
+    };
+    let (_, value) = key_value(step[at]).expect("a run key");
+    if value.starts_with('|') || value.starts_with('>') {
+        let key_column = indent(step[at])
+            + if step[at].trim_start().starts_with("- ") {
+                2
+            } else {
+                0
+            };
+        step[at + 1..]
+            .iter()
+            .take_while(|l| indent(l) > key_column)
+            .map(|l| l.trim())
+            .collect()
+    } else {
+        vec![value]
+    }
+}
+
+/// Every `run:` line of a job.
+fn job_runs<'a>(job: &Job<'a>) -> Vec<&'a str> {
+    steps(job).iter().flat_map(|s| run_lines(s)).collect()
+}
+
+fn job<'a>(jobs: &'a [Job<'a>], name: &str) -> &'a Job<'a> {
+    jobs.iter()
+        .find(|j| j.name == name)
+        .unwrap_or_else(|| panic!("no job {name}"))
+}
+
+#[test]
+fn the_parsers_see_the_three_check_jobs() {
+    let text = workflow();
+    let jobs = jobs(&text);
+    for name in ["macos", "linux", "windows"] {
+        let job = job(&jobs, name);
+        assert!(!steps(job).is_empty(), "{name} has no steps");
+        assert!(job_runs(job).contains(&"cargo test --workspace"), "{name}");
+    }
+    let linux = job(&jobs, "linux");
+    let apt = job_runs(linux);
+    assert!(apt.contains(&"sudo apt-get update"), "{apt:?}");
+}
+
+#[test]
+fn permissions_are_read_only() {
+    let text = workflow();
+    let lines = code_lines(&text);
+    let at: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| key_value(l).is_some_and(|(k, _)| k == "permissions"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        at.len(),
+        1,
+        "exactly one permissions: key, no job widens it"
+    );
+    let i = at[0];
+    assert_eq!(lines[i], "permissions:", "permissions: is top-level");
+    assert_eq!(lines[i + 1], "  contents: read");
+    assert_eq!(indent(lines[i + 2]), 0, "contents: read is the only grant");
+    for line in &lines {
+        let value = key_value(line).map(|(_, v)| v);
+        assert!(
+            value != Some("write") && !line.contains("write-all"),
+            "grants write: {line}"
+        );
+    }
+}
+
+#[test]
+fn no_pull_request_target_and_no_event_data() {
+    let text = workflow();
+    for banned in ["pull_request_target", "github.event.", "github.head_ref"] {
+        assert!(!text.contains(banned), "the workflow names {banned}");
+    }
+}
+
+#[test]
+fn no_run_text_holds_an_expression() {
+    let text = workflow();
+    for job in jobs(&text) {
+        for run in job_runs(&job) {
+            assert!(!run.contains("${{"), "{}: {run}", job.name);
+        }
+    }
+}
+
+fn is_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// `owner/repo@<40 hex> # v…`
+fn pinned(value: &str) -> bool {
+    let Some((action, rest)) = value.split_once('@') else {
+        return false;
+    };
+    let Some((owner, repo)) = action.split_once('/') else {
+        return false;
+    };
+    let Some((sha, comment)) = rest.split_once(" # v") else {
+        return false;
+    };
+    is_slug(owner)
+        && is_slug(repo)
+        && sha.len() == 40
+        && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        && comment.starts_with(|c: char| c.is_ascii_digit())
+}
+
+#[test]
+fn every_action_is_pinned_to_a_commit() {
+    let text = workflow();
+    let uses: Vec<&str> = code_lines(&text)
+        .into_iter()
+        .filter_map(key_value)
+        .filter(|(k, _)| *k == "uses")
+        .map(|(_, v)| v)
+        .collect();
+    assert!(!uses.is_empty());
+    for value in uses {
+        assert!(pinned(value), "not pinned to a full commit SHA: {value}");
+    }
+}
+
+#[test]
+fn the_pin_check_refuses_tags_and_short_hashes() {
+    let sha = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+    assert!(pinned(&format!("actions/checkout@{sha} # v7.0.1")));
+    assert!(!pinned("actions/checkout@v7"));
+    assert!(!pinned("actions/checkout@3d3c42e # v7.0.1"));
+    assert!(!pinned(&format!("actions/checkout@{sha}")));
+    assert!(!pinned(&format!("checkout@{sha} # v7.0.1")));
+    assert!(!pinned(&format!(
+        "actions/checkout@{} # v7.0.1",
+        sha.to_uppercase()
+    )));
+}
+
+#[test]
+fn every_checkout_keeps_no_credentials() {
+    let text = workflow();
+    let lines = code_lines(&text);
+    let checkouts = lines
+        .iter()
+        .filter(|l| {
+            key_value(l).is_some_and(|(k, v)| k == "uses" && v.starts_with("actions/checkout@"))
+        })
+        .count();
+    let no_credentials = lines
+        .iter()
+        .filter(|l| l.trim() == "persist-credentials: false")
+        .count();
+    assert!(checkouts > 0);
+    assert_eq!(checkouts, no_credentials);
+}
+
+#[test]
+fn every_job_has_a_timeout() {
+    let text = workflow();
+    for job in jobs(&text) {
+        assert!(
+            job.lines.iter().any(
+                |l| indent(l) == 4 && key_value(l).is_some_and(|(k, _)| k == "timeout-minutes")
+            ),
+            "{} has no timeout-minutes",
+            job.name
+        );
+    }
+}
+
+#[test]
+fn vb_cable_is_fetched_only_by_the_windows_release_build() {
+    let text = workflow();
+    for banned in ["SOUND_BABOUND_REQUIRE_VBCABLE", "fetch-vbcable"] {
+        assert!(!text.contains(banned), "the workflow names {banned}");
+    }
+    // The header comment names the script once; the code may run it only
+    // in the Windows release job, exactly once.
+    let jobs = jobs(&text);
+    let mut runs = 0;
+    for job in &jobs {
+        let here = job
+            .lines
+            .iter()
+            .filter(|l| l.contains("build-windows.ps1"))
+            .count();
+        if here > 0 {
+            assert_eq!(
+                job.name, "release-windows",
+                "build-windows.ps1 in {}",
+                job.name
+            );
+        }
+        runs += here;
+    }
+    let expected = usize::from(jobs.iter().any(|j| j.name == "release-windows"));
+    assert_eq!(runs, expected, "build-windows.ps1 runs exactly once");
+}
+
+#[test]
+fn every_upload_keeps_its_retention() {
+    let text = workflow();
+    for job in jobs(&text) {
+        for step in steps(&job) {
+            let uploads = step.iter().any(|l| {
+                key_value(l)
+                    .is_some_and(|(k, v)| k == "uses" && v.starts_with("actions/upload-artifact@"))
+            });
+            if uploads {
+                assert!(
+                    step.iter()
+                        .any(|l| key_value(l).is_some_and(|(k, _)| k == "retention-days")),
+                    "{}: an upload without retention-days",
+                    job.name
+                );
+            }
+        }
+    }
+}
+
+/// The command lines of the sh blocks of `CLAUDE.md`'s "Verification"
+/// section, trailing comments dropped, and the section's prose.
+fn verification() -> (Vec<String>, String) {
+    let text = read("CLAUDE.md");
+    let mut section = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line.starts_with("## ") {
+            inside = line.trim_end() == "## Verification";
+            continue;
+        }
+        if inside {
+            section.push_str(line);
+            section.push('\n');
+        }
+    }
+    assert!(!section.is_empty(), "no Verification section in CLAUDE.md");
+    let mut commands = Vec::new();
+    let mut in_block = false;
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_block = !in_block && trimmed == "```sh";
+            continue;
+        }
+        if in_block && !trimmed.is_empty() {
+            let command = trimmed.find(" #").map_or(trimmed, |at| &trimmed[..at]);
+            commands.push(command.trim().to_owned());
+        }
+    }
+    (commands, section)
+}
+
+/// The workflow's form of a Verification command: clippy denies warnings.
+fn in_workflow(command: &str) -> String {
+    if command.starts_with("cargo clippy ") && !command.contains("-D warnings") {
+        format!("{command} -- -D warnings")
+    } else {
+        command.to_owned()
+    }
+}
+
+#[test]
+fn the_macos_job_runs_every_verification_command() {
+    let (commands, prose) = verification();
+    assert!(
+        commands.len() >= 7,
+        "too few Verification commands: {commands:?}"
+    );
+    let text = workflow();
+    let jobs = jobs(&text);
+    let runs = job_runs(job(&jobs, "macos"));
+    for command in &commands {
+        let expected = in_workflow(command);
+        assert!(
+            runs.contains(&expected.as_str()),
+            "the macos job does not run `{expected}`"
+        );
+    }
+    // The script syntax sentence.
+    assert!(prose.contains("`bash -n`") && prose.contains("`scripts/*.sh`"));
+    assert!(runs.contains(&r#"for f in scripts/*.sh; do bash -n "$f"; done"#));
+    assert!(prose.contains("`sh -n crates/app/macos/driver-install.sh`"));
+    assert!(runs.contains(&"sh -n crates/app/macos/driver-install.sh"));
+}
+
+#[test]
+fn the_other_check_jobs_run_clippy_and_the_tests() {
+    let text = workflow();
+    let jobs = jobs(&text);
+    for name in ["linux", "windows"] {
+        let runs = job_runs(job(&jobs, name));
+        assert!(
+            runs.contains(&"cargo clippy --workspace --all-targets -- -D warnings"),
+            "{name}"
+        );
+        assert!(runs.contains(&"cargo test --workspace"), "{name}");
+    }
+}
+
+#[test]
+fn the_clippy_line_gains_deny_warnings() {
+    assert_eq!(
+        in_workflow("cargo clippy --workspace --all-targets"),
+        "cargo clippy --workspace --all-targets -- -D warnings"
+    );
+    assert_eq!(
+        in_workflow("cargo test --workspace"),
+        "cargo test --workspace"
+    );
+}

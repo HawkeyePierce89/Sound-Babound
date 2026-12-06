@@ -1,0 +1,141 @@
+# Sound-Babound CI: the check jobs (macOS, Linux, Windows) run on every pull
+# request, every push to master and every manual dispatch.
+#
+# CLAUDE.md's "No real audio from agents" rules apply to every job here: no
+# job plays audio, opens the microphone, starts the app or opens a window,
+# installs or uninstalls the mic driver, restarts coreaudiod, runs the
+# VB-CABLE setup or elevates (no UAC, no administrator privileges). Two
+# exceptions, and only these:
+#   - the Windows release job runs scripts/build-windows.ps1, the only step
+#     in any job that contacts the vendor (it fetches the pinned VB-CABLE
+#     pack);
+#   - the Linux jobs use sudo for the package manager (apt-get).
+#
+# crates/app/tests/ci_workflow.rs checks this file's safety rules and that it
+# carries every command of CLAUDE.md's "Verification" section.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        shell: bash
+        run: bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTC_VERSION }}-check-${{ hashFiles('Cargo.lock') }}
+      - name: Format
+        shell: bash
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        shell: bash
+        run: cargo test --workspace
+      - name: Windows check
+        shell: bash
+        run: cargo check --workspace --target x86_64-pc-windows-msvc
+      - name: Driver loom check
+        shell: bash
+        run: RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom
+      - name: Driver no-panic build
+        shell: bash
+        run: RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic
+      - name: Bundle gate
+        shell: bash
+        run: SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos
+      - name: Bash script syntax
+        shell: bash
+        run: for f in scripts/*.sh; do bash -n "$f"; done
+      - name: Root transaction syntax
+        shell: bash
+        run: sh -n crates/app/macos/driver-install.sh
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System packages
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libgtk-3-dev libayatana-appindicator3-dev
+      - name: Toolchain
+        shell: bash
+        run: bash scripts/ci-toolchain.sh
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTC_VERSION }}-check-${{ hashFiles('Cargo.lock') }}
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        shell: bash
+        run: cargo test --workspace
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: bash scripts/ci-toolchain.sh
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTC_VERSION }}-check-${{ hashFiles('Cargo.lock') }}
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
