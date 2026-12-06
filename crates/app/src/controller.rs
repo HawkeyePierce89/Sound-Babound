@@ -749,7 +749,7 @@ mod tests {
 
     use super::*;
     use crate::actions::mic_settings;
-    use crate::config::{DEFAULT_CONFIG, RawSound, builtin};
+    use crate::config::{DEFAULT_CONFIG, DEFAULT_MASTER_GAIN, RawSound, builtin};
     use crate::config_edit::EditError;
     use crate::test_support::TempDir;
 
@@ -1063,10 +1063,10 @@ mod tests {
         let dir = TempDir::new("controller-startup");
         let (controller, _) = started(
             &dir,
-            "master_gain = 0.5\nminimize_to_tray = false\n\
+            "master_gain = 0.8\nminimize_to_tray = false\n\
              [mic]\nenabled = true\nvirtual_device = \"Cable\"\n",
         );
-        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.8]);
         assert_eq!(
             audio(&controller).mics,
             [mic_settings(controller.map().mic(), true)]
@@ -1115,6 +1115,38 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_file_at_start_sends_the_default_master_gain() {
+        let dir = TempDir::new("controller-broken-start-gain");
+        let (controller, _) = started(&dir, "master_gain = 0.8\n[[sound]\n");
+        assert!(matches!(
+            controller.config_state(),
+            ConfigState::Broken { .. }
+        ));
+        assert_eq!(controller.map().master_gain(), 0.5);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+    }
+
+    #[test]
+    fn a_start_without_a_config_path_sends_the_default_master_gain() {
+        let controller = TestController::start(None, FakeAudio::new(), granted).unwrap();
+        assert_eq!(controller.map().master_gain(), 0.5);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_committed_master_gain_and_sends_none() {
+        let dir = TempDir::new("controller-reload-keeps-gain");
+        let (mut controller, path) = started(&dir, "master_gain = 0.8\n");
+        assert_eq!(*audio(&controller).gains.borrow(), [0.8]);
+
+        fs::write(&path, "master_gain = [\n").unwrap();
+        assert!(controller.reload().is_err());
+        assert_eq!(controller.map().master_gain(), 0.8);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.8]);
+        assert_eq!(controller.gain.pending(), None);
+    }
+
+    #[test]
     fn a_broken_file_at_start_gives_the_fallback_board_and_refuses_edits() {
         let dir = TempDir::new("controller-broken-start");
         for (text, tag) in [
@@ -1126,7 +1158,11 @@ mod tests {
         ] {
             let (mut controller, path) = started(&dir, text);
             assert_eq!(labels(&controller), template_labels(), "{tag}");
-            assert_eq!(*audio(&controller).gains.borrow(), [1.0], "{tag}");
+            assert_eq!(
+                *audio(&controller).gains.borrow(),
+                [DEFAULT_MASTER_GAIN],
+                "{tag}"
+            );
             assert!(controller.minimize_to_tray(), "{tag}");
             assert_eq!(controller.revision(), None, "{tag}");
             assert_eq!(controller.config_path(), Some(path.as_path()), "{tag}");
@@ -1249,9 +1285,9 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(*audio(&controller).gains.borrow(), [DEFAULT_MASTER_GAIN]);
         assert_eq!(audio(&controller).mics, [None]);
-        assert_eq!(controller.map().master_gain(), 1.0);
+        assert_eq!(controller.map().master_gain(), DEFAULT_MASTER_GAIN);
         assert!(!controller.map().mic().enabled);
         assert_eq!(ids_by_label(&controller), ids);
         assert_eq!(live(&controller.hotkeys), live_before);
@@ -1308,7 +1344,7 @@ mod tests {
         assert!(fs::read_to_string(&path).unwrap().contains("\"Ours\""));
         // Nothing else was applied: no hotkey, gain or mic.
         assert_eq!(registrations(&controller.hotkeys), registered);
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(*audio(&controller).gains.borrow(), [DEFAULT_MASTER_GAIN]);
         assert_eq!(audio(&controller).mics, [None]);
         assert_eq!(revision_number(&controller), Some(1));
     }
@@ -1326,7 +1362,7 @@ mod tests {
             "[[sound]]\nname = \"Hand\"\npath = \"builtin:demo\"\n[[sound]]\nname = \"Mine\"",
         );
         fs::write(&path, text).unwrap();
-        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+        controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
 
         let after = ids_by_label(&controller);
         assert!(after.contains_key("Hand"));
@@ -1334,7 +1370,7 @@ mod tests {
         for (label, id) in &after {
             assert!(!ids.values().any(|old| old == id), "{label} kept an old id");
         }
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5]);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5, 0.75]);
         assert_eq!(revision_number(&controller), Some(1));
 
         // The next edit on the unchanged file is a diff again: ids stay.
@@ -1510,10 +1546,10 @@ mod tests {
         assert!(!controller.retry_gain());
         audio(&controller).accept_gain.set(false);
 
-        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
-        assert_eq!(controller.gain.pending(), Some(0.5));
+        controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
+        assert_eq!(controller.gain.pending(), Some(0.75));
         assert!(controller.retry_gain());
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5, 0.5]);
+        assert_eq!(*audio(&controller).gains.borrow(), [0.5, 0.75, 0.75]);
 
         // A newer revision replaces the pending value.
         controller.edit(ConfigEdit::SetMasterGain(0.25)).unwrap();
@@ -1539,12 +1575,12 @@ mod tests {
         let dir = TempDir::new("controller-shutdown");
         let (mut controller, path) = started(&dir, EDITABLE);
         audio(&controller).accept_gain.set(false);
-        controller.edit(ConfigEdit::SetMasterGain(0.5)).unwrap();
+        controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
         let text = fs::read_to_string(&path).unwrap();
 
         controller.begin_shutdown();
         // Each step does only its own part.
-        assert_eq!(controller.gain.pending(), Some(0.5));
+        assert_eq!(controller.gain.pending(), Some(0.75));
         controller.settle_writes();
         assert_eq!(controller.gain.pending(), None);
         assert!(!live(&controller.hotkeys).is_empty());
@@ -1563,7 +1599,7 @@ mod tests {
         assert!(!controller.retry_gain());
 
         let audio = controller.take_audio().unwrap();
-        assert_eq!(*audio.gains.borrow(), [1.0, 0.5]);
+        assert_eq!(*audio.gains.borrow(), [0.5, 0.75]);
         assert!(controller.take_audio().is_none());
         // Without the audio nothing plays.
         controller.play(SoundId(0));
@@ -1723,7 +1759,7 @@ mod tests {
             controller.config_state(),
             ConfigState::Broken { .. }
         ));
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0]);
+        assert_eq!(*audio(&controller).gains.borrow(), [DEFAULT_MASTER_GAIN]);
         assert_eq!(audio(&controller).mics, [None]);
         // Editing waits for the fix.
         let err = controller.toggle_mic().unwrap_err();
@@ -1751,14 +1787,17 @@ mod tests {
         let (mut controller, path) = started(&dir, "master_gain = [\n");
         fs::write(
             &path,
-            "master_gain = 0.5\n[[sound]]\nname = \"fixed\"\npath = \"builtin:demo\"\n",
+            "master_gain = 0.8\n[[sound]]\nname = \"fixed\"\npath = \"builtin:demo\"\n",
         )
         .unwrap();
         let _ = controller.reload().unwrap();
         let labels = labels(&controller);
         assert_eq!(labels.len(), 13);
         assert_eq!(labels.last().map(String::as_str), Some("fixed"));
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 0.5]);
+        assert_eq!(
+            *audio(&controller).gains.borrow(),
+            [DEFAULT_MASTER_GAIN, 0.8]
+        );
         assert!(matches!(controller.config_state(), ConfigState::Ok(_)));
         controller.edit(ConfigEdit::SetMasterGain(0.75)).unwrap();
     }
@@ -1820,7 +1859,10 @@ mod tests {
         assert_eq!(mics[0].as_ref().unwrap().mic_gain, 1.0);
         assert_eq!(mics[1].as_ref().unwrap().mic_gain, 0.5);
         // The master gain is re-sent unchanged.
-        assert_eq!(*audio(&controller).gains.borrow(), [1.0, 1.0]);
+        assert_eq!(
+            *audio(&controller).gains.borrow(),
+            [DEFAULT_MASTER_GAIN, DEFAULT_MASTER_GAIN]
+        );
         assert_eq!(live(&controller.hotkeys).len(), 3);
     }
 

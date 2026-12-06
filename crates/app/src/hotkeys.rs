@@ -328,7 +328,7 @@ mod tests {
         let raw = config::parse(DEFAULT_CONFIG).unwrap();
         let (resolved, warnings) = resolve(&raw, Path::new("/cfg"));
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(resolved.master_gain, 1.0);
+        assert_eq!(resolved.master_gain, config::DEFAULT_MASTER_GAIN);
         assert_eq!(
             resolved.stop_all_hotkey,
             Some(HotKey::new(

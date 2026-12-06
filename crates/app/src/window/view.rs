@@ -1937,7 +1937,7 @@ mod tests {
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
         let mut view = view(&host);
         host.next_edit = Some(Err("disk full".to_string()));
-        view.carry_out(Intent::GainCommit(0.5), &mut host);
+        view.carry_out(Intent::GainCommit(0.75), &mut host);
         assert_eq!(view.message.as_deref(), Some("disk full"));
 
         view.carry_out(Intent::GainCommit(0.25), &mut host);
@@ -2044,10 +2044,10 @@ mod tests {
     fn the_gain_slider_commits_once_on_release() {
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
         let mut view = view(&host);
-        view.carry_out(Intent::GainDraft(0.5), &mut host);
+        view.carry_out(Intent::GainDraft(0.75), &mut host);
         assert!(host.edits.is_empty());
-        view.carry_out(Intent::GainCommit(0.5), &mut host);
-        assert_eq!(host.edits, vec![ConfigEdit::SetMasterGain(0.5)]);
+        view.carry_out(Intent::GainCommit(0.75), &mut host);
+        assert_eq!(host.edits, vec![ConfigEdit::SetMasterGain(0.75)]);
         assert_eq!(view.gain_draft, None);
     }
 

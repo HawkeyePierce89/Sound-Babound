@@ -29,7 +29,7 @@ use std::path::Path;
 use global_hotkey::hotkey::HotKey;
 
 use crate::actions::{Action, ActionMap, AudioControl};
-use crate::config::{HotkeyOutcome, HotkeyOwner, RawConfig, SoundSource};
+use crate::config::{DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, RawConfig, SoundSource};
 use crate::config_edit::{ConfigEdit, EntryTarget};
 use crate::controller::{ConfigState, Controller, HotkeyBackend};
 use crate::hotkey_capture::{
@@ -173,7 +173,7 @@ impl WindowModel {
             rows: Vec::new(),
             stop_all: StopAll::default(),
             broken: None,
-            master_gain: 1.0,
+            master_gain: DEFAULT_MASTER_GAIN,
             minimize_to_tray: true,
             mic_enabled: false,
             name_drafts: HashMap::new(),
@@ -750,7 +750,7 @@ path = "sounds/mine.wav"
         assert_eq!(model.banner(), None);
         assert!(model.minimize_to_tray());
         assert!(!model.mic_enabled());
-        assert_eq!(model.master_gain(), 1.0);
+        assert_eq!(model.master_gain(), DEFAULT_MASTER_GAIN);
     }
 
     #[test]
@@ -814,7 +814,7 @@ path = "sounds/mine.wav"
             model.set_master_gain(9.0),
             Some(ConfigEdit::SetMasterGain(MAX_GAIN))
         );
-        assert_eq!(model.set_master_gain(1.0), None);
+        assert_eq!(model.set_master_gain(DEFAULT_MASTER_GAIN), None);
         assert_eq!(
             model.set_minimize_to_tray(false),
             Some(ConfigEdit::SetMinimizeToTray(false))
