@@ -284,7 +284,7 @@ fn mic_poll(enabled: bool, next: Option<Instant>, now: Instant) -> (bool, Option
     }
 }
 
-/// When a master gain the engine rejected is retried next: `None` with
+/// When a master or mic gain the engine rejected is retried next: `None` with
 /// nothing pending. Pure.
 fn gain_retry_deadline(pending: bool, now: Instant) -> Option<Instant> {
     pending.then(|| now + GAIN_RETRY)
@@ -933,7 +933,7 @@ impl Shell {
             changed = self.refresh_mic_status();
         }
         *next_mic_poll = next;
-        let gain = gain_retry_deadline(self.controller.retry_gain(), now);
+        let gain = gain_retry_deadline(self.controller.retry_gains(), now);
         (earliest(next, gain), changed)
     }
 

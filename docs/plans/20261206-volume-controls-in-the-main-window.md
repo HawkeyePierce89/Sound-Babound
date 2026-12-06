@@ -98,16 +98,16 @@ Design decisions:
 - Modify: `crates/app/src/controller.rs`
 - Modify: `crates/app/src/app.rs`
 
-- [ ] engine: `MicPath` records that a gains-only `set_mic` found the queue full. The flag is cleared by a successful push, by a new start or by a stop. Add `pub fn mic_gains_pending(&self) -> bool`. Extend `a_gain_change_dropped_by_a_full_queue_is_retried` to assert the flag before and after the retry
-- [ ] `AudioControl::mic_gains_pending(&self) -> bool` (default false): `Engine` implements it and `WithVirtualMic` forwards it
-- [ ] controller: after every `apply_mic`, remember whether gains are pending. `retry_gain` becomes `retry_gains`: it resends a pending master gain and, while mic gains are pending, re-applies the board's mic settings. It returns whether either is still pending. `settle_writes` clears both. Update `app.rs`'s call (`gain_retry_deadline` is unchanged)
-- [ ] controller tests, with a recording `AudioControl` (stable device settings and permission):
+- [x] engine: `MicPath` records that a gains-only `set_mic` found the queue full. The flag is cleared by a successful push, by a new start or by a stop. Add `pub fn mic_gains_pending(&self) -> bool`. Extend `a_gain_change_dropped_by_a_full_queue_is_retried` to assert the flag before and after the retry
+- [x] `AudioControl::mic_gains_pending(&self) -> bool` (default false): `Engine` implements it and `WithVirtualMic` forwards it
+- [x] controller: after every `apply_mic`, remember whether gains are pending. `retry_gain` becomes `retry_gains`: it resends a pending master gain and, while mic gains are pending, re-applies the board's mic settings. It returns whether either is still pending. `settle_writes` clears both. Update `app.rs`'s call (`gain_retry_deadline` is unchanged)
+- [x] controller tests, with a recording `AudioControl` (stable device settings and permission):
   - a `SetMicSoundGain` edit reaches `set_mic` with settings that differ from the previous ones only in `sound_gain`, and likewise `SetMicInputGain` in `mic_gain`
   - a refused gains change (the fake reports pending) is sent again by `retry_gains` until accepted, and `retry_gains` reports pending meanwhile
   - a gain edit while the mic is off sends `set_mic(None)`, and the next `SetMicEnabled(true)` carries the new gain
   - a master edit arrives as `set_master_gain` only
-- [ ] `WithVirtualMic` test: `mic_gains_pending` is forwarded
-- [ ] run `cargo test --workspace`; it must pass before Task 4
+- [x] `WithVirtualMic` test: `mic_gains_pending` is forwarded
+- [x] run `cargo test --workspace`; it must pass before Task 4
 
 ### Task 4: Headless `play` applies `master_gain`
 
