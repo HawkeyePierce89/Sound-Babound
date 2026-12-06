@@ -153,23 +153,12 @@ pub fn driver_backend() -> Option<Box<dyn DriverBackend>> {
 /// the end, so the child never blocks on a full pipe. The child is never
 /// killed: the elevated transaction it runs must finish.
 fn run_osascript(script: &str, args: &[&str]) -> io::Result<RawOutcome> {
-    let mut child = Command::new(OSASCRIPT)
-        .arg("-")
-        .args(args)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // osascript reads the whole script before it runs it or prints
-    // anything, so writing it first cannot deadlock; closing stdin ends it.
-    let written = match child.stdin.take() {
-        Some(mut stdin) => stdin.write_all(script.as_bytes()),
-        None => Ok(()),
-    };
-    // The reader thread gets the pipe only once it runs: a failed spawn must
-    // not drop the read end while osascript still runs, since a write to a
-    // closed pipe would kill it (SIGPIPE) and lose the result line.
+    // The stderr reader starts before the child, so stdout and stderr are
+    // always drained at the same time. The thread gets the pipe through a
+    // channel once the child runs (it ends with nothing if the child fails
+    // to start). Without that thread the child's stderr goes to null: read
+    // here after stdout, a child that filled its stderr pipe would never
+    // close stdout, and the runner would wait forever.
     let (pipe_tx, pipe_rx) = mpsc::channel::<ChildStderr>();
     let reader = std::thread::Builder::new()
         .name("driver-osascript-stderr".to_owned())
@@ -177,23 +166,43 @@ fn run_osascript(script: &str, args: &[&str]) -> io::Result<RawOutcome> {
             Ok(pipe) => read_bounded(pipe, MAX_STDERR),
             Err(_) => Ok(Vec::new()),
         });
-    let mut unread = child.stderr.take();
-    if reader.is_ok()
-        && let Some(pipe) = unread.take()
-        && let Err(mpsc::SendError(pipe)) = pipe_tx.send(pipe)
-    {
-        unread = Some(pipe);
+    let stderr_to = match &reader {
+        Ok(_) => Stdio::piped(),
+        Err(err) => {
+            tracing::warn!(error = %err, "no thread for the driver install's stderr; discarding it");
+            Stdio::null()
+        }
+    };
+    let mut child = Command::new(OSASCRIPT)
+        .arg("-")
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr_to)
+        .spawn()?;
+    // The reader holds the pipe from here on; it only ever ends at the
+    // pipe's EOF, so the read end is never dropped while osascript runs (a
+    // write to a closed pipe would kill it with SIGPIPE and lose the result
+    // line). The thread is alive (it blocks in `recv` until this send or
+    // the sender's drop), so the send cannot fail.
+    if let Some(pipe) = child.stderr.take() {
+        let _ = pipe_tx.send(pipe);
     }
     drop(pipe_tx);
+    // osascript reads the whole script before it runs it or prints
+    // anything, so writing it first cannot deadlock; closing stdin ends it.
+    let written = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(script.as_bytes()),
+        None => Ok(()),
+    };
     let stdout = match child.stdout.take() {
         Some(pipe) => read_bounded(pipe, crate::install::driver::MAX_STDOUT),
         None => Ok(Vec::new()),
     };
-    let stderr = match (unread, reader) {
-        // No reader thread: read stderr here, after stdout.
-        (Some(pipe), _) => read_bounded(pipe, MAX_STDERR),
-        (None, Ok(reader)) => reader.join().unwrap_or_else(|_| Ok(Vec::new())),
-        (None, Err(_)) => Ok(Vec::new()),
+    let stderr = match reader {
+        Ok(reader) => reader.join().unwrap_or_else(|_| Ok(Vec::new())),
+        Err(_) => Ok(Vec::new()),
     };
     let status = child.wait()?;
     written?;

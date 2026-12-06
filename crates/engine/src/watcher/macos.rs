@@ -131,32 +131,51 @@ struct CoreAudioGuard {
     registered: Vec<AudioObjectPropertySelector>,
 }
 
+/// Adds a listener for every selector in `selectors` through `add` (which
+/// returns CoreAudio's status), pushing each one that was added onto
+/// `registered`. A failure does not stop the rest: every selector is tried,
+/// so one refused property never costs the others (the restart listener
+/// included, which is what triggers the next re-registration). Returns the
+/// first failure.
+fn add_each(
+    selectors: &[AudioObjectPropertySelector],
+    registered: &mut Vec<AudioObjectPropertySelector>,
+    mut add: impl FnMut(AudioObjectPropertySelector) -> i32,
+) -> Result<(), WatcherError> {
+    let mut first_error = None;
+    for &selector in selectors {
+        let status = add(selector);
+        if status == 0 {
+            registered.push(selector);
+        } else if first_error.is_none() {
+            first_error = Some(WatcherError(format!(
+                "AudioObjectAddPropertyListener({selector:#x}) failed with status {status}"
+            )));
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 impl CoreAudioGuard {
     /// Add the listener for every selector; called with none registered (a
-    /// new guard, or right after `remove_all`). Stops at the first failure
-    /// and returns it; the selectors added so far stay registered (and are
-    /// removed by `remove_all`).
+    /// new guard, or right after `remove_all`). Tries every selector even
+    /// after a failure and returns the first one; the selectors added stay
+    /// registered (and are removed by `remove_all`).
     fn add_all(&mut self) -> Result<(), WatcherError> {
-        for selector in SELECTORS {
+        let client_data = self.context.as_client_data();
+        add_each(&SELECTORS, &mut self.registered, |selector| {
             let address = address(selector);
             // SAFETY: the address is valid for the call; the client data is
             // leaked, so it stays valid for every callback.
-            let status = unsafe {
+            unsafe {
                 AudioObjectAddPropertyListener(
                     SYSTEM_OBJECT,
                     NonNull::from(&address),
                     Some(listener),
-                    self.context.as_client_data(),
+                    client_data,
                 )
-            };
-            if status != 0 {
-                return Err(WatcherError(format!(
-                    "AudioObjectAddPropertyListener({selector:#x}) failed with status {status}"
-                )));
             }
-            self.registered.push(selector);
-        }
-        Ok(())
+        })
     }
 
     /// Remove every registered listener, logging any removal that fails at
@@ -188,9 +207,11 @@ impl CoreAudioGuard {
 impl WatcherGuard for CoreAudioGuard {
     /// Remove every listener and add them again. After a restart the old
     /// server's registrations may already be gone, so a failed removal is
-    /// expected and only logged at debug. A failed addition is logged; the
-    /// stall heartbeat and stream errors still rebuild a dead stream, and the
-    /// next restart event (if its listener was added) tries again.
+    /// expected and only logged at debug. Every listener is tried even after
+    /// one fails, so a single refused property keeps the others (and the
+    /// restart listener, which tries again on the next restart); the failure
+    /// is logged, and the stall heartbeat and stream errors still rebuild a
+    /// dead stream.
     fn reestablish(&mut self) {
         self.remove_all(Level::DEBUG);
         match self.add_all() {
@@ -402,6 +423,32 @@ mod tests {
         ));
         drop(guard);
         assert!(guard_closed(&rx));
+    }
+
+    #[test]
+    fn a_failed_listener_does_not_stop_the_others() {
+        let mut registered = Vec::new();
+        let mut tried = Vec::new();
+        let result = add_each(&SELECTORS, &mut registered, |selector| {
+            tried.push(selector);
+            if selector == SELECTORS[0] || selector == SELECTORS[2] {
+                -1
+            } else {
+                0
+            }
+        });
+        assert_eq!(tried, SELECTORS);
+        assert_eq!(registered, vec![SELECTORS[1], SELECTORS[3]]);
+        assert!(registered.contains(&kAudioHardwarePropertyServiceRestarted));
+        let err = result.unwrap_err();
+        assert!(
+            err.0.contains(&format!("{:#x}", SELECTORS[0])),
+            "the first failure is reported: {err}"
+        );
+
+        let mut all = Vec::new();
+        assert!(add_each(&SELECTORS, &mut all, |_| 0).is_ok());
+        assert_eq!(all, SELECTORS);
     }
 
     fn guard_closed(rx: &std::sync::mpsc::Receiver<crate::supervisor::SupervisorMsg>) -> bool {
