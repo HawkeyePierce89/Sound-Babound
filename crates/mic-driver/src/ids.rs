@@ -182,6 +182,34 @@ mod tests {
         assert_eq!(engine_builtin_inputs(), [DEVICE_NAME, DEVICE_UID]);
     }
 
+    /// The app's macOS platform file, where the implicit target's device
+    /// name and UID live.
+    const APP_MACOS: &str = include_str!("../../app/src/platform/macos.rs");
+
+    /// The string literal right after `prefix` in the app's `platform/macos.rs`.
+    fn app_literal_after(prefix: &str) -> &'static str {
+        let start = APP_MACOS
+            .find(prefix)
+            .unwrap_or_else(|| panic!("no {prefix:?} in the app's platform/macos.rs"))
+            + prefix.len();
+        let rest = &APP_MACOS[start..];
+        let open = rest.find('"').unwrap() + 1;
+        let len = rest[open..].find('"').unwrap();
+        &rest[open..open + len]
+    }
+
+    #[test]
+    fn the_app_finds_this_device_by_name_and_uid() {
+        assert_eq!(
+            app_literal_after("pub const DRIVER_DEVICE_UID: &str ="),
+            DEVICE_UID
+        );
+        assert_eq!(
+            app_literal_after("pub fn default_virtual_device() -> &'static str {"),
+            DEVICE_NAME
+        );
+    }
+
     #[test]
     fn the_info_plist_lints() {
         let output = std::process::Command::new("/usr/bin/plutil")

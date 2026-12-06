@@ -6,7 +6,8 @@
 //! launches, the capture's ack, the file picker's result, the report probes,
 //! audition exits and egui's repaint requests are forwarded into it as
 //! [`UserEvent`]s through an [`EventLoopProxy`], and so are the virtual
-//! device's presence lookups and the VB-CABLE install's steps. What they do
+//! device's presence lookups and the install's steps (VB-CABLE on Windows,
+//! the Sound-Babound Mic driver on macOS). What they do
 //! is decided by [`actions`], the [`Controller`], [`WithVirtualMic`], the
 //! window's [`WindowView`] and the pure [`lifecycle`](crate::lifecycle)
 //! decisions.
@@ -37,7 +38,11 @@ use crate::config_edit::ConfigEdit;
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
 use crate::install::ElevationOwner;
+use crate::install::driver::DriverPayload;
+use crate::install::driver_flow::{DriverEvent, DriverFlow, DriverStep};
+use crate::install::driver_runner;
 use crate::install::flow::{Effect, InstallFlow, InstallView};
+use crate::install::manifest::verify_tree;
 use crate::install::note::NoteStore;
 use crate::install::runner::{self, InstallEvent, Step};
 use crate::instance::{self, Election, Instance};
@@ -46,6 +51,7 @@ use crate::lifecycle::{
     WindowState, close_decision, open_ops,
 };
 use crate::mic_report::{self, ProbeResult, ProbeWorker};
+use crate::platform::DeviceSetup;
 use crate::presence::{
     MicToggle, Presence, PresenceRequest, PresenceResult, PresenceTracker, PresenceWorker,
     mic_toggle, refuse_edit,
@@ -97,6 +103,8 @@ pub enum UserEvent {
     Presence(PresenceResult),
     /// A step of a VB-CABLE install attempt (or of the startup cleanup).
     Install(InstallEvent),
+    /// A step of a Sound-Babound Mic driver install attempt (macOS).
+    DriverInstall(DriverEvent),
     /// An audition child exited: its report waits on the exits channel.
     AuditionExited,
     /// egui asked for a frame after `delay`.
@@ -143,6 +151,25 @@ pub fn run() -> Result<()> {
             tracing::warn!("cannot start the VB-CABLE cleanup thread: {err}");
         }
     }
+
+    // The bundled Sound-Babound Mic driver (macOS), checked once here; the
+    // install checks it again right before it asks for authorization.
+    let driver_payload = match platform::driver_payload() {
+        None => None,
+        Some(Ok(payload)) => {
+            tracing::info!(
+                "the bundled Sound-Babound Mic driver matches its manifest: {}",
+                payload.source.display()
+            );
+            Some(payload)
+        }
+        Some(Err(reason)) => {
+            tracing::info!(
+                "the Sound-Babound Mic driver cannot be installed from the app: {reason}"
+            );
+            None
+        }
+    };
 
     let config_path = match paths::ensure_default_config() {
         Ok(path) => Some(path),
@@ -202,12 +229,15 @@ pub fn run() -> Result<()> {
         presence: PresenceTracker::new(platform::detects_virtual_device()),
         presence_worker,
         install: InstallFlow::new(),
+        driver: DriverFlow::new(),
+        setup: platform::virtual_device_setup(),
         note: NoteStore::load(
             paths::ui_state_file()
                 .map_err(|err| tracing::warn!("{err:#}"))
                 .ok(),
         ),
         elevation_owner: ElevationOwner::new(),
+        driver_payload,
         tray: None,
         mic_label: String::new(),
         last_mic_status: MicStatus::Off,
@@ -217,7 +247,8 @@ pub fn run() -> Result<()> {
     shell.sync_committed_mic();
     shell.last_mic_status = shell.mic_status();
     shell.mic_label = shell.current_mic_label();
-    let view = WindowView::new(&shell.host(None), auditions, ViewPlatform::current());
+    let view_platform = ViewPlatform::current(shell.driver_payload.is_some());
+    let view = WindowView::new(&shell.host(None), auditions, view_platform);
     let mut app = App {
         shell,
         view,
@@ -265,6 +296,63 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// Which install the window offers: the one the platform's
+/// [`DeviceSetup`] names. Pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallKind {
+    /// VB-CABLE (Windows; also where nothing is installed: its flow then
+    /// stays idle).
+    VbCable,
+    /// The Sound-Babound Mic driver the bundle carries (macOS).
+    Driver,
+}
+
+fn install_kind(setup: DeviceSetup) -> InstallKind {
+    match setup {
+        DeviceSetup::Driver { .. } => InstallKind::Driver,
+        DeviceSetup::VbCable | DeviceSetup::Hint(_) => InstallKind::VbCable,
+    }
+}
+
+/// What the shell does for an install flow's effects; tests record it.
+trait EffectSteps {
+    /// Start a fresh presence epoch and report the change.
+    fn fresh_presence(&mut self);
+    /// Turn "Mic to call" on and tell the flow of `kind` how that went.
+    fn enable_mic(&mut self, kind: InstallKind);
+    /// Persist the post-install note as pending.
+    fn arm_note(&mut self);
+}
+
+/// The steps a driver runner that could not start sends for it, `reason`
+/// being why: its result, then its end, so the flow offers the button again.
+fn unstarted_runner(reason: String) -> [DriverStep; 2] {
+    [DriverStep::Failed(reason), DriverStep::Finished]
+}
+
+/// Carries out the effects of the flow of `kind`, in order. `Run` is not
+/// one: only the install button starts a runner. Pure.
+fn carry_out(kind: InstallKind, effects: Vec<Effect>, steps: &mut impl EffectSteps) {
+    for effect in effects {
+        match effect {
+            Effect::Run(_) => {}
+            Effect::FreshPresence => steps.fresh_presence(),
+            Effect::EnableMic => steps.enable_mic(kind),
+            Effect::ArmNote => steps.arm_note(),
+        }
+    }
+}
+
+/// The earlier of both install flows' deadlines. Pure.
+fn installs_due(vbcable: &InstallFlow, driver: &DriverFlow) -> Option<Instant> {
+    earliest(vbcable.next_due(), driver.next_due())
+}
+
+/// Whether either install flow asks for fast presence lookups. Pure.
+fn installs_fast(vbcable: &InstallFlow, driver: &DriverFlow) -> bool {
+    vbcable.fast_presence() || driver.fast_presence()
 }
 
 /// The loop's next wake-up for the work it does whether or not a window
@@ -394,12 +482,21 @@ struct Shell {
     /// The VB-CABLE install from the window. Owned here, so hiding the
     /// window cancels nothing and a reopened one shows where it stands.
     install: InstallFlow,
+    /// The Sound-Babound Mic driver install from the window (macOS), owned
+    /// here for the same reasons. Idle on other platforms.
+    driver: DriverFlow,
+    /// How the user gets the virtual device: which flow the button starts
+    /// and the window shows.
+    setup: DeviceSetup,
     /// The post-install note's persisted state.
     note: NoteStore,
     /// The window that owns the install's elevation prompt: set when a
     /// window is created, cleared before it is destroyed, read by the
     /// install runner right before the launch.
     elevation_owner: ElevationOwner,
+    /// The bundled Sound-Babound Mic driver that matched its manifest at
+    /// startup (macOS); `None` elsewhere or when it did not.
+    driver_payload: Option<DriverPayload>,
     /// The tray icon; `None` before `resumed`, after quit, or when it could
     /// not be created.
     tray: Option<Box<dyn TrayHost>>,
@@ -467,18 +564,97 @@ impl Shell {
         let (target, enabled) = (mic.target(), mic.enabled);
         let before = self.presence.state();
         self.presence.set_target(target.clone());
-        self.install.config_changed(target, enabled);
+        self.install.config_changed(target.clone(), enabled);
+        self.driver.config_changed(target, enabled);
         // A target change ends a device wait, and with it the fast pace.
-        self.presence.set_fast(self.install.fast_presence());
+        self.set_presence_pace();
         // A new target is unknown until its first answer: the flow and the
         // tray must not keep the old target's presence.
         self.presence_changed(before);
     }
 
-    /// The install button: a new attempt, run on its own thread. Refused
-    /// while an attempt runs. Anything that keeps the runner from starting
-    /// fails the attempt.
+    /// Looks the device up fast while either install asks for it.
+    fn set_presence_pace(&mut self) {
+        self.presence
+            .set_fast(installs_fast(&self.install, &self.driver));
+    }
+
+    /// The install the window shows: the platform's.
+    fn install_view(&self) -> InstallView {
+        match install_kind(self.setup) {
+            InstallKind::VbCable => self.install.view(),
+            InstallKind::Driver => self.driver.view(),
+        }
+    }
+
+    /// The install button: a new attempt of the platform's install.
     fn start_install(&mut self) {
+        match install_kind(self.setup) {
+            InstallKind::VbCable => self.start_vbcable_install(),
+            InstallKind::Driver => self.start_driver_install(),
+        }
+    }
+
+    /// The driver install button: a new attempt, run on its own thread.
+    /// The flow refuses it unless the committed target is the platform's
+    /// device, the device is absent, the bundled driver matched at startup
+    /// and no attempt runs. Anything that keeps the runner from starting
+    /// fails the attempt.
+    fn start_driver_install(&mut self) {
+        let mic = self.controller.map().mic();
+        let Some(Effect::Run(attempt)) = self.driver.start(
+            mic.target(),
+            mic.enabled,
+            self.presence.state(),
+            self.driver_payload.is_some(),
+        ) else {
+            return;
+        };
+        tracing::info!(attempt, "installing the Sound-Babound Mic driver");
+        let proxy = self.proxy.clone();
+        let started = (|| -> Result<()> {
+            let backend = platform::driver_backend()
+                .context("the driver install is not available on this system")?;
+            let payload = self
+                .driver_payload
+                .clone()
+                .context("this app carries no installable driver")?;
+            driver_runner::run_attempt(backend, payload, verify_tree, attempt, move |event| {
+                let _ = proxy.send_event(UserEvent::DriverInstall(event));
+            })
+            .context("cannot start the install thread")
+        })();
+        if let Err(err) = started {
+            for step in unstarted_runner(format!("{err:#}")) {
+                self.on_driver_install(DriverEvent { attempt, step });
+            }
+        }
+        self.set_presence_pace();
+    }
+
+    /// A step of a driver install attempt.
+    fn on_driver_install(&mut self, event: DriverEvent) {
+        match &event.step {
+            DriverStep::Failed(reason) => {
+                tracing::error!("the Sound-Babound Mic driver install failed: {reason}")
+            }
+            DriverStep::Unknown(diagnostic) => tracing::warn!(
+                "the Sound-Babound Mic driver install's result is unknown: {diagnostic}"
+            ),
+            step => tracing::info!(
+                attempt = event.attempt,
+                ?step,
+                "Sound-Babound Mic driver install"
+            ),
+        }
+        let effects = self.driver.event(event, Instant::now());
+        self.install_effects(InstallKind::Driver, effects);
+    }
+
+    /// The VB-CABLE install button: a new attempt, run on its own thread.
+    /// Refused while an attempt runs. Anything that keeps the runner from
+    /// starting fails the attempt.
+    fn start_vbcable_install(&mut self) {
         let mic = self.controller.map().mic();
         let Some(Effect::Run(attempt)) = self.install.start(mic.target(), mic.enabled) else {
             return;
@@ -502,7 +678,7 @@ impl Shell {
                 step: Step::Failed(format!("{err:#}")),
             });
         }
-        self.presence.set_fast(self.install.fast_presence());
+        self.set_presence_pace();
     }
 
     /// A step of an install attempt.
@@ -513,39 +689,35 @@ impl Shell {
             step => tracing::debug!(attempt = event.attempt, ?step, "VB-CABLE install"),
         }
         let effects = self.install.event(event, Instant::now());
-        self.install_effects(effects);
+        self.install_effects(InstallKind::VbCable, effects);
     }
 
-    /// Carries out the install flow's effects, then sets the presence
-    /// lookups' pace for its state.
-    fn install_effects(&mut self, effects: Vec<Effect>) {
-        for effect in effects {
-            match effect {
-                // Only the install button starts a runner.
-                Effect::Run(_) => {}
-                Effect::EnableMic => self.enable_mic_after_install(),
-                Effect::ArmNote => {
-                    if let Err(err) = self.note.arm() {
-                        tracing::warn!("{err:#}; the post-install note is not kept");
-                    }
-                }
-            }
-        }
-        self.presence.set_fast(self.install.fast_presence());
+    /// Carries out the effects of the flow of `kind`, then sets the
+    /// presence lookups' pace for both flows' states.
+    fn install_effects(&mut self, kind: InstallKind, effects: Vec<Effect>) {
+        carry_out(kind, effects, self);
+        self.set_presence_pace();
     }
 
-    /// Turns "Mic to call" on after the install found its device, and tells
-    /// the flow how that went (the window shows a failure apart from the
-    /// install's result).
-    fn enable_mic_after_install(&mut self) {
+    /// Turns "Mic to call" on after an install found its device, and tells
+    /// the flow of `kind` how that went (the window shows a failure apart
+    /// from the install's result).
+    fn enable_mic_after_install(&mut self, kind: InstallKind) {
         let result = self.controller.edit(ConfigEdit::SetMicEnabled(true));
         let saved = result.is_ok();
+        let device = match kind {
+            InstallKind::VbCable => "VB-CABLE",
+            InstallKind::Driver => "the Sound-Babound Mic driver",
+        };
         match &result {
-            Ok(()) => tracing::info!("VB-CABLE is installed; Mic to call is on"),
+            Ok(()) => tracing::info!("{device} is installed; Mic to call is on"),
             Err(err) => tracing::error!("{err:#}; Mic to call stays off"),
         }
-        self.install
-            .enable_result(result.map_err(|err| format!("{err:#}")));
+        let result = result.map_err(|err| format!("{err:#}"));
+        match kind {
+            InstallKind::VbCable => self.install.enable_result(result),
+            InstallKind::Driver => self.driver.enable_result(result),
+        }
         if saved {
             self.view_stale = true;
             self.sync_committed_mic();
@@ -553,26 +725,35 @@ impl Shell {
         }
     }
 
-    /// Moves the install on at its timers: the slow-setup warning, the end
-    /// of a zero exit's device wait or of a non-zero exit's window. Returns
-    /// its next deadline and whether its state changed: the window is then
-    /// redrawn and the tray refreshed, whether or not the change had
-    /// effects.
+    /// Moves both installs on at their timers: the slow-setup warning, the
+    /// end of a zero exit's device wait or of a non-zero exit's window
+    /// (VB-CABLE), the end of the restart's or the device's confirmation
+    /// (the driver). Returns the earlier of their next deadlines and whether
+    /// a state changed: the window is then redrawn and the tray refreshed,
+    /// whether or not the change had effects.
     fn tick_install(&mut self, now: Instant) -> (Option<Instant>, bool) {
-        let changed = self.install.tick(now);
+        let vbcable = self.install.tick(now);
+        let driver = self.driver.tick(now);
+        let changed = vbcable || driver;
         if changed {
-            self.presence.set_fast(self.install.fast_presence());
+            self.set_presence_pace();
             self.refresh_tray();
         }
-        (self.install.next_due(), changed)
+        (installs_due(&self.install, &self.driver), changed)
     }
 
-    /// The post-install note, while it shows.
+    /// The post-install note, while it shows: with the platform's install's
+    /// failed auto-enable, and whether the mic is on with its capture denied.
     fn post_install_note(&self) -> Option<PostInstallNote> {
+        let enable_error = match install_kind(self.setup) {
+            InstallKind::VbCable => self.install.enable_error(),
+            InstallKind::Driver => self.driver.enable_error(),
+        };
         self.note
             .shows(&self.controller.map().mic().target(), self.presence.state())
             .then(|| PostInstallNote {
-                enable_error: self.install.enable_error().map(str::to_owned),
+                enable_error: enable_error.map(str::to_owned),
+                capture_denied: self.controller.capture_denied(),
             })
     }
 
@@ -612,15 +793,18 @@ impl Shell {
     }
 
     /// Whether the presence differs from `before`; a change is logged,
-    /// told to the install flow and refreshes the tray.
+    /// told to both install flows and refreshes the tray.
     fn presence_changed(&mut self, before: Presence) -> bool {
         let now = self.presence.state();
         if now == before {
             return false;
         }
         tracing::debug!(?before, ?now, "virtual device presence changed");
-        let effects = self.install.presence(now, Instant::now());
-        self.install_effects(effects);
+        let at = Instant::now();
+        let effects = self.install.presence(now, at);
+        self.install_effects(InstallKind::VbCable, effects);
+        let effects = self.driver.presence(now, at);
+        self.install_effects(InstallKind::Driver, effects);
         self.refresh_tray();
         true
     }
@@ -861,7 +1045,7 @@ impl WindowHost for Host<'_> {
     }
 
     fn install_state(&self) -> InstallView {
-        self.shell.install.view()
+        self.shell.install_view()
     }
 
     fn start_install(&mut self) {
@@ -875,6 +1059,24 @@ impl WindowHost for Host<'_> {
     fn dismiss_note(&mut self) {
         if let Err(err) = self.shell.note.dismiss() {
             tracing::warn!("{err:#}; the dismissal is not kept");
+        }
+    }
+}
+
+impl EffectSteps for Shell {
+    fn fresh_presence(&mut self) {
+        let before = self.presence.state();
+        self.presence.fresh_epoch();
+        self.presence_changed(before);
+    }
+
+    fn enable_mic(&mut self, kind: InstallKind) {
+        self.enable_mic_after_install(kind);
+    }
+
+    fn arm_note(&mut self) {
+        if let Err(err) = self.note.arm() {
+            tracing::warn!("{err:#}; the post-install note is not kept");
         }
     }
 }
@@ -1185,6 +1387,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Install(event) => {
                 self.shell.on_install(event);
+                self.sync_view();
+                self.request_redraw();
+            }
+            UserEvent::DriverInstall(event) => {
+                self.shell.on_driver_install(event);
                 self.sync_view();
                 self.request_redraw();
             }
@@ -1558,6 +1765,185 @@ mod tests {
             .find(|(at, seen)| *at >= from && *seen == state)
             .map(|(at, _)| *at)
             .unwrap_or_else(|| panic!("{state:?} never seen after {from:?}"))
+    }
+
+    #[test]
+    fn the_platform_setup_picks_the_install() {
+        assert_eq!(
+            install_kind(DeviceSetup::Driver { hint: "x" }),
+            InstallKind::Driver
+        );
+        assert_eq!(install_kind(DeviceSetup::VbCable), InstallKind::VbCable);
+        assert_eq!(install_kind(DeviceSetup::Hint("x")), InstallKind::VbCable);
+    }
+
+    /// Records the shell's effect steps in order.
+    #[derive(Default)]
+    struct Recorder(Vec<String>);
+
+    impl EffectSteps for Recorder {
+        fn fresh_presence(&mut self) {
+            self.0.push("fresh".into());
+        }
+
+        fn enable_mic(&mut self, kind: InstallKind) {
+            self.0.push(format!("enable {kind:?}"));
+        }
+
+        fn arm_note(&mut self) {
+            self.0.push("note".into());
+        }
+    }
+
+    #[test]
+    fn effects_are_carried_out_in_order_for_the_flow_that_asked() {
+        let mut steps = Recorder::default();
+        carry_out(
+            InstallKind::Driver,
+            vec![
+                Effect::Run(1),
+                Effect::ArmNote,
+                Effect::FreshPresence,
+                Effect::EnableMic,
+            ],
+            &mut steps,
+        );
+        carry_out(
+            InstallKind::VbCable,
+            vec![Effect::EnableMic, Effect::ArmNote],
+            &mut steps,
+        );
+        assert_eq!(
+            steps.0,
+            ["note", "fresh", "enable Driver", "enable VbCable", "note"]
+        );
+    }
+
+    #[test]
+    fn the_driver_flow_drives_the_effects_through_to_the_mic() {
+        use crate::config::MicConfig;
+        use crate::install::driver_flow::{Cleanup, RestartRequest};
+
+        let now = Instant::now();
+        let target = MicConfig::default().target();
+        let mut driver = DriverFlow::new();
+        let Some(Effect::Run(attempt)) = driver.start(target, false, Presence::Absent, true) else {
+            panic!("the click starts an attempt");
+        };
+        let mut steps = Recorder::default();
+        for step in [
+            DriverStep::Committed {
+                pid: Some(9),
+                restart: RestartRequest::Requested,
+                cleanup: Cleanup::Done,
+            },
+            DriverStep::ServerReplaced,
+        ] {
+            let effects = driver.event(DriverEvent { attempt, step }, now);
+            carry_out(InstallKind::Driver, effects, &mut steps);
+        }
+        let effects = driver.presence(Presence::Present, now);
+        carry_out(InstallKind::Driver, effects, &mut steps);
+        assert_eq!(steps.0, ["note", "fresh", "enable Driver"]);
+    }
+
+    #[test]
+    fn a_driver_runner_that_cannot_start_ends_the_attempt() {
+        use crate::config::MicConfig;
+        use crate::install::flow::{InstallState, OfferNote};
+
+        // What `start_driver_install` sends when the runner cannot start:
+        // the button is offered again, with the reason.
+        let target = MicConfig::default().target();
+        let mut driver = DriverFlow::new();
+        let Some(Effect::Run(attempt)) =
+            driver.start(target.clone(), false, Presence::Absent, true)
+        else {
+            panic!("the click starts an attempt");
+        };
+        let now = Instant::now();
+        for step in unstarted_runner("no backend".into()) {
+            assert!(driver.event(DriverEvent { attempt, step }, now).is_empty());
+        }
+        assert_eq!(
+            driver.view().state,
+            InstallState::Offer {
+                note: OfferNote::Failed("no backend".into())
+            }
+        );
+        assert!(!driver.attempt_running());
+        assert!(
+            driver
+                .start(target, false, Presence::Absent, true)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_background_step_wakes_for_either_installs_deadline() {
+        use crate::config::MicConfig;
+        use crate::install::driver_flow::{Cleanup, RestartRequest};
+        use crate::install::flow::DEVICE_WAIT;
+
+        let now = Instant::now();
+        let target = MicConfig::default().target();
+        let mut vbcable = InstallFlow::new();
+        let mut driver = DriverFlow::new();
+        assert_eq!(installs_due(&vbcable, &driver), None);
+        assert!(!installs_fast(&vbcable, &driver));
+
+        // The VB-CABLE setup runs: its slow warning is due in minutes.
+        let Some(Effect::Run(vb_attempt)) = vbcable.start(target.clone(), false) else {
+            panic!("the click starts an attempt");
+        };
+        vbcable.event(
+            InstallEvent {
+                attempt: vb_attempt,
+                step: Step::Installing,
+            },
+            now,
+        );
+        let slow = vbcable.next_due();
+        assert!(slow.is_some_and(|at| at > now + DEVICE_WAIT));
+        assert_eq!(installs_due(&vbcable, &driver), slow);
+
+        // The driver was committed: its window ends sooner, and wins.
+        let Some(Effect::Run(attempt)) = driver.start(target, false, Presence::Absent, true) else {
+            panic!("the click starts an attempt");
+        };
+        driver.event(
+            DriverEvent {
+                attempt,
+                step: DriverStep::Committed {
+                    pid: Some(9),
+                    restart: RestartRequest::Requested,
+                    cleanup: Cleanup::Done,
+                },
+            },
+            now,
+        );
+        let window = Some(now + DEVICE_WAIT);
+        assert_eq!(installs_due(&vbcable, &driver), window);
+        assert!(installs_fast(&vbcable, &driver));
+
+        let mut tracker = PresenceTracker::new(true);
+        tracker.set_target(MicConfig::default().target());
+        let late = Some(now + Duration::from_secs(3600));
+        let (request, _) =
+            schedule_background(&mut tracker, late, installs_due(&vbcable, &driver), now);
+        let request = request.expect("a new target's lookup is due at once");
+        tracker.finished(request.id, request.generation, &Ok(None), now);
+        tracker.set_fast(installs_fast(&vbcable, &driver));
+        // The fast lookup comes before the window's end.
+        let (_, next) =
+            schedule_background(&mut tracker, late, installs_due(&vbcable, &driver), now);
+        assert!(next.is_some_and(|at| at < now + DEVICE_WAIT), "{next:?}");
+        // Without a lookup due sooner, the driver's window is the wake-up.
+        let mut off = PresenceTracker::new(false);
+        assert_eq!(
+            schedule_background(&mut off, late, installs_due(&vbcable, &driver), now),
+            (None, window)
+        );
     }
 
     #[test]

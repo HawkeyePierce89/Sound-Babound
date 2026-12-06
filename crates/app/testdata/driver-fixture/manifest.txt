@@ -1,0 +1,7 @@
+sound-babound-mic-manifest 1
+arch arm64
+arch x86_64
+dir Contents
+file Contents/Info.plist 245 11e88cbd0c0b2a57166aad186ad831df91af20adf8cd282225bda2d7677f2957
+dir Contents/MacOS
+file Contents/MacOS/Fixture 52 2d44a66f123100e0c3ac1c929fb77b973b2511601c7447e19af114e24cc49a23

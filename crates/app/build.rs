@@ -10,6 +10,12 @@
 //! embed, fails too. This script only reads the environment, prints the
 //! `rerun-if` lines, watches the pack and prints the decision's warning and
 //! `pack.rs`. It never touches the network.
+//!
+//! It also binds the Sound-Babound Mic driver manifest: the decision is
+//! `src/install/driver_embed.rs` (included the same way, with
+//! `src/install/manifest.rs`), which writes `driver_manifest.rs`, `None`
+//! unless `SOUND_BABOUND_DRIVER_MANIFEST` names a valid manifest in a macOS
+//! build (`scripts/bundle-macos.sh` sets it).
 
 use std::env;
 use std::fs;
@@ -23,10 +29,17 @@ mod pin;
 #[path = "src/install/embed.rs"]
 mod embed;
 
+#[allow(dead_code)]
+#[path = "src/install/manifest.rs"]
+mod manifest;
+
+#[path = "src/install/driver_embed.rs"]
+mod driver_embed;
+
 fn main() -> ExitCode {
     // `pin.rs` compiles its pack check only outside the app's own build
-    // (here, and in the app's tests), since `sha2` is not a dependency of the
-    // shipped app.
+    // (here, and in the app's tests), since the shipped app never checks the
+    // pack against the pin.
     println!("cargo::rustc-cfg=babound_app");
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -65,7 +78,27 @@ fn run() -> Result<(), String> {
     }
     let pack_rs = out_dir.join("pack.rs");
     fs::write(&pack_rs, decision.generated)
-        .map_err(|e| format!("cannot write {}: {e}", pack_rs.display()))
+        .map_err(|e| format!("cannot write {}: {e}", pack_rs.display()))?;
+
+    bind_driver_manifest(&out_dir)
+}
+
+/// Writes `driver_manifest.rs` from [`driver_embed::decide`]. An empty
+/// variable counts as unset. Watching the variable makes switching back to
+/// no manifest rebuild; watching the file makes a new manifest rebuild.
+fn bind_driver_manifest(out_dir: &Path) -> Result<(), String> {
+    println!("cargo::rerun-if-env-changed={}", driver_embed::VARIABLE);
+    let path = env::var_os(driver_embed::VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if let Some(path) = &path {
+        println!("cargo::rerun-if-changed={}", path.display());
+    }
+    let generated =
+        driver_embed::decide(&target_cfg("CARGO_CFG_TARGET_OS"), path.as_deref(), out_dir)?;
+    let driver_rs = out_dir.join("driver_manifest.rs");
+    fs::write(&driver_rs, generated)
+        .map_err(|e| format!("cannot write {}: {e}", driver_rs.display()))
 }
 
 /// Reruns when the pack appears, changes or goes away. Cargo reruns a

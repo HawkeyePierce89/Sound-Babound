@@ -12,7 +12,8 @@ use tray_icon::TrayIconBuilder;
 use winit::event_loop::{ActiveEventLoop, EventLoopBuilder};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
-use super::{HotkeyKeys, HotkeyStyle, MicrophoneAccess};
+use super::{DeviceSetup, HotkeyKeys, HotkeyStyle, MicrophoneAccess};
+use crate::install::manifest::Arch;
 use crate::lifecycle::OpenPlatform;
 use crate::tray::{TrayHost, TrayModel};
 use crate::tray_menu::IconTray;
@@ -147,6 +148,18 @@ pub fn default_virtual_device_preference() -> Option<&'static str> {
     None
 }
 
+/// The CoreAudio device UID of the Sound-Babound Mic driver's device
+/// (`crates/mic-driver/src/ids.rs`, which a driver test checks against
+/// this).
+pub const DRIVER_DEVICE_UID: &str = "SoundBaboundMic_Device_UID";
+
+/// The exact device UID the implicit target (no `[mic] virtual_device` in
+/// the config) matches: the driver's, so a lookalike device that merely
+/// carries its name is never taken for it.
+pub fn default_virtual_device_uid() -> Option<&'static str> {
+    Some(DRIVER_DEVICE_UID)
+}
+
 /// The inputs the capture must never open. A virtual cable's input carries
 /// the same name as its output, so the pattern alone covers it. The engine
 /// adds the driver's own device on top, whatever the pattern
@@ -159,6 +172,14 @@ pub fn virtual_input_exclusions(pattern: &str) -> Vec<String> {
 pub fn virtual_mic_hint() -> &'static str {
     "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), then choose \
      \"Sound-Babound Mic\" as the microphone in the call app"
+}
+
+/// How the user gets the virtual microphone: the driver the app bundle
+/// carries, with the hint for a bundle that carries no installable one.
+pub fn virtual_device_setup() -> DeviceSetup {
+    DeviceSetup::Driver {
+        hint: virtual_mic_hint(),
+    }
 }
 
 /// The tray status when no output matches the virtual device pattern.
@@ -193,6 +214,38 @@ fn access_of(permission: AVAudioApplicationRecordPermission) -> MicrophoneAccess
         AVAudioApplicationRecordPermission::Denied => MicrophoneAccess::Denied,
         AVAudioApplicationRecordPermission::Undetermined => MicrophoneAccess::Undetermined,
         _ => MicrophoneAccess::Unknown,
+    }
+}
+
+/// The machine's native architecture, for the bundled driver's slice
+/// check: `hw.optional.arm64` reads 1 on Apple silicon, also for a process
+/// under Rosetta, so an Intel-only driver is refused there. On an Intel
+/// Mac the key reads 0 or does not exist.
+pub fn native_arch() -> Option<Arch> {
+    let mut value: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated, `value` and `size` are valid for
+    // writes and `size` is `value`'s size; no new value is set.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"hw.optional.arm64".as_ptr(),
+            (&raw mut value).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let read = (result == 0 && size == std::mem::size_of::<libc::c_int>()).then_some(value);
+    Some(arch_of(read))
+}
+
+/// The native architecture from `hw.optional.arm64`'s value (`None` when it
+/// could not be read).
+fn arch_of(arm64: Option<libc::c_int>) -> Arch {
+    if arm64 == Some(1) {
+        Arch::Arm64
+    } else {
+        Arch::X86_64
     }
 }
 
@@ -237,6 +290,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_read_arm64_flag_means_apple_silicon() {
+        assert_eq!(arch_of(Some(1)), Arch::Arm64);
+        assert_eq!(arch_of(Some(0)), Arch::X86_64);
+        assert_eq!(arch_of(None), Arch::X86_64);
+    }
+
+    #[test]
+    fn this_machine_has_a_native_arch() {
+        let arch = native_arch().unwrap();
+        // An x86_64 test binary may run natively or under Rosetta.
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(arch, Arch::Arm64);
+        }
+    }
+
+    #[test]
     fn hotkeys_show_as_symbols() {
         assert_eq!(hotkey_style(), HotkeyStyle::Symbols);
     }
@@ -246,12 +315,22 @@ mod tests {
         assert_eq!(default_virtual_device(), "Sound-Babound Mic");
         assert_eq!(default_virtual_device_preference(), None);
         assert_eq!(
+            default_virtual_device_uid(),
+            Some("SoundBaboundMic_Device_UID")
+        );
+        assert_eq!(
             virtual_input_exclusions("Sound-Babound Mic"),
             ["Sound-Babound Mic"]
         );
         assert_eq!(virtual_input_exclusions("BlackHole"), ["BlackHole"]);
         assert!(virtual_mic_hint().contains("scripts/install-driver-macos.sh"));
         assert!(virtual_mic_hint().contains("\"Sound-Babound Mic\" as the microphone"));
+        assert_eq!(
+            virtual_device_setup(),
+            DeviceSetup::Driver {
+                hint: virtual_mic_hint()
+            }
+        );
         assert_eq!(
             virtual_mic_not_found(),
             "not found, install the Sound-Babound Mic driver"

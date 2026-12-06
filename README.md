@@ -18,7 +18,7 @@ Features:
 - an optional virtual microphone ("Mic to call"): the sounds, mixed with your real microphone, go into a voice or video call through a virtual audio device: on macOS the app's own "Sound-Babound Mic" driver, on Windows VB-CABLE, on Linux devices the app creates itself (see [Virtual microphone](#virtual-microphone))
 - a `mic-check` command that reports whether the virtual microphone can work
 
-Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). So far only macOS has been run on real hardware, and the macOS virtual microphone driver ("Sound-Babound Mic") not yet. Windows x64 and Linux x64 are compile-checked (so the one-click VB-CABLE install has not been tried on a real Windows machine yet); Windows arm64 and Linux aarch64 builds have not been tried yet.
+Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). So far only macOS has been run on real hardware, and the macOS virtual microphone driver ("Sound-Babound Mic") not yet, nor its install from the app. Windows x64 and Linux x64 are compile-checked (so the one-click VB-CABLE install has not been tried on a real Windows machine yet); Windows arm64 and Linux aarch64 builds have not been tried yet.
 
 ## Building
 
@@ -86,7 +86,7 @@ The window lists the sounds in the same order as the tray menu: the twelve built
 
 "Add sound…" under the list picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and "Settings", which switches to the settings: "Minimize to tray", the "Stop all" hotkey and the master volume.
 
-On macOS and Windows the app checks every few seconds whether the virtual device that `[mic] virtual_device` names is there, whether "Mic to call" is on or off and whether the window is shown or not. While it is missing, "Mic to call" cannot be turned on (in the window and in the tray; its tooltip and the tray item say why), though it can always be turned off, and the window shows a block above the list that explains what is missing and how to get it (see [Virtual microphone](#virtual-microphone)). If you set `virtual_device` yourself, the block names that device and offers nothing to install; any value you write counts as your own choice, even the default spelled out, so remove the key (or leave it blank) to get the Windows install button back. On Linux the app creates the device itself, so none of this appears.
+On macOS and Windows the app checks every few seconds whether the virtual device that `[mic] virtual_device` names is there, whether "Mic to call" is on or off and whether the window is shown or not. While it is missing, "Mic to call" cannot be turned on (in the window and in the tray; its tooltip and the tray item say why), though it can always be turned off, and the window shows a block above the list that explains what is missing and how to get it (see [Virtual microphone](#virtual-microphone)). If you set `virtual_device` yourself, the block names that device and offers nothing to install; any value you write counts as your own choice, even the default spelled out, so remove the key (or leave it blank) to get the install button back (VB-CABLE on Windows, the Sound-Babound Mic driver on macOS). On Linux the app creates the device itself, so none of this appears.
 
 Every change is written to the config file at once; there is no Save button. A change that cannot be saved is shown in the window and changes nothing. While the config file does not load, the window shows the error with a Reload button, and nothing can be changed until the file is fixed and reloaded.
 
@@ -129,7 +129,7 @@ sound-babound mic-check
 
 - the config file it read (a missing or malformed file means the defaults, with a note; it never creates the file);
 - whether "Mic to call" is on;
-- the virtual device pattern, and the output device it matches with its sample rate, channel count and sample format;
+- the virtual device pattern, and the output device it matches with its sample rate, channel count and sample format. On macOS, while `virtual_device` is not set, it shows the device ID the Sound-Babound Mic driver is found by (`SoundBaboundMic_Device_UID`) instead of the pattern: the app then matches that exact ID, not the name;
 - the input the microphone passthrough would use and its format, including when the default input is the virtual device itself and the app would refuse it;
 - the microphone permission (on macOS). This is the permission of the terminal you run `mic-check` from, not of `Sound-Babound.app`; the app's own tray status line and window show the app's own. Before macOS 14 the permission cannot be read and is reported as unknown;
 - a final verdict, "available", "sounds only" (the call would hear the sounds but not your voice) or "unavailable", with the reasons and what to do about them.
@@ -207,8 +207,8 @@ mic_gain = 1.0                 # volume of your microphone in the call, 0.0 to 4
 
 | Key              | Default | Meaning |
 |------------------|---------|---------|
-| `enabled`        | `false` | Turns the virtual microphone on. "Mic to call" in the window or the tray flips this value in the file, keeping your comments and other keys; a VB-CABLE install from the window sets it to true once its device shows up. |
-| `virtual_device` | `"Sound-Babound Mic"` on macOS, `"CABLE Input"` on Windows, `"sound_babound_sink"` on Linux | The output device the call mix is written to: the first output whose name or id contains this text, ignoring case. A missing or blank value means the default. No default has a preference among several matches, and neither does a pattern you set yourself: the first matching output is used. On macOS the default is the app's own driver (see [macOS](#macos)); set `"BlackHole"` or the name of another cable's output to use that instead. On Linux the app creates its own devices whatever this says (see [Linux](#linux)). |
+| `enabled`        | `false` | Turns the virtual microphone on. "Mic to call" in the window or the tray flips this value in the file, keeping your comments and other keys; an install from the window (VB-CABLE on Windows, the Sound-Babound Mic driver on macOS) sets it to true once its device shows up. |
+| `virtual_device` | `"Sound-Babound Mic"` on macOS, `"CABLE Input"` on Windows, `"sound_babound_sink"` on Linux | The output device the call mix is written to: the first output whose name or id contains this text, ignoring case. A missing or blank value means the default. No default has a preference among several matches, and neither does a pattern you set yourself: the first matching output is used. On macOS the default is the app's own driver (see [macOS](#macos)), and while the key is missing or blank the app finds that device by its exact CoreAudio UID rather than by name, so another output with a similar name is never picked; set `"BlackHole"` or the name of another cable's output to use that instead. On Linux the app creates its own devices whatever this says (see [Linux](#linux)). |
 | `sound_gain`     | `1.0`   | Volume of the sounds in the call, on top of their own gain and `master_gain`. It does not change what you hear. |
 | `mic_gain`       | `1.0`   | Volume of your microphone in the call. |
 
@@ -232,9 +232,47 @@ The virtual microphone is off by default, and while it is off the app opens no e
 
 ### macOS
 
-On macOS the virtual microphone is "Sound-Babound Mic", a CoreAudio driver that is part of this project (`crates/mic-driver`). The app plays the call mix into the device, and the call app picks the same device as its microphone. It needs macOS 11 or later, on Apple Silicon or Intel. The app does not install the driver itself; you install it once with a script.
+On macOS the virtual microphone is "Sound-Babound Mic", a CoreAudio driver that is part of this project (`crates/mic-driver`). The app plays the call mix into the device, and the call app picks the same device as its microphone. It needs macOS 11 or later, on Apple Silicon or Intel. The app bundle carries the driver, and the main window installs it with one button. You can still install it with the scripts instead.
+
+The in-app install has not been tried on a real Mac yet. Treat it as untested until it has passed its own end-to-end check on a real system. A successful install with the scripts says nothing about it, since the two routes share only the driver and the install guard.
 
 Upgrading from a version that used BlackHole: the macOS default for `virtual_device` is now "Sound-Babound Mic". A `config.toml` written by an older version has `# virtual_device = "BlackHole"` commented out (and a comment above it that still names BlackHole as the default), so it now uses the new default and the tray says the device is not found until the driver is installed. To keep using BlackHole instead, uncomment that line (see the BlackHole paragraph below).
+
+1. Build the app bundle:
+
+   ```sh
+   scripts/bundle-macos.sh
+   ```
+
+   This builds the driver (with `scripts/build-driver-macos.sh`, see below) and the release binary, and assembles `target/release/Sound-Babound.app` with the driver inside (`Contents/PlugIns/SoundBaboundMic.driver`). A list of the driver's files, their sizes and their SHA-256 digests is built into the app, and the app installs the driver only while the bundled copy matches it exactly. The bundle is signed ad hoc for this machine (with `SOUND_BABOUND_SIGN_IDENTITY` set, with that identity, like the driver). It is not notarized, so it is meant to run where it was built. Start it from Finder or with `open target/release/Sound-Babound.app`. macOS only asks for, and remembers, the microphone permission for an app bundle. The bare binary started from a terminal gets the terminal's permission instead, and it carries no driver to install.
+2. Install the driver, either from the app (below) or with the scripts (further below). Apps that were already running (the call app in particular) may need a restart to see the new device.
+3. Turn on "Mic to call" if it is not on yet. The first time the app opens the microphone, macOS asks for permission. Allow it.
+4. In the call app, choose "Sound-Babound Mic" as the microphone. Keep the call app's speaker on your headphones or speakers. macOS never offers "Sound-Babound Mic" as the system output, so your other sounds do not end up in the call.
+
+#### Installing the driver from the app
+
+While the device is missing, the main window shows a block with an "Install Sound-Babound Mic" button. Click it. macOS asks for an administrator password, in a dialog that names Sound-Babound and the driver. The app then checks the driver once more, copies it into `/Library/Audio/Plug-Ins/HAL` and restarts the macOS audio service so that it loads the driver. All audio on the Mac stops for a moment while it restarts: calls, music, and the app's own sounds and virtual microphone. The app rebuilds its own streams once the service is back.
+
+The window shows how the install is going, and the install goes on if you hide the window. After the restart the app waits up to 30 seconds, first for a new audio service to replace the old one, then for the "Sound-Babound Mic" device to appear. Once the device is there, the app turns "Mic to call" on (unless you turned it off or set `virtual_device` meanwhile) and shows a note on how to use it until you dismiss it. If the app has no access to your microphone, the note says so too.
+
+Other outcomes:
+
+- If you cancel the password dialog, nothing changes and the button is offered again.
+- If the authorization is denied, or the installer did not get administrator rights, nothing is installed and the window says so.
+- If the install stops before it copies anything (a check failed, for example), the window names the step. An installed driver is left as it was.
+- If the driver files were copied, but the restart failed, no new audio service was seen, or the device did not appear within the 30 seconds, the window says which and asks you to restart the Mac.
+- If the app cannot tell whether the files were copied (the installer gave no readable result), it says so.
+- Only one install or removal runs at a time on the Mac, whether from the app or from the scripts. While another one runs, the window says that an installation is already running. Wait for it to finish, then try again.
+
+The button is offered only if all of these hold:
+
+- the app runs from a bundle built by `scripts/bundle-macos.sh`;
+- the bundled driver has a slice for this Mac's architecture and matches the built-in list exactly;
+- `virtual_device` is not set in the config.
+
+Otherwise the block shows how to install the driver with the scripts. The app checks the bundled driver once, at startup: if the button is missing, the log says why at info level (see [Logging](#logging)), and after rebuilding the bundle, quit and restart the app. While the window still says to restart the Mac after an install, the button is disabled until the app sees that the device is missing. The app runs nothing with administrator rights until you click the button, and it never touches `/Library` at startup. While installing, it keeps its working files in `/Library/Application Support/Sound-Babound`, a folder only root can read, and removes them when it is done; a leftover is removed by the next install.
+
+#### Installing the driver with the scripts
 
 1. Get the driver. Either download the notarized `SoundBaboundMic-<version>.dmg` from a release and open it (it holds the driver, the install and uninstall scripts and a small listing tool; no release has published one yet), or build it from the source:
 
@@ -250,16 +288,11 @@ Upgrading from a version that used BlackHole: the macOS default for `virtual_dev
    sudo "/Volumes/Sound-Babound Mic/install-driver-macos.sh"   # from the DMG
    ```
 
-   The script checks the driver's signature, copies it to `/Library/Audio/Plug-Ins/HAL`, and restarts the audio server so that macOS loads it. All audio on the Mac stops for a moment while it restarts. The script then waits up to 30 seconds, counted from the restart, for a new audio server process to replace the old one and for "Sound-Babound Mic" to appear. If it cannot confirm that (no new audio server was seen, the device was not listed, or both restart commands failed), it says which and exits with an error; the driver files are already installed by then, and restarting the Mac, which also restarts the audio server, may help. Apps that were already running (the call app in particular) may need a restart to see the new device. You can pass the folder that holds the driver as an argument.
-3. Build the app bundle:
+   The script checks the driver's signature, takes the same install guard as the app (if another install or removal is running, it stops before copying anything), copies the driver to `/Library/Audio/Plug-Ins/HAL`, and restarts the audio server so that macOS loads it. All audio on the Mac stops for a moment while it restarts. The script then waits up to 30 seconds, counted from the restart, for a new audio server process to replace the old one and for "Sound-Babound Mic" to appear. If it cannot confirm that (no new audio server was seen, the device was not listed, or both restart commands failed), it says which and exits with an error; the driver files are already installed by then, and restarting the Mac, which also restarts the audio server, may help. You can pass the folder that holds the driver as an argument.
 
-   ```sh
-   scripts/bundle-macos.sh
-   ```
+#### Quarantine
 
-   This builds the release binary and assembles `target/release/Sound-Babound.app`, signed ad hoc for this machine (it is not notarized, so it is meant to run where it was built). Start it from Finder or with `open target/release/Sound-Babound.app`. macOS only asks for, and remembers, the microphone permission for an app bundle. The bare binary started from a terminal gets the terminal's permission instead.
-4. Turn on "Mic to call". The first time the app opens the microphone, macOS asks for permission. Allow it.
-5. In the call app, choose "Sound-Babound Mic" as the microphone. Keep the call app's speaker on your headphones or speakers. macOS never offers "Sound-Babound Mic" as the system output, so your other sounds do not end up in the call.
+Neither route clears the quarantine attribute that macOS puts on downloaded files. The install script copies the driver with `ditto`, which keeps the attribute. The app gives each installed file the same quarantine value as its source in the app bundle. A bundle built locally carries none: `scripts/bundle-macos.sh` copies the driver into the bundle without it. A downloaded, quarantined app passes the attribute on to the installed driver. Nobody has checked yet whether the audio service loads a driver that carries the attribute. If the device does not appear after installing from a download, that may be why.
 
 If you denied the permission, the call hears the sounds but not your voice, and the tray status says "microphone access denied". To allow it later, open System Settings > Privacy & Security > Microphone and turn on Sound-Babound. While "Mic to call" is on, the app checks the permission about once a second and opens the microphone as soon as it is allowed; if the call still does not hear you, quit and restart the app. If Sound-Babound is not in that list, `tccutil reset Microphone io.github.hawkeyepierce89.sound-babound` makes macOS ask again on the next start. Each rebuild of the bundle changes its ad hoc signature, so macOS may ask again after a rebuild; if it refuses without asking, use the same `tccutil reset` command.
 
@@ -273,7 +306,7 @@ To remove the driver:
 sudo scripts/uninstall-driver-macos.sh            # or the copy on the DMG
 ```
 
-It deletes the driver, restarts the audio server (audio stops for a moment again) and waits up to 30 seconds to confirm that the device is gone. It confirms that with `sound-babound-mic-list`, which it takes from the folder given as an argument, else from next to the script (the DMG), else from `target/release`. Without the tool the driver is still removed, but the script cannot confirm it and exits with an error. Likewise, if no new audio server process was seen within the 30 seconds, or both restart commands failed, the script says so and exits with an error; the driver files are already gone by then, and restarting the Mac may help.
+It takes the same install guard as the app's install, deletes the driver, restarts the audio server (audio stops for a moment again) and waits up to 30 seconds to confirm that the device is gone. It confirms that with `sound-babound-mic-list`, which it takes from the folder given as an argument, else from next to the script (the DMG), else from `target/release`. Without the tool the driver is still removed, but the script cannot confirm it and exits with an error. Likewise, if no new audio server process was seen within the 30 seconds, or both restart commands failed, the script says so and exits with an error; the driver files are already gone by then, and restarting the Mac may help.
 
 BlackHole, or another virtual cable such as Loopback, still works instead of the driver: install it, set `virtual_device` to the name of its output device (for example `virtual_device = "BlackHole"`, which takes the first BlackHole device; write `"BlackHole 2ch"` to pick that one when several are installed), and choose its input as the microphone in the call app. BlackHole is a separate project under the GPL-3.0 licence; Sound-Babound does not bundle it.
 
@@ -321,7 +354,7 @@ The greyed-out status line in the tray menu shows the state of the virtual micro
 | Virtual mic: Sound-Babound Mic (active) | The call mix is going to that device (the name of the matched output). |
 | Virtual mic: … (active, microphone access denied) | The call hears the sounds only. On macOS, allow the microphone as described above. |
 | Virtual mic: … (active, microphone unavailable: *reason*) | The microphone cannot be opened, and the call hears the sounds only. The reason is "default input is the virtual mic device" (choose a real microphone as the default input), "no input device", "input device not found", or "error, see log" (the log has the full error). |
-| Virtual mic: not found, install the Sound-Babound Mic driver / install VB-CABLE from the Sound-Babound window | No output device matches `virtual_device`. The app keeps looking, so installing or plugging in the device is enough (on macOS, an app that was running before the driver was installed may need a restart to see it). |
+| Virtual mic: not found, install the Sound-Babound Mic driver / install VB-CABLE from the Sound-Babound window | No output device matches `virtual_device` (on macOS, while it is not set, no output has the Sound-Babound Mic driver's device ID). The app keeps looking, so installing or plugging in the device is enough (on macOS, an app that was running before the driver was installed may need a restart to see it). |
 | Virtual mic: could not create it, see log | Linux only: `pactl` failed or is missing, or no output matches a custom `virtual_device`. |
 | Virtual mic: error, see log | The virtual device was found but could not be opened. The app keeps retrying. |
 
@@ -362,7 +395,7 @@ The window's hotkey field writes these names for you. A hotkey written in the fi
 
 - `crates/engine` (`babound-engine`): decoding, the realtime mixers, the cpal output and capture streams, the microphone passthrough, the device supervisors and the platform device watchers. It has no UI dependencies.
 - `crates/app` (`sound-babound`): the binary, with the main window (winit, egui and OpenGL), the tray, global hotkeys, the single-instance election, the TOML config and its editor, the `play` and `mic-check` CLI, and the per-OS glue (the Linux virtual device and GTK tray thread, the macOS activation policy and microphone permission).
-- `crates/app/macos/Info.plist` and `scripts/bundle-macos.sh`: the macOS app bundle.
+- `crates/app/macos/Info.plist` and `scripts/bundle-macos.sh`: the macOS app bundle, which carries the driver; `crates/app/macos/driver-install.sh` and `driver-install*.applescript`: the in-app driver install's root transaction and its elevation wrapper.
 - `crates/app/vbcable-release.toml`, `crates/app/build.rs`, `scripts/fetch-vbcable.sh`, `scripts/fetch-vbcable.ps1` and `scripts/build-windows.ps1`: the pinned VB-CABLE driver pack and the Windows build that embeds it.
 - `crates/mic-driver` (`sound-babound-mic`): the macOS "Sound-Babound Mic" driver, a CoreAudio AudioServerPlugIn written in Rust, and the `sound-babound-mic-list` tool; `scripts/build-driver-macos.sh`, `install-driver-macos.sh`, `uninstall-driver-macos.sh` and `notarize-driver-macos.sh` (with the shared `driver-common.sh`) build, install, remove and notarize it.
 - `crates/app/assets/sounds/` and `scripts/convert-sounds.sh`: the built-in sounds (OGG Vorbis) and their credits in `SOURCES.md`, both generated by `scripts/convert-sounds.sh <staging-dir>` (needs `ffmpeg`, `ffprobe` and `oggenc`). Do not edit `SOURCES.md` by hand.

@@ -30,6 +30,8 @@ egui.workspace = true
 winit.workspace = true
 egui-winit.workspace = true
 egui_glow.workspace = true
+# The Sound-Babound Mic driver payload check against its bound manifest
+sha2.workspace = true
 # The VB-CABLE driver pack's extraction (flate2 only picks zip's Deflate backend)
 zip.workspace = true
 flate2.workspace = true
@@ -38,15 +40,13 @@ glutin-winit.workspace = true
 glow.workspace = true
 
 [build-dependencies]
-# The VB-CABLE pin check before the pack is embedded
-sha2.workspace = true
-
-[dev-dependencies]
+# The VB-CABLE pin check before the pack is embedded, and the driver
+# manifest's parse before it is bound
 sha2.workspace = true
 
 [lints.rust]
 # Set by build.rs for the app itself, never for the build script: the pin's
-# pack check compiles only where `sha2` is available.
+# pack check compiles only in the build script and the tests.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(babound_app)"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

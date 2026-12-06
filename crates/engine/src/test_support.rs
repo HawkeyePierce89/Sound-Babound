@@ -39,6 +39,8 @@ struct WatcherState {
     senders: Vec<EventSender>,
     started: usize,
     guards_dropped: usize,
+    /// Calls of `WatcherGuard::reestablish`, over every guard.
+    reestablished: usize,
     fail: bool,
 }
 
@@ -69,11 +71,20 @@ impl FakeWatcher {
     pub(crate) fn guards_dropped(&self) -> usize {
         lock(&self.0).guards_dropped
     }
+
+    /// How often a guard of this watcher was asked to re-establish.
+    pub(crate) fn reestablished(&self) -> usize {
+        lock(&self.0).reestablished
+    }
 }
 
 struct FakeGuard(Arc<Mutex<WatcherState>>);
 
-impl WatcherGuard for FakeGuard {}
+impl WatcherGuard for FakeGuard {
+    fn reestablish(&mut self) {
+        lock(&self.0).reestablished += 1;
+    }
+}
 
 impl Drop for FakeGuard {
     fn drop(&mut self) {
@@ -441,7 +452,7 @@ impl StreamFactory for FakeCaptureFactory {
 #[derive(Default)]
 struct BackendRequests {
     monitors: usize,
-    mic_sinks: Vec<(String, Option<String>)>,
+    mic_sinks: Vec<(String, Option<String>, Option<String>)>,
     captures: Vec<Vec<String>>,
     watchers: Vec<StreamRole>,
 }
@@ -482,7 +493,7 @@ impl FakeBackends {
         lock(&self.requests)
             .mic_sinks
             .iter()
-            .map(|(pattern, _)| pattern.clone())
+            .map(|(pattern, _, _)| pattern.clone())
             .collect()
     }
 
@@ -491,7 +502,16 @@ impl FakeBackends {
         lock(&self.requests)
             .mic_sinks
             .iter()
-            .map(|(_, prefer)| prefer.clone())
+            .map(|(_, prefer, _)| prefer.clone())
+            .collect()
+    }
+
+    /// The uid of every mic sink factory handed out, in order.
+    pub(crate) fn mic_sink_uids(&self) -> Vec<Option<String>> {
+        lock(&self.requests)
+            .mic_sinks
+            .iter()
+            .map(|(_, _, uid)| uid.clone())
             .collect()
     }
 
@@ -518,10 +538,12 @@ impl Backends for FakeBackends {
         Box::new(self.monitor.clone())
     }
 
-    fn mic_sink(&self, pattern: &str, prefer: Option<&str>) -> OutputFactory {
-        lock(&self.requests)
-            .mic_sinks
-            .push((pattern.to_owned(), prefer.map(str::to_owned)));
+    fn mic_sink(&self, pattern: &str, prefer: Option<&str>, uid: Option<&str>) -> OutputFactory {
+        lock(&self.requests).mic_sinks.push((
+            pattern.to_owned(),
+            prefer.map(str::to_owned),
+            uid.map(str::to_owned),
+        ));
         Box::new(self.mic_sink.clone())
     }
 

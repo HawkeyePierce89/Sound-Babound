@@ -50,6 +50,7 @@ pub fn check_with(
         config,
         notes,
         probe: probe(&settings),
+        device_uid: mic.device_uid(),
         mic,
         access,
     }
@@ -94,6 +95,9 @@ pub struct MicCheck {
     pub notes: Vec<String>,
     /// The resolved `[mic]` table.
     pub mic: MicConfig,
+    /// The exact device UID the virtual device is found by, which replaces
+    /// the pattern ([`MicConfig::device_uid`]: the implicit macOS target).
+    pub device_uid: Option<&'static str>,
     /// The OS microphone permission.
     pub access: MicrophoneAccess,
     /// What the mic path would open.
@@ -134,18 +138,20 @@ pub fn format_mic_check(check: &MicCheck, missing_hint: &str) -> MicReport {
     });
 
     let pattern = &check.mic.virtual_device;
-    line(match &check.mic.device_prefer {
-        Some(prefer) => {
+    line(match (check.device_uid, &check.mic.device_prefer) {
+        (Some(uid), _) => format!("Virtual device ID: {uid:?}"),
+        (None, Some(prefer)) => {
             format!("Virtual device pattern: {pattern:?} (prefers a {prefer:?} device)")
         }
-        None => format!("Virtual device pattern: {pattern:?}"),
+        (None, None) => format!("Virtual device pattern: {pattern:?}"),
     });
     line(match &check.probe.sink {
         Ok(info) => format!("Virtual device: {}", describe(info)),
         Err(BuildError::DeviceNotFound(_)) => {
-            problems.push(format!(
-                "no output device matches {pattern:?}: {missing_hint}"
-            ));
+            problems.push(match check.device_uid {
+                Some(uid) => format!("no output device has the ID {uid:?}: {missing_hint}"),
+                None => format!("no output device matches {pattern:?}: {missing_hint}"),
+            });
             "Virtual device: not found".to_string()
         }
         Err(err) => {
@@ -460,6 +466,7 @@ mod tests {
                 device_prefer: None,
                 ..MicConfig::default()
             },
+            device_uid: None,
             access,
             probe,
         }
@@ -526,6 +533,56 @@ mod tests {
             text.contains("  - no output device matches \"BlackHole\": install the cable"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_implicit_target_is_reported_by_its_id() {
+        let mut by_uid = check(
+            MicProbe {
+                sink: Err(BuildError::DeviceNotFound("Sound-Babound Mic".into())),
+                ..found()
+            },
+            MicrophoneAccess::Granted,
+        );
+        by_uid.mic.virtual_device = "Sound-Babound Mic".into();
+        by_uid.device_uid = Some("SoundBaboundMic_Device_UID");
+        let text = format_mic_check(&by_uid, HINT).text;
+        assert!(
+            text.contains("Virtual device ID: \"SoundBaboundMic_Device_UID\"\n"),
+            "{text}"
+        );
+        assert!(!text.contains("Virtual device pattern"), "{text}");
+        assert!(
+            text.contains(
+                "  - no output device has the ID \"SoundBaboundMic_Device_UID\": install the cable"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_check_takes_the_uid_of_the_mic_table() {
+        let implicit = MicConfig::default();
+        let check = check_with(
+            None,
+            implicit.clone(),
+            Vec::new(),
+            MicrophoneAccess::Granted,
+            |_| found(),
+        );
+        assert_eq!(check.device_uid, implicit.device_uid());
+        let explicit = MicConfig {
+            device_explicit: true,
+            ..MicConfig::default()
+        };
+        let check = check_with(
+            None,
+            explicit,
+            Vec::new(),
+            MicrophoneAccess::Granted,
+            |_| found(),
+        );
+        assert_eq!(check.device_uid, None);
     }
 
     #[test]

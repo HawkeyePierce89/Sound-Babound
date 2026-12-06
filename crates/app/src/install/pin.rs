@@ -6,10 +6,9 @@
 //! Both the crate and `build.rs` include this file (`build.rs` through
 //! `#[path]`), so the build embeds exactly what the app expects.
 //!
-//! [`check`] needs `sha2`, which is only a build-dependency and a
-//! dev-dependency: it is compiled in `build.rs` and in the crate's tests,
-//! never in the shipped app (whose build script sets `babound_app`), since
-//! the pack is verified when it is embedded.
+//! [`check`] is compiled in `build.rs` and in the crate's tests, never in
+//! the shipped app (whose build script sets `babound_app`), since the pack
+//! is verified when it is embedded.
 
 use std::fmt;
 

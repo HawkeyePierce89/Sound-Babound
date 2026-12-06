@@ -22,6 +22,16 @@ if dir="$(find_artifact_dir "$LIST_TOOL" "$given" "$here" "$here/../target/relea
     tool="$dir/$LIST_TOOL"
 fi
 
+# The guard the app's install takes too, so no two installs or removals run
+# at once.
+guard=0
+take_install_guard || guard=$?
+case "$guard" in
+0) ;;
+2) die "another Sound-Babound Mic install or removal is running; try again once it has finished" ;;
+*) die "cannot take the driver install guard in $PRIVATE_DIR" ;;
+esac
+
 dest="$HAL_PLUGIN_DIR/$DRIVER_BUNDLE"
 if [[ ! -e "$dest" ]]; then
     echo "$dest is not installed; nothing to remove."

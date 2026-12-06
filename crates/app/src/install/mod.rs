@@ -52,11 +52,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod archive;
+pub mod driver;
+#[cfg(test)]
+mod driver_embed;
+pub mod driver_flow;
+pub mod driver_runner;
 #[cfg(test)]
 mod embed;
 #[cfg(test)]
 pub mod fake;
 pub mod flow;
+pub mod intent;
+pub mod manifest;
 pub mod note;
 pub mod runner;
 
@@ -194,6 +201,13 @@ impl ElevationOwner {
 /// build made with a verified pack in `crates/app/vendor/vbcable/`.
 pub fn embedded_pack() -> Option<&'static [u8]> {
     include!(concat!(env!("OUT_DIR"), "/pack.rs"))
+}
+
+/// The Sound-Babound Mic driver manifest bound into this build: `Some`
+/// only in a macOS build made with `SOUND_BABOUND_DRIVER_MANIFEST` set
+/// (`scripts/bundle-macos.sh`), already checked to be a v1 manifest.
+pub fn driver_manifest() -> Option<&'static str> {
+    include!(concat!(env!("OUT_DIR"), "/driver_manifest.rs"))
 }
 
 #[cfg(test)]

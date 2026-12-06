@@ -3,10 +3,14 @@
 //! Each OS has its own submodule, picked by `cfg(target_os)` here; shared code
 //! only calls the functions re-exported from this module.
 
+use crate::install::driver::{DriverPayload, Unavailable};
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_driver;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
@@ -31,10 +35,13 @@ pub use macos::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "macos")]
 pub use macos::{
     activate, attach_parent_console, default_virtual_device, default_virtual_device_preference,
-    hotkey_keys, hotkey_style, install_reopen_handler, microphone_access, open_platform,
-    prepare_event_loop, set_accessory, set_regular, start_tray, virtual_device_missing_hint,
-    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
+    default_virtual_device_uid, hotkey_keys, hotkey_style, install_reopen_handler,
+    microphone_access, native_arch, open_platform, prepare_event_loop, set_accessory, set_regular,
+    start_tray, virtual_device_missing_hint, virtual_device_setup, virtual_input_exclusions,
+    virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
 };
+#[cfg(target_os = "macos")]
+pub use macos_driver::driver_backend;
 #[cfg(target_os = "windows")]
 pub use windows::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "windows")]
@@ -48,6 +55,31 @@ pub use windows::{one_click_install_supported, virtual_device_setup, window_owne
 #[cfg(target_os = "windows")]
 pub use windows_installer::installer_os;
 
+/// The Sound-Babound Mic driver the app bundle carries, checked against the
+/// manifest bound into this build: `None` where no driver is bundled (every
+/// OS but macOS), otherwise the payload or why there is none. It reads the
+/// canonicalized running executable and the whole bundled tree, so the shell
+/// computes it once at startup.
+pub fn driver_payload() -> Option<Result<DriverPayload, Unavailable>> {
+    Some(crate::install::driver::bundled(native_arch()?))
+}
+
+/// What installs the bundled Sound-Babound Mic driver: the elevated
+/// transaction and the audio server's processes. Only macOS has one; `None`
+/// fails a driver install attempt just as a missing [`installer_os`] fails a
+/// VB-CABLE one.
+#[cfg(not(target_os = "macos"))]
+pub fn driver_backend() -> Option<Box<dyn crate::install::driver::DriverBackend>> {
+    None
+}
+
+/// Only macOS bundles the driver, so there is no native architecture to
+/// check it against elsewhere.
+#[cfg(not(target_os = "macos"))]
+pub fn native_arch() -> Option<crate::install::manifest::Arch> {
+    None
+}
+
 /// Whether the app looks up the virtual device the user installs: everywhere
 /// but Linux, where the app creates its own.
 #[cfg(not(target_os = "linux"))]
@@ -60,16 +92,20 @@ pub fn detects_virtual_device() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceSetup {
     /// Only advice: the platform's [`virtual_mic_hint`].
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
     Hint(&'static str),
     /// VB-CABLE, which the app can install (Windows).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     VbCable,
+    /// The Sound-Babound Mic driver the app bundle carries, which the app
+    /// can install (macOS). `hint` is the advice the block shows when the
+    /// bundle carries no installable driver.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Driver { hint: &'static str },
 }
 
-/// Everywhere but Windows the block shows the platform's hint, so macOS
-/// shows whatever its hint says.
-#[cfg(not(target_os = "windows"))]
+/// On Linux and other OSes the block shows the platform's hint.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn virtual_device_setup() -> DeviceSetup {
     DeviceSetup::Hint(virtual_mic_hint())
 }
@@ -154,6 +190,13 @@ pub fn default_virtual_device() -> &'static str {
 /// Fallback for every other OS: no preference.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn default_virtual_device_preference() -> Option<&'static str> {
+    None
+}
+
+/// Fallback for every OS but macOS: no device is known by its UID, so the
+/// implicit target is matched by its pattern.
+#[cfg(not(target_os = "macos"))]
+pub fn default_virtual_device_uid() -> Option<&'static str> {
     None
 }
 
@@ -525,8 +568,8 @@ const PACTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Runs `command` with its stdout and stderr captured, and kills it if it
 /// has not finished after `timeout`. `Ok(None)` means it was killed. The
 /// pipes are read on their own threads, so a large output cannot block the
-/// child.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+/// child. Linux runs `pactl` through it, macOS the driver install's `pgrep`.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 fn output_within(
     mut command: std::process::Command,
     timeout: std::time::Duration,
@@ -575,12 +618,12 @@ fn output_within(
 }
 
 /// Reads `pipe` to its end on a new thread.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 fn read_to_end_in_background(
     mut pipe: impl std::io::Read + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<Vec<u8>>> {
     std::thread::Builder::new()
-        .name("babound-pactl-pipe".into())
+        .name("babound-output-pipe".into())
         .spawn(move || {
             let mut bytes = Vec::new();
             // A read error keeps what was read so far.

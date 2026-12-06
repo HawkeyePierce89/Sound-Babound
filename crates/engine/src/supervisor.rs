@@ -614,7 +614,7 @@ where
 
     fn run<W: DeviceWatcher>(mut self, mut watcher: W, receiver: Receiver<SupervisorMsg>) {
         let role = self.role;
-        let guard = match watcher.start(EventSender::new(self.sender.clone())) {
+        let mut guard = match watcher.start(EventSender::new(self.sender.clone())) {
             Ok(guard) => Some(guard),
             Err(err) => {
                 warn!(%role, error = %err, "device watcher unavailable; relying on stream errors");
@@ -643,7 +643,18 @@ where
                 })
                 .min(DRAIN_INTERVAL);
             match receiver.recv_timeout(wait) {
-                Ok(SupervisorMsg::Device(event)) => self.on_device_event(event),
+                Ok(SupervisorMsg::Device(event)) => {
+                    if event == DeviceEvent::ServiceRestarted {
+                        // The old server's registrations are gone: register
+                        // again at once, so no change after the restart is
+                        // missed, then rebuild (the event's policy).
+                        info!(%role, "audio server restarted; re-registering the device watcher");
+                        if let Some(guard) = guard.as_mut() {
+                            guard.reestablish();
+                        }
+                    }
+                    self.on_device_event(event);
+                }
                 Ok(SupervisorMsg::StreamError { kind, message }) => {
                     if stream_error_level(kind) == Level::DEBUG {
                         debug!(%role, error = %message, "device changed; rebuilding");
@@ -1924,6 +1935,64 @@ mod tests {
         monitor_handle.shutdown();
         assert_eq!(watcher.guards_dropped(), 2);
         assert!(!watcher.send(DeviceEvent::DefaultOutputChanged));
+    }
+
+    // Audio server restarts.
+
+    #[test]
+    fn a_service_restart_reestablishes_the_watcher_and_rebuilds_every_role() {
+        for role in StreamRole::ALL {
+            let factory = FakeSinkFactory::for_role(role, 48_000, 2, "dev");
+            let watcher = FakeWatcher::default();
+            let handle = spawn(&factory, &watcher);
+            assert!(wait_until(WAIT, || factory.builds().len() == 1), "{role}");
+
+            for round in 1..=2 {
+                let builds = factory.builds().len();
+                assert!(watcher.send(DeviceEvent::ServiceRestarted));
+                assert!(
+                    wait_until(WAIT, || watcher.reestablished() == round),
+                    "{role}"
+                );
+                // The same device is still the target: only the restart's
+                // `Always` policy makes this rebuild.
+                assert!(
+                    wait_until(WAIT, || factory.builds().len() == builds + 1),
+                    "{role}"
+                );
+                thread::sleep(ms(100));
+                assert_eq!(watcher.reestablished(), round, "{role}");
+                assert_eq!(factory.builds().len(), builds + 1, "{role}");
+            }
+            assert_eq!(factory.live_sinks(), 1, "{role}");
+            assert_eq!(factory.overlapping_builds(), 0, "{role}");
+            handle.shutdown();
+            assert_eq!(watcher.guards_dropped(), 1, "{role}");
+        }
+    }
+
+    #[test]
+    fn other_device_events_never_reestablish_the_watcher() {
+        for role in StreamRole::ALL {
+            let factory = FakeSinkFactory::for_role(role, 48_000, 2, "dev");
+            let watcher = FakeWatcher::default();
+            let handle = spawn(&factory, &watcher);
+            assert!(wait_until(WAIT, || factory.builds().len() == 1), "{role}");
+
+            for event in DeviceEvent::ALL {
+                if event != DeviceEvent::ServiceRestarted {
+                    assert!(watcher.send(event));
+                }
+            }
+            // Events are handled in order: once the restart sent last has
+            // re-established the watcher, every earlier event was handled,
+            // and none of them re-established it.
+            assert!(watcher.send(DeviceEvent::ServiceRestarted));
+            assert!(wait_until(WAIT, || watcher.reestablished() >= 1), "{role}");
+            thread::sleep(ms(200));
+            assert_eq!(watcher.reestablished(), 1, "{role}");
+            handle.shutdown();
+        }
     }
 
     #[test]

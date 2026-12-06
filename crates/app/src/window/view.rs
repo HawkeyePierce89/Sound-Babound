@@ -47,7 +47,7 @@ use crate::sound_list::SoundId;
 use crate::tray::{Indicator, IndicatorState, mic_indicator};
 use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
 use crate::window::device_block::{
-    self, BlockView, DOWNLOAD_LINK_TEXT, INSTALL_BUTTON, Line, NOTE_TEXT, Offer, PostInstallNote,
+    self, BlockView, DOWNLOAD_LINK_TEXT, Line, MIC_ACCESS_DENIED_NOTE, Offer, PostInstallNote,
     VB_CABLE_URL,
 };
 use crate::window::keys::{self, KeyCapture, Mods};
@@ -204,23 +204,56 @@ pub struct ViewPlatform {
     pub missing_hint: &'static str,
     /// How the user gets the virtual device (the missing-device block).
     pub setup: DeviceSetup,
-    /// What the missing-device block offers on the VB-CABLE platform.
+    /// What the missing-device block offers on a platform that installs
+    /// its device (VB-CABLE or the driver).
     pub offer: Offer,
 }
 
 impl ViewPlatform {
-    /// The running platform's.
-    pub fn current() -> ViewPlatform {
+    /// The running platform's. `driver_payload` says whether the bundled
+    /// driver matched its manifest at startup (macOS).
+    pub fn current(driver_payload: bool) -> ViewPlatform {
+        let setup = platform::virtual_device_setup();
         ViewPlatform {
             style: platform::hotkey_style(),
             keys: platform::hotkey_keys(),
             hotkeys_supported: platform::global_hotkeys_supported(),
             missing_hint: platform::virtual_device_missing_hint(),
-            setup: platform::virtual_device_setup(),
-            offer: device_block::offer(
-                install::embedded_pack().is_some(),
-                platform::one_click_install_supported(),
+            setup,
+            offer: platform_offer(
+                setup,
+                Installable {
+                    pack_embedded: install::embedded_pack().is_some(),
+                    one_click_supported: platform::one_click_install_supported(),
+                    driver_payload,
+                    driver_backend: platform::driver_backend().is_some(),
+                },
             ),
+        }
+    }
+}
+
+/// What the platform can install from the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Installable {
+    /// The build embeds the VB-CABLE pack.
+    pub pack_embedded: bool,
+    /// The machine can run the pack's setup.
+    pub one_click_supported: bool,
+    /// The bundled driver matched its manifest at startup.
+    pub driver_payload: bool,
+    /// The platform has a driver install backend.
+    pub driver_backend: bool,
+}
+
+/// The missing-device block's offer for `setup`: the driver's button needs
+/// a matching payload and a backend, VB-CABLE's an embedded pack and a
+/// machine that runs its setup. Pure.
+pub fn platform_offer(setup: DeviceSetup, can: Installable) -> Offer {
+    match setup {
+        DeviceSetup::Driver { .. } => device_block::offer(can.driver_payload, can.driver_backend),
+        DeviceSetup::VbCable | DeviceSetup::Hint(_) => {
+            device_block::offer(can.pack_embedded, can.one_click_supported)
         }
     }
 }
@@ -306,6 +339,9 @@ pub struct WindowView<S> {
     last_block_links: Vec<(&'static str, egui::Rect)>,
     #[cfg(test)]
     last_install_button: Option<(egui::Rect, bool)>,
+    /// The install button's text the last frame drew.
+    #[cfg(test)]
+    last_install_button_text: Option<&'static str>,
     /// The install's lines the last frame drew in the block.
     #[cfg(test)]
     last_install_lines: Vec<String>,
@@ -340,6 +376,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_block_links: Vec::new(),
             #[cfg(test)]
             last_install_button: None,
+            #[cfg(test)]
+            last_install_button_text: None,
             #[cfg(test)]
             last_install_lines: Vec::new(),
             #[cfg(test)]
@@ -505,7 +543,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| {
                 self.banner(ui, &mut intents);
-                self.device_block(ui, block, &install, &mut intents);
+                self.device_block(ui, block, &install, presence, &mut intents);
                 self.install_note(ui, note, &mut intents);
                 match self.page {
                     Page::List => self.list(ui, &mut intents),
@@ -811,6 +849,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         ui: &mut Ui,
         block: Option<BlockView>,
         install: &InstallView,
+        presence: Presence,
         intents: &mut Vec<Intent>,
     ) {
         #[cfg(test)]
@@ -818,6 +857,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             self.last_block = None;
             self.last_block_links.clear();
             self.last_install_button = None;
+            self.last_install_button_text = None;
             self.last_install_lines.clear();
         }
         let Some(block) = block else {
@@ -865,11 +905,14 @@ impl<S: AuditionSpawner> WindowView<S> {
             }
             match block.offer() {
                 Some(Offer::Button) => {
-                    let response =
-                        ui.add_enabled(lines.button_enabled, Button::new(INSTALL_BUTTON));
+                    let text = device_block::install_button_text(self.platform.setup);
+                    let enabled = lines.button_enabled
+                        && device_block::startable(self.platform.setup, presence);
+                    let response = ui.add_enabled(enabled, Button::new(text));
                     #[cfg(test)]
                     {
-                        self.last_install_button = Some((response.rect, lines.button_enabled));
+                        self.last_install_button = Some((response.rect, enabled));
+                        self.last_install_button_text = Some(text);
                     }
                     if response.clicked() {
                         intents.push(Intent::StartInstall);
@@ -890,7 +933,8 @@ impl<S: AuditionSpawner> WindowView<S> {
     }
 
     /// The post-install note: how to use the installed device, with a
-    /// Dismiss button, and a failed auto-enable on its own line under it.
+    /// Dismiss button, a denied microphone access and a failed auto-enable
+    /// each on its own line under it.
     fn install_note(
         &mut self,
         ui: &mut Ui,
@@ -906,7 +950,12 @@ impl<S: AuditionSpawner> WindowView<S> {
         };
         Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(NOTE_TEXT);
+            let text = device_block::note_text(self.platform.setup);
+            ui.label(text);
+            let denied = note.capture_denied.then_some(MIC_ACCESS_DENIED_NOTE);
+            if let Some(denied) = denied {
+                ui.colored_label(ui.visuals().warn_fg_color, denied);
+            }
             let failed = note
                 .enable_error
                 .as_deref()
@@ -917,7 +966,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             let response = ui.button(DISMISS);
             #[cfg(test)]
             {
-                let lines = std::iter::once(NOTE_TEXT.to_owned())
+                let lines = std::iter::once(text.to_owned())
+                    .chain(denied.map(str::to_owned))
                     .chain(failed)
                     .collect();
                 self.last_note = Some((lines, response.rect));
@@ -1273,12 +1323,19 @@ mod tests {
     use crate::controller::{ConfigState, Revision};
     use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
     use crate::hotkeys;
-    use crate::install::flow::{InstallFlow, InstallState, OfferNote, SETUP_SLOW_AFTER};
+    use crate::install::driver_flow::{
+        Cleanup, DriverEvent, DriverFlow, DriverStep, RestartRequest,
+    };
+    use crate::install::flow::{
+        InstallFlow, InstallState, OfferNote, SETUP_SLOW_AFTER, Unconfirmed,
+    };
     use crate::install::runner::{InstallEvent, Step};
     use crate::presence::MIC_ON_REFUSAL;
     use crate::sound_list::ListChange;
     use crate::window::audition::RunningAudition;
-    use crate::window::device_block::InstallActivity;
+    use crate::window::device_block::{
+        DRIVER_INSTALL_BUTTON, DRIVER_NOTE_TEXT, INSTALL_BUTTON, InstallActivity, NOTE_TEXT,
+    };
     use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
     use crate::window::layout::{DEFAULT_SIZE, list_width};
 
@@ -1355,6 +1412,9 @@ mod tests {
         /// A fake-clock install flow whose view the view reads instead of
         /// `install`.
         flow: Option<InstallFlow>,
+        /// A fake-clock driver flow whose view the view reads instead of
+        /// `install` (and `flow`).
+        driver_flow: Option<DriverFlow>,
         /// How many times the view started an install.
         installs: usize,
         /// The post-install note the view reads; `dismiss_note` clears it.
@@ -1387,6 +1447,7 @@ mod tests {
                 status: MicStatus::Off,
                 install: InstallView::default(),
                 flow: None,
+                driver_flow: None,
                 installs: 0,
                 note: None,
                 dismissals: 0,
@@ -1468,6 +1529,9 @@ mod tests {
         }
 
         fn install_state(&self) -> InstallView {
+            if let Some(flow) = &self.driver_flow {
+                return flow.view();
+            }
             match &self.flow {
                 Some(flow) => flow.view(),
                 None => self.install.clone(),
@@ -1497,8 +1561,80 @@ mod tests {
         offer: Offer::Button,
     };
 
+    /// The macOS platform with an installable driver.
+    const DRIVER_PLATFORM: ViewPlatform = ViewPlatform {
+        style: HotkeyStyle::Symbols,
+        keys: HotkeyKeys::Position,
+        hotkeys_supported: true,
+        missing_hint: "install the driver",
+        setup: DeviceSetup::Driver {
+            hint: "install the Sound-Babound Mic driver",
+        },
+        offer: Offer::Button,
+    };
+
     fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
         view_on(host, PLATFORM)
+    }
+
+    #[test]
+    fn the_driver_button_needs_a_payload_and_a_backend() {
+        let driver = DeviceSetup::Driver { hint: "hint" };
+        let all = Installable {
+            pack_embedded: true,
+            one_click_supported: true,
+            driver_payload: true,
+            driver_backend: true,
+        };
+        assert_eq!(platform_offer(driver, all), Offer::Button);
+        for can in [
+            Installable {
+                driver_payload: false,
+                ..all
+            },
+            Installable {
+                driver_backend: false,
+                ..all
+            },
+        ] {
+            assert_eq!(platform_offer(driver, can), Offer::Link, "{can:?}");
+        }
+        // The VB-CABLE pack and setup do not make a driver installable.
+        let vbcable_only = Installable {
+            pack_embedded: true,
+            one_click_supported: true,
+            ..Installable::default()
+        };
+        assert_eq!(platform_offer(driver, vbcable_only), Offer::Link);
+    }
+
+    #[test]
+    fn the_vbcable_button_ignores_the_driver() {
+        let all = Installable {
+            pack_embedded: true,
+            one_click_supported: true,
+            driver_payload: true,
+            driver_backend: true,
+        };
+        assert_eq!(platform_offer(DeviceSetup::VbCable, all), Offer::Button);
+        let driver_only = Installable {
+            driver_payload: true,
+            driver_backend: true,
+            ..Installable::default()
+        };
+        for setup in [DeviceSetup::VbCable, DeviceSetup::Hint("hint")] {
+            assert_eq!(platform_offer(setup, driver_only), Offer::Link, "{setup:?}");
+        }
+        assert_eq!(
+            platform_offer(
+                DeviceSetup::VbCable,
+                Installable {
+                    one_click_supported: false,
+                    ..all
+                }
+            ),
+            Offer::Link
+        );
     }
 
     fn view_on(host: &FakeHost, platform: ViewPlatform) -> WindowView<FakeSpawner> {
@@ -2124,6 +2260,21 @@ mod tests {
             device_block::RESTART_NEEDED,
             device_block::SETUP_SLOW,
             device_block::ALREADY_RUNNING,
+            DRIVER_INSTALL_BUTTON,
+            DRIVER_NOTE_TEXT,
+            MIC_ACCESS_DENIED_NOTE,
+            device_block::DRIVER_TEXT,
+            device_block::DRIVER_APPROVAL,
+            device_block::DRIVER_ENABLES,
+            device_block::AUTHORIZING,
+            device_block::CONFIRMING_RESTART,
+            device_block::DETECTING_DRIVER,
+            device_block::RESTART_FAILED_TEXT,
+            device_block::REPLACEMENT_UNCONFIRMED_TEXT,
+            device_block::DEVICE_NOT_DETECTED_TEXT,
+            device_block::DENIED_TEXT,
+            device_block::NOTHING_IN_PLACE_TEXT,
+            device_block::DRIVER_NO_PRIVILEGES_TEXT,
         ];
         let mut strings: Vec<(String, FontFamily)> = proportional
             .iter()
@@ -2194,6 +2345,31 @@ mod tests {
             },
             InstallState::Installed { enable: None },
             InstallState::RestartNeeded,
+            InstallState::Offer {
+                note: OfferNote::Denied,
+            },
+            InstallState::Offer {
+                note: OfferNote::Unknown("osascript exited with 1".to_owned()),
+            },
+            InstallState::Offer {
+                note: OfferNote::NotCommitted("signature".to_owned()),
+            },
+            InstallState::Offer {
+                note: OfferNote::NoPrivileges,
+            },
+            InstallState::Offer {
+                note: OfferNote::NothingInPlace,
+            },
+            InstallState::Authorizing,
+            InstallState::ConfirmingRestart {
+                until: Instant::now(),
+            },
+            InstallState::DetectingDriver {
+                until: Instant::now(),
+            },
+            InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+            InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+            InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
         ]
     }
 
@@ -2210,6 +2386,8 @@ mod tests {
             (&default, platform::virtual_device_setup(), Offer::Link),
             (&default, DeviceSetup::VbCable, Offer::Button),
             (&default, DeviceSetup::VbCable, Offer::Link),
+            (&default, DRIVER_PLATFORM.setup, Offer::Button),
+            (&default, DRIVER_PLATFORM.setup, Offer::Link),
         ] {
             blocks.extend(device_block::block(
                 target,
@@ -2219,7 +2397,7 @@ mod tests {
                 InstallActivity::Idle,
             ));
         }
-        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks.len(), 6);
         blocks
     }
 
@@ -2709,6 +2887,7 @@ mod tests {
         };
         host.note = Some(PostInstallNote {
             enable_error: Some("the config is read-only".to_owned()),
+            ..Default::default()
         });
         let mut view = view(&host);
         frame(&ctx, &mut view, &mut host, Vec::new());
@@ -2734,6 +2913,309 @@ mod tests {
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert_eq!(view.page, Page::Settings);
         assert!(view.last_block.is_some());
+    }
+
+    /// The default config's view on the driver platform with `install` and
+    /// the device `presence`, two frames drawn.
+    fn driver_view(
+        install: InstallView,
+        presence: Presence,
+    ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.presence = presence;
+        host.install = install;
+        let mut view = view_on(&host, DRIVER_PLATFORM);
+        redraw(&ctx, &mut view, &mut host);
+        (ctx, view, host)
+    }
+
+    fn lines_of(install: &InstallView) -> Vec<String> {
+        device_block::install_lines(install)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect()
+    }
+
+    #[test]
+    fn the_driver_block_with_its_button_starts_an_install() {
+        let (ctx, mut view, mut host) = driver_view(InstallView::default(), Presence::Absent);
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert_eq!(block.offer(), Some(Offer::Button));
+        assert!(
+            block
+                .lines()
+                .contains(&Line::Text(device_block::DRIVER_APPROVAL.to_owned()))
+        );
+        assert!(view.last_block_links.is_empty());
+        assert_eq!(view.last_install_button_text, Some(DRIVER_INSTALL_BUTTON));
+        let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+        assert!(enabled);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.installs, 1);
+        assert!(host.edits.is_empty());
+        assert!(host.urls.is_empty());
+    }
+
+    #[test]
+    fn the_driver_block_without_a_payload_shows_the_hint_and_no_button() {
+        let platform = ViewPlatform {
+            offer: Offer::Link,
+            ..DRIVER_PLATFORM
+        };
+        let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, platform);
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert_eq!(block.offer(), None);
+        assert_eq!(
+            block.lines().last(),
+            Some(&Line::Text(
+                "Install the Sound-Babound Mic driver.".to_string()
+            ))
+        );
+        assert!(view.last_block_links.is_empty());
+        assert_eq!(view.last_install_button, None);
+        assert_eq!(view.last_install_button_text, None);
+    }
+
+    #[test]
+    fn no_driver_block_while_the_device_is_present_and_nothing_runs() {
+        for presence in [Presence::Present, Presence::Unknown] {
+            let (_ctx, view, _host) = driver_view(InstallView::default(), presence);
+            assert_eq!(view.last_block, None, "{presence:?}");
+            assert_eq!(view.last_install_button, None, "{presence:?}");
+            assert!(view.last_install_lines.is_empty(), "{presence:?}");
+        }
+    }
+
+    /// Every driver state and note is drawn with its lines; the button is
+    /// disabled while an attempt runs.
+    #[test]
+    fn every_driver_state_is_drawn_in_the_block() {
+        let until = Instant::now();
+        let cases: [(InstallState, bool); 11] = [
+            (InstallState::Authorizing, true),
+            (InstallState::ConfirmingRestart { until }, true),
+            (InstallState::DetectingDriver { until }, true),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+                false,
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+                false,
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
+                false,
+            ),
+            (
+                InstallState::Offer {
+                    note: OfferNote::Denied,
+                },
+                false,
+            ),
+            (
+                InstallState::Offer {
+                    note: OfferNote::Unknown("osascript exited with 1".to_owned()),
+                },
+                false,
+            ),
+            (
+                InstallState::Offer {
+                    note: OfferNote::NotCommitted("signature".to_owned()),
+                },
+                false,
+            ),
+            (
+                InstallState::Offer {
+                    note: OfferNote::NoPrivileges,
+                },
+                false,
+            ),
+            (
+                InstallState::Offer {
+                    note: OfferNote::NothingInPlace,
+                },
+                false,
+            ),
+        ];
+        for (state, running) in cases {
+            let install = InstallView {
+                state: state.clone(),
+                running,
+            };
+            let presence = if running {
+                Presence::Unknown
+            } else {
+                Presence::Absent
+            };
+            let (_ctx, view, _host) = driver_view(install.clone(), presence);
+            assert!(view.last_block.is_some(), "{state:?}");
+            let expected = lines_of(&install);
+            assert_eq!(expected.len(), 1, "{state:?}");
+            assert_eq!(view.last_install_lines, expected, "{state:?}");
+            assert_eq!(button_enabled(&view), Some(!running), "{state:?}");
+            assert_eq!(view.last_install_button_text, Some(DRIVER_INSTALL_BUTTON));
+        }
+    }
+
+    #[test]
+    fn the_driver_failure_lines_are_drawn() {
+        for (note, text) in [
+            (
+                OfferNote::NoPrivileges,
+                device_block::DRIVER_NO_PRIVILEGES_TEXT.to_owned(),
+            ),
+            (OfferNote::Denied, device_block::DENIED_TEXT.to_owned()),
+            (
+                OfferNote::NotCommitted("copy".to_owned()),
+                device_block::driver_failed_text("copy"),
+            ),
+            (
+                OfferNote::Unknown("no result".to_owned()),
+                device_block::commit_unknown_text("no result"),
+            ),
+            (
+                OfferNote::NothingInPlace,
+                device_block::NOTHING_IN_PLACE_TEXT.to_owned(),
+            ),
+        ] {
+            let install = InstallView {
+                state: InstallState::Offer { note: note.clone() },
+                running: false,
+            };
+            let (ctx, mut view, mut host) = driver_view(install, Presence::Absent);
+            assert_eq!(view.last_install_lines, [text], "{note:?}");
+            // The button stays for another try.
+            let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+            assert!(enabled, "{note:?}");
+            click_at(&ctx, &mut view, &mut host, rect.center());
+            assert_eq!(host.installs, 1, "{note:?}");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_driver_install_disables_the_button_unless_the_device_is_absent() {
+        let install = InstallView {
+            state: InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+            running: false,
+        };
+        let (ctx, mut view, mut host) = driver_view(install.clone(), Presence::Unknown);
+        assert!(view.last_block.is_some());
+        let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+        assert!(!enabled);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.installs, 0);
+
+        let (_ctx, view, _host) = driver_view(install, Presence::Absent);
+        assert_eq!(button_enabled(&view), Some(true));
+    }
+
+    /// A fake-clock driver flow through one attempt, drawn at each step:
+    /// authorizing, confirming the restart, detecting the device, then the
+    /// note once it is there.
+    #[test]
+    fn the_driver_statuses_follow_the_flow() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.presence = Presence::Absent;
+        let mut flow = DriverFlow::new();
+        assert!(
+            flow.start(
+                config::MicConfig::default().target(),
+                false,
+                Presence::Absent,
+                true
+            )
+            .is_some()
+        );
+        host.driver_flow = Some(flow);
+        let mut view = view_on(&host, DRIVER_PLATFORM);
+        fn flow_of(host: &mut FakeHost) -> &mut DriverFlow {
+            host.driver_flow.as_mut().expect("a driver flow")
+        }
+
+        redraw(&ctx, &mut view, &mut host);
+        assert_eq!(view.last_install_lines, [device_block::AUTHORIZING]);
+        assert_eq!(button_enabled(&view), Some(false));
+
+        let t0 = Instant::now();
+        let step = |step| DriverEvent { attempt: 1, step };
+        flow_of(&mut host).event(
+            step(DriverStep::Committed {
+                pid: Some(88),
+                restart: RestartRequest::Requested,
+                cleanup: Cleanup::LeftOver,
+            }),
+            t0,
+        );
+        flow_of(&mut host).event(step(DriverStep::Finished), t0);
+        redraw(&ctx, &mut view, &mut host);
+        assert_eq!(view.last_install_lines, [device_block::CONFIRMING_RESTART]);
+        assert_eq!(button_enabled(&view), Some(false));
+
+        flow_of(&mut host).event(step(DriverStep::ServerReplaced), t0);
+        host.presence = Presence::Unknown;
+        redraw(&ctx, &mut view, &mut host);
+        assert!(view.last_block.is_some());
+        assert_eq!(view.last_install_lines, [device_block::DETECTING_DRIVER]);
+        assert_eq!(button_enabled(&view), Some(false));
+
+        flow_of(&mut host).presence(Presence::Present, t0 + Duration::from_secs(1));
+        host.presence = Presence::Present;
+        host.note = Some(PostInstallNote::default());
+        redraw(&ctx, &mut view, &mut host);
+        assert_eq!(view.last_block, None);
+        let (lines, _) = view.last_note.clone().expect("the note was drawn");
+        assert_eq!(lines, [DRIVER_NOTE_TEXT]);
+    }
+
+    #[test]
+    fn the_driver_note_with_a_denied_microphone() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.note = Some(PostInstallNote {
+            capture_denied: true,
+            ..Default::default()
+        });
+        let mut view = view_on(&host, DRIVER_PLATFORM);
+        redraw(&ctx, &mut view, &mut host);
+        let (lines, _) = view.last_note.clone().expect("the note was drawn");
+        assert_eq!(lines, [DRIVER_NOTE_TEXT, MIC_ACCESS_DENIED_NOTE]);
+        assert_eq!(view.last_block, None);
+
+        // With a failed auto-enable too, each on its own line.
+        host.note = Some(PostInstallNote {
+            capture_denied: true,
+            enable_error: Some("the config is read-only".to_owned()),
+        });
+        redraw(&ctx, &mut view, &mut host);
+        let (lines, rect) = view.last_note.clone().expect("the note was drawn");
+        assert_eq!(
+            lines,
+            [
+                DRIVER_NOTE_TEXT.to_owned(),
+                MIC_ACCESS_DENIED_NOTE.to_owned(),
+                device_block::enable_failed_text("the config is read-only"),
+            ]
+        );
+
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.dismissals, 1);
+
+        // VB-CABLE's note never shows the driver's text.
+        host.note = Some(PostInstallNote {
+            capture_denied: true,
+            ..Default::default()
+        });
+        let mut windows = view_on(&host, PLATFORM);
+        redraw(&ctx, &mut windows, &mut host);
+        let (lines, _) = windows.last_note.clone().expect("the note was drawn");
+        assert_eq!(lines, [NOTE_TEXT, MIC_ACCESS_DENIED_NOTE]);
     }
 
     /// The fonts `setup_context` leaves installed (the ones the app ships,

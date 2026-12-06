@@ -129,6 +129,16 @@ impl PresenceTracker {
         self.last_done = None;
     }
 
+    /// Starts a fresh epoch for the same target (the driver install, once
+    /// the audio server was replaced): a new generation, so an answer in
+    /// flight is dropped, the presence unknown until the next answer, and a
+    /// lookup due at once (once nothing is in flight).
+    pub fn fresh_epoch(&mut self) {
+        self.generation += 1;
+        self.state = Presence::Unknown;
+        self.last_done = None;
+    }
+
     /// Looks the device up every [`PRESENCE_FAST_INTERVAL`] while `fast`
     /// holds, every [`PRESENCE_INTERVAL`] otherwise.
     pub fn set_fast(&mut self, fast: bool) {
@@ -259,11 +269,12 @@ pub struct PresenceWorker {
 }
 
 impl PresenceWorker {
-    /// Starts the thread: each request runs `query` on its target's pattern
-    /// and preference (in the app, the engine's `find_mic_sink`) and hands
-    /// the answer to `deliver` (in the app, a loop event).
+    /// Starts the thread: each request runs `query` on its target's
+    /// pattern, preference and exact device UID ([`DeviceTarget::uid`]; in
+    /// the app, the engine's `find_mic_sink`) and hands the answer to
+    /// `deliver` (in the app, a loop event).
     pub fn spawn<E: Display>(
-        query: impl Fn(&str, Option<&str>) -> Result<Option<String>, E> + Send + 'static,
+        query: impl Fn(&str, Option<&str>, Option<&str>) -> Result<Option<String>, E> + Send + 'static,
         deliver: impl Fn(PresenceResult) + Send + 'static,
     ) -> io::Result<PresenceWorker> {
         let (requests, received) = mpsc::channel::<PresenceRequest>();
@@ -272,7 +283,7 @@ impl PresenceWorker {
             .spawn(move || {
                 for request in received {
                     let target = &request.target;
-                    let result = query(&target.pattern, target.prefer.as_deref())
+                    let result = query(&target.pattern, target.prefer.as_deref(), target.uid())
                         .map_err(|err| err.to_string());
                     deliver(PresenceResult {
                         id: request.id,
@@ -429,6 +440,37 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_epoch_drops_a_late_answer() {
+        let now = Instant::now();
+        let mut tracker = PresenceTracker::new(true);
+        tracker.set_target(target("Sound-Babound Mic"));
+        let first = tracker.poll(now).unwrap();
+        assert!(answer(&mut tracker, &first, Ok(None), now));
+        assert_eq!(tracker.state(), Presence::Absent);
+
+        let later = now + PRESENCE_INTERVAL;
+        let old = tracker.poll(later).unwrap();
+        tracker.fresh_epoch();
+        assert_eq!(tracker.state(), Presence::Unknown);
+        // The old lookup is still in flight: nothing new until it ends.
+        assert_eq!(tracker.poll(later), None);
+        assert!(!answer(&mut tracker, &old, Ok(Some("x".into())), later));
+        assert_eq!(tracker.state(), Presence::Unknown);
+        // The fresh lookup, for the same target, is due at once.
+        assert_eq!(tracker.next_due(later), Some(later));
+        let fresh = tracker.poll(later).unwrap();
+        assert_eq!(fresh.target, target("Sound-Babound Mic"));
+        assert!(fresh.generation > old.generation);
+        assert!(answer(&mut tracker, &fresh, Ok(Some("x".into())), later));
+        assert_eq!(tracker.state(), Presence::Present);
+
+        // With nothing in flight, the next lookup is due at once too.
+        tracker.fresh_epoch();
+        assert_eq!(tracker.state(), Presence::Unknown);
+        assert_eq!(tracker.next_due(later), Some(later));
+    }
+
+    #[test]
     fn the_same_target_again_changes_nothing() {
         let now = Instant::now();
         let mut tracker = PresenceTracker::new(true);
@@ -517,31 +559,47 @@ mod tests {
     fn the_worker_answers_in_order_with_the_target() {
         let (results, delivered) = mpsc::channel();
         let worker = PresenceWorker::spawn(
-            |pattern: &str, prefer: Option<&str>| match pattern {
+            |pattern: &str, prefer: Option<&str>, uid: Option<&str>| match pattern {
                 "missing" => Ok(None),
                 "broken" => Err("no host"),
-                _ => Ok(Some(format!("{pattern} {}", prefer.unwrap_or("-")))),
+                _ => Ok(Some(format!(
+                    "{pattern} {} {}",
+                    prefer.unwrap_or("-"),
+                    uid.unwrap_or("-")
+                ))),
             },
             move |result| results.send(result).unwrap(),
         )
         .unwrap();
+        // The implicit target is looked up by the platform's UID, if any; a
+        // pattern the file sets by name only.
+        let implicit = format!(
+            "Sound-Babound Mic - {}",
+            crate::platform::default_virtual_device_uid().unwrap_or("-")
+        );
         let requests = [
-            ("CABLE", Some("2ch"), Ok(Some("CABLE 2ch".to_string()))),
-            ("missing", None, Ok(None)),
-            ("broken", None, Err("no host".to_string())),
+            (
+                "CABLE",
+                Some("2ch"),
+                true,
+                Ok(Some("CABLE 2ch -".to_string())),
+            ),
+            ("Sound-Babound Mic", None, false, Ok(Some(implicit))),
+            ("missing", None, true, Ok(None)),
+            ("broken", None, true, Err("no host".to_string())),
         ];
-        for (id, (pattern, prefer, _)) in requests.iter().enumerate() {
+        for (id, (pattern, prefer, explicit, _)) in requests.iter().enumerate() {
             assert!(worker.request(PresenceRequest {
                 id: id as u64,
                 generation: 7,
                 target: DeviceTarget {
                     pattern: pattern.to_string(),
                     prefer: prefer.map(str::to_owned),
-                    explicit: true,
+                    explicit: *explicit,
                 },
             }));
         }
-        for (id, (_, _, expected)) in requests.into_iter().enumerate() {
+        for (id, (_, _, _, expected)) in requests.into_iter().enumerate() {
             let result = delivered.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(
                 result,
