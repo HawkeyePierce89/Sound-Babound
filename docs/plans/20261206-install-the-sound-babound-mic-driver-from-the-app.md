@@ -686,25 +686,25 @@ The Windows install's behaviour and its tests do not change.
   - `crates/app/src/platform/{mod.rs,macos.rs}`
   - `crates/mic-driver/src/ids.rs` (its cross-file test)
 
-- [ ] Engine:
+- [x] Engine:
   - `MicSettings.device_uid: Option<String>`, which counts in `same_streams`.
   - `OutputTarget::Named` gains `uid`.
   - The pure `best_match` gains a uid. When it is set, it takes the device whose backend id (`DeviceId::id()`) equals it exactly, and ignores the pattern and the preference.
   - `find_mic_sink(pattern, prefer, uid)`.
   - Builds, identity checks, `probe`, `find` and `probe_mic` all go through it.
-- [ ] App:
+- [x] App:
   - `platform::default_virtual_device_uid()` is `Some("SoundBaboundMic_Device_UID")` on macOS. The fallback elsewhere is `None`.
   - The pure `config::implicit_uid(explicit, platform_uid)` decides it.
   - `settings_for` and the presence worker's query pass it. `DeviceTarget` is unchanged.
   - The driver's cross-file test also checks the app's `platform/macos.rs` against `ids.rs`.
-- [ ] Tests:
+- [x] Tests:
   - `best_match` with a similarly named output with another UID enumerated first;
   - no UID match giving `None`, even though names match;
   - an explicit pattern keeping substring matching;
   - a UID change restarting the mic path (`same_streams`);
   - the `implicit_uid` cases;
   - the existing Windows and Linux matching tests, unchanged.
-- [ ] Run the gates.
+- [x] Run the gates.
 
 ### Task 10: Re-establish the macOS watcher after an audio server reset
 

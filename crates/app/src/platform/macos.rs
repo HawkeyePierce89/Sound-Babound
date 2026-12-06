@@ -148,6 +148,18 @@ pub fn default_virtual_device_preference() -> Option<&'static str> {
     None
 }
 
+/// The CoreAudio device UID of the Sound-Babound Mic driver's device
+/// (`crates/mic-driver/src/ids.rs`, which a driver test checks against
+/// this).
+pub const DRIVER_DEVICE_UID: &str = "SoundBaboundMic_Device_UID";
+
+/// The exact device UID the implicit target (no `[mic] virtual_device` in
+/// the config) matches: the driver's, so a lookalike device that merely
+/// carries its name is never taken for it.
+pub fn default_virtual_device_uid() -> Option<&'static str> {
+    Some(DRIVER_DEVICE_UID)
+}
+
 /// The inputs the capture must never open. A virtual cable's input carries
 /// the same name as its output, so the pattern alone covers it. The engine
 /// adds the driver's own device on top, whatever the pattern
@@ -302,6 +314,10 @@ mod tests {
     fn mic_defaults_target_the_sound_babound_mic_driver() {
         assert_eq!(default_virtual_device(), "Sound-Babound Mic");
         assert_eq!(default_virtual_device_preference(), None);
+        assert_eq!(
+            default_virtual_device_uid(),
+            Some("SoundBaboundMic_Device_UID")
+        );
         assert_eq!(
             virtual_input_exclusions("Sound-Babound Mic"),
             ["Sound-Babound Mic"]

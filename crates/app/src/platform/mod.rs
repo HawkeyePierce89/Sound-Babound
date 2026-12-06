@@ -35,10 +35,10 @@ pub use macos::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "macos")]
 pub use macos::{
     activate, attach_parent_console, default_virtual_device, default_virtual_device_preference,
-    hotkey_keys, hotkey_style, install_reopen_handler, microphone_access, native_arch,
-    open_platform, prepare_event_loop, set_accessory, set_regular, start_tray,
-    virtual_device_missing_hint, virtual_device_setup, virtual_input_exclusions, virtual_mic_hint,
-    virtual_mic_not_found, with_tray_icon,
+    default_virtual_device_uid, hotkey_keys, hotkey_style, install_reopen_handler,
+    microphone_access, native_arch, open_platform, prepare_event_loop, set_accessory, set_regular,
+    start_tray, virtual_device_missing_hint, virtual_device_setup, virtual_input_exclusions,
+    virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
 };
 #[cfg(target_os = "macos")]
 pub use macos_driver::driver_backend;
@@ -190,6 +190,13 @@ pub fn default_virtual_device() -> &'static str {
 /// Fallback for every other OS: no preference.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn default_virtual_device_preference() -> Option<&'static str> {
+    None
+}
+
+/// Fallback for every OS but macOS: no device is known by its UID, so the
+/// implicit target is matched by its pattern.
+#[cfg(not(target_os = "macos"))]
+pub fn default_virtual_device_uid() -> Option<&'static str> {
     None
 }
 

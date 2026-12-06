@@ -231,6 +231,7 @@ pub fn settings_for(mic: &MicConfig, capture: bool) -> MicSettings {
     MicSettings {
         device_match: mic.virtual_device.clone(),
         device_prefer: mic.device_prefer.clone(),
+        device_uid: mic.device_uid().map(str::to_owned),
         excluded_inputs: platform::virtual_input_exclusions(&mic.virtual_device),
         sound_gain: mic.sound_gain,
         mic_gain: mic.mic_gain,
@@ -942,6 +943,7 @@ mod tests {
                 Some(MicSettings {
                     device_match: "My Cable".into(),
                     device_prefer: None,
+                    device_uid: None,
                     excluded_inputs: platform::virtual_input_exclusions("My Cable"),
                     sound_gain: 0.5,
                     mic_gain: 2.0,
@@ -961,6 +963,29 @@ mod tests {
         assert_eq!(settings.device_match, "BlackHole");
         assert_eq!(settings.device_prefer.as_deref(), Some("2ch"));
         assert_eq!(settings_for(&mic_on("BlackHole"), true).device_prefer, None);
+    }
+
+    #[test]
+    fn only_the_implicit_target_carries_the_platform_uid() {
+        // The file names no device: the platform's UID (the driver's on
+        // macOS, none elsewhere).
+        let implicit = MicConfig {
+            enabled: true,
+            ..MicConfig::default()
+        };
+        assert_eq!(
+            settings_for(&implicit, true).device_uid.as_deref(),
+            platform::default_virtual_device_uid()
+        );
+        // A pattern the file sets, even the default's spelling, matches by
+        // name only.
+        let spelled = MicConfig {
+            device_explicit: true,
+            ..implicit.clone()
+        };
+        assert_eq!(spelled.virtual_device, platform::default_virtual_device());
+        assert_eq!(settings_for(&spelled, true).device_uid, None);
+        assert_eq!(settings_for(&mic_on("BlackHole"), true).device_uid, None);
     }
 
     #[test]

@@ -474,6 +474,28 @@ impl MicConfig {
             explicit: self.device_explicit,
         }
     }
+
+    /// The exact device UID the mic sink matches: see [`implicit_uid`].
+    pub fn device_uid(&self) -> Option<&'static str> {
+        implicit_uid(self.device_explicit, platform::default_virtual_device_uid())
+    }
+}
+
+impl DeviceTarget {
+    /// The exact device UID a lookup of this target matches: see
+    /// [`implicit_uid`].
+    pub fn uid(&self) -> Option<&'static str> {
+        implicit_uid(self.explicit, platform::default_virtual_device_uid())
+    }
+}
+
+/// The exact device UID the mic sink and presence match, which overrides
+/// the pattern and the preference. Pure. The implicit target (no
+/// `virtual_device` in the file) takes the platform's UID (`platform_uid`,
+/// the Sound-Babound Mic driver's on macOS, none elsewhere); a pattern the
+/// file sets keeps substring matching, even one that spells the default.
+pub fn implicit_uid(explicit: bool, platform_uid: Option<&'static str>) -> Option<&'static str> {
+    if explicit { None } else { platform_uid }
 }
 
 /// The virtual device the `[mic]` table names: the mic sink's pattern and
@@ -776,6 +798,29 @@ mod tests {
         assert!(!mic.enabled);
         assert_eq!(mic.virtual_device, platform::default_virtual_device());
         assert_eq!((mic.sound_gain, mic.mic_gain), (1.0, 1.0));
+    }
+
+    #[test]
+    fn only_the_implicit_target_takes_the_platform_uid() {
+        const UID: &str = "SoundBaboundMic_Device_UID";
+        assert_eq!(implicit_uid(false, Some(UID)), Some(UID));
+        assert_eq!(implicit_uid(true, Some(UID)), None);
+        assert_eq!(implicit_uid(false, None), None);
+        assert_eq!(implicit_uid(true, None), None);
+
+        // The table and its target agree, on the platform's UID.
+        let implicit = MicConfig::default();
+        assert_eq!(
+            implicit.device_uid(),
+            platform::default_virtual_device_uid()
+        );
+        assert_eq!(implicit.target().uid(), implicit.device_uid());
+        let explicit = MicConfig {
+            device_explicit: true,
+            ..MicConfig::default()
+        };
+        assert_eq!(explicit.device_uid(), None);
+        assert_eq!(explicit.target().uid(), None);
     }
 
     #[test]

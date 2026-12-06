@@ -25,8 +25,8 @@ use tracing::{debug, warn};
 
 use crate::convert::InputSample;
 use crate::cpal_sink::{
-    CpalStream, OPEN_TIMEOUT, build_error, device_labels, forward_errors, identity_of,
-    mic_buffer_size, name_matches, opened, stream_info,
+    CpalStream, DeviceLabels, OPEN_TIMEOUT, build_error, device_labels, forward_errors,
+    identity_of, mic_buffer_size, name_matches, opened, stream_info,
 };
 use crate::error::BuildError;
 use crate::passthrough::PassthroughShared;
@@ -47,7 +47,7 @@ pub struct InputCandidate {
 
 impl InputCandidate {
     fn of(device: &cpal::Device) -> InputCandidate {
-        let (name, id) = device_labels(device);
+        let DeviceLabels { name, id, .. } = device_labels(device);
         InputCandidate {
             identity: identity_of(device),
             name,

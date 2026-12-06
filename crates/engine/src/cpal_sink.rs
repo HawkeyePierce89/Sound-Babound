@@ -5,7 +5,8 @@
 //! - [`OutputTarget::Default`], the monitor: the system default output
 //!   device of [`platform::monitor_host`].
 //! - [`OutputTarget::Named`], the mic sink: an output device of
-//!   [`platform::mic_host`] whose name or id contains the pattern, the
+//!   [`platform::mic_host`]. With a uid, the one whose backend id is exactly
+//!   that uid; otherwise one whose name or id contains the pattern, the
 //!   first one that also contains the preference if any does, otherwise the
 //!   first one.
 //!
@@ -44,14 +45,19 @@ pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum OutputTarget {
     /// The current default output device (the monitor).
     Default,
-    /// The mic sink: among the output devices whose display name or id
+    /// The mic sink: with `uid`, the output device whose backend id
+    /// (`DeviceId::id()`, CoreAudio's device UID on macOS) is exactly
+    /// `uid`; otherwise, among the output devices whose display name or id
     /// contains `pattern` (ignoring case), the first that also contains
     /// `prefer`, otherwise the first.
     Named {
-        /// Which devices qualify.
+        /// Which devices qualify (without a uid).
         pattern: String,
-        /// Which of them to pick when several qualify.
+        /// Which of them to pick when several qualify (without a uid).
         prefer: Option<String>,
+        /// The exact backend id of the device, which overrides the pattern
+        /// and the preference.
+        uid: Option<String>,
     },
 }
 
@@ -69,13 +75,19 @@ impl CpalOutputFactory {
         }
     }
 
-    /// The mic sink: the output device matching `pattern`, preferring one
-    /// that also contains `prefer` (see [`best_match`]).
-    pub fn mic_sink(pattern: impl Into<String>, prefer: Option<String>) -> CpalOutputFactory {
+    /// The mic sink: the output device whose backend id is `uid` when one
+    /// is given, otherwise the one matching `pattern`, preferring one that
+    /// also contains `prefer` (see [`best_match`]).
+    pub fn mic_sink(
+        pattern: impl Into<String>,
+        prefer: Option<String>,
+        uid: Option<String>,
+    ) -> CpalOutputFactory {
         CpalOutputFactory {
             target: OutputTarget::Named {
                 pattern: pattern.into(),
                 prefer,
+                uid,
             },
         }
     }
@@ -92,11 +104,20 @@ impl CpalOutputFactory {
             OutputTarget::Default => opened(platform::monitor_host())?
                 .default_output_device()
                 .ok_or(BuildError::NoDevice),
-            OutputTarget::Named { pattern, prefer } => {
+            OutputTarget::Named {
+                pattern,
+                prefer,
+                uid,
+            } => {
                 let devices = opened(platform::mic_host())?
                     .output_devices()
                     .map_err(build_error)?;
-                best_match(devices, pattern, prefer.as_deref(), device_labels)
+                let wanted = MatchTarget {
+                    pattern,
+                    prefer: prefer.as_deref(),
+                    uid: uid.as_deref(),
+                };
+                best_match(devices, &wanted, device_labels)
                     .ok_or_else(|| BuildError::DeviceNotFound(pattern.clone()))
             }
         }
@@ -221,13 +242,28 @@ pub(crate) fn device_name(device: &cpal::Device) -> String {
 /// The name of a device that has neither a description nor an id.
 const UNKNOWN_DEVICE: &str = "<unknown device>";
 
-/// The display name and, when the backend has one, the id of `device`: the
-/// strings a device pattern is matched against.
-pub(crate) fn device_labels(device: &cpal::Device) -> (String, Option<String>) {
-    (
-        device_name(device),
-        device.id().ok().map(|id| id.to_string()),
-    )
+/// The strings a device is matched by: its display name and, when the
+/// backend has one, its id, both of which a pattern is matched against, and
+/// the backend-specific part of that id, which a uid must equal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceLabels {
+    /// The display name.
+    pub(crate) name: String,
+    /// The full id (`<host>:<backend id>`), when there is one.
+    pub(crate) id: Option<String>,
+    /// The backend id alone (`DeviceId::id()`: CoreAudio's device UID on
+    /// macOS), when there is one.
+    pub(crate) uid: Option<String>,
+}
+
+/// The [`DeviceLabels`] of `device`.
+pub(crate) fn device_labels(device: &cpal::Device) -> DeviceLabels {
+    let id = device.id().ok();
+    DeviceLabels {
+        name: device_name(device),
+        id: id.as_ref().map(ToString::to_string),
+        uid: id.map(|id| id.id().to_owned()),
+    }
 }
 
 /// Whether `pattern` names a device with display name `name` and id `id`: a
@@ -242,23 +278,49 @@ pub(crate) fn name_matches(pattern: &str, name: &str, id: Option<&str>) -> bool 
         || id.is_some_and(|id| id.to_lowercase().contains(&pattern))
 }
 
-/// The device of `devices` that `pattern` names. Pure. Among the devices
-/// `pattern` names, the first, in enumeration order, that `prefer` names
-/// too (matched like the pattern, so a blank preference names nothing);
-/// otherwise the first one `pattern` names.
+/// Which device [`best_match`] picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MatchTarget<'a> {
+    /// Which devices qualify, without a uid.
+    pub(crate) pattern: &'a str,
+    /// Which of them to pick when several qualify, without a uid.
+    pub(crate) prefer: Option<&'a str>,
+    /// The exact backend id of the device; when set, the pattern and the
+    /// preference are ignored.
+    pub(crate) uid: Option<&'a str>,
+}
+
+/// The device of `devices` that `target` names. Pure.
+///
+/// With a uid, the first device whose backend id ([`DeviceLabels::uid`]) is
+/// exactly that uid (case included), whatever its name; a blank uid names
+/// nothing. Otherwise, among the devices the pattern names, the first, in
+/// enumeration order, that the preference names too (matched like the
+/// pattern, so a blank preference names nothing); otherwise the first one
+/// the pattern names.
 pub(crate) fn best_match<D>(
     devices: impl IntoIterator<Item = D>,
-    pattern: &str,
-    prefer: Option<&str>,
-    labels: impl Fn(&D) -> (String, Option<String>),
+    target: &MatchTarget<'_>,
+    labels: impl Fn(&D) -> DeviceLabels,
 ) -> Option<D> {
+    if let Some(uid) = target.uid {
+        if uid.trim().is_empty() {
+            return None;
+        }
+        return devices
+            .into_iter()
+            .find(|device| labels(device).uid.as_deref() == Some(uid));
+    }
     let mut first = None;
     for device in devices {
-        let (name, id) = labels(&device);
-        if !name_matches(pattern, &name, id.as_deref()) {
+        let DeviceLabels { name, id, .. } = labels(&device);
+        if !name_matches(target.pattern, &name, id.as_deref()) {
             continue;
         }
-        if prefer.is_some_and(|prefer| name_matches(prefer, &name, id.as_deref())) {
+        if target
+            .prefer
+            .is_some_and(|prefer| name_matches(prefer, &name, id.as_deref()))
+        {
             return Some(device);
         }
         if first.is_none() {
@@ -698,38 +760,51 @@ mod tests {
         ("BlackHole 2ch", "bh2"),
     ];
 
-    fn labels(device: &(&str, &str)) -> (String, Option<String>) {
-        (device.0.to_string(), Some(device.1.to_string()))
+    fn labels(device: &(&str, &str)) -> DeviceLabels {
+        DeviceLabels {
+            name: device.0.to_string(),
+            id: Some(format!("host:{}", device.1)),
+            uid: Some(device.1.to_string()),
+        }
+    }
+
+    /// The name matching of `pattern` and `prefer`, with no uid.
+    fn named<'a>(pattern: &'a str, prefer: Option<&'a str>) -> MatchTarget<'a> {
+        MatchTarget {
+            pattern,
+            prefer,
+            uid: None,
+        }
     }
 
     #[test]
     fn without_a_preference_the_first_match_in_enumeration_order_wins() {
         assert_eq!(
-            best_match(DEVICES, "blackhole", None, labels),
+            best_match(DEVICES, &named("blackhole", None), labels),
             Some(("BlackHole 16ch", "bh16"))
         );
         assert_eq!(
-            best_match(DEVICES, "BH2", None, labels),
+            best_match(DEVICES, &named("BH2", None), labels),
             Some(("BlackHole 2ch", "bh2"))
         );
-        assert_eq!(best_match(DEVICES, "cable", None, labels), None);
+        assert_eq!(best_match(DEVICES, &named("cable", None), labels), None);
     }
 
     #[test]
     fn a_preference_picks_among_the_matches() {
         assert_eq!(
-            best_match(DEVICES, "BlackHole", Some("2ch"), labels),
+            best_match(DEVICES, &named("BlackHole", Some("2ch")), labels),
             Some(("BlackHole 2ch", "bh2"))
         );
         // Matched against the id too, ignoring case.
         assert_eq!(
-            best_match(DEVICES, "blackhole", Some("BH2"), labels),
+            best_match(DEVICES, &named("blackhole", Some("BH2")), labels),
             Some(("BlackHole 2ch", "bh2"))
         );
         // The first preferred match wins when several are preferred.
         let both = [("BlackHole 2ch A", "a"), ("BlackHole 2ch B", "b")];
         assert_eq!(
-            best_match(both, "BlackHole", Some("2ch"), labels),
+            best_match(both, &named("BlackHole", Some("2ch")), labels),
             Some(("BlackHole 2ch A", "a"))
         );
     }
@@ -738,17 +813,20 @@ mod tests {
     fn a_preference_never_widens_the_pattern() {
         // "Speakers" contains "spk" but not the pattern.
         assert_eq!(
-            best_match(DEVICES, "BlackHole", Some("spk"), labels),
+            best_match(DEVICES, &named("BlackHole", Some("spk")), labels),
             Some(("BlackHole 16ch", "bh16"))
         );
-        assert_eq!(best_match(DEVICES, "cable", Some("2ch"), labels), None);
+        assert_eq!(
+            best_match(DEVICES, &named("cable", Some("2ch")), labels),
+            None
+        );
     }
 
     #[test]
     fn an_unmatched_or_blank_preference_falls_back_to_the_first_match() {
         for prefer in ["64ch", "", "  "] {
             assert_eq!(
-                best_match(DEVICES, "BlackHole", Some(prefer), labels),
+                best_match(DEVICES, &named("BlackHole", Some(prefer)), labels),
                 Some(("BlackHole 16ch", "bh16")),
                 "{prefer:?}"
             );
@@ -758,8 +836,11 @@ mod tests {
     #[test]
     fn a_blank_pattern_matches_nothing_even_with_a_preference() {
         for pattern in ["", "   "] {
-            assert_eq!(best_match(DEVICES, pattern, None, labels), None);
-            assert_eq!(best_match(DEVICES, pattern, Some("2ch"), labels), None);
+            assert_eq!(best_match(DEVICES, &named(pattern, None), labels), None);
+            assert_eq!(
+                best_match(DEVICES, &named(pattern, Some("2ch")), labels),
+                None
+            );
         }
     }
 
@@ -768,14 +849,112 @@ mod tests {
         let monitor = CpalOutputFactory::monitor();
         assert_eq!(monitor.role(), StreamRole::Monitor);
         assert_eq!(monitor.target(), &OutputTarget::Default);
-        let mic = CpalOutputFactory::mic_sink("BlackHole", Some("2ch".into()));
+        let mic = CpalOutputFactory::mic_sink("BlackHole", Some("2ch".into()), None);
         assert_eq!(mic.role(), StreamRole::MicSink);
         assert_eq!(
             mic.target(),
             &OutputTarget::Named {
                 pattern: "BlackHole".into(),
                 prefer: Some("2ch".into()),
+                uid: None,
             }
+        );
+        let driver = CpalOutputFactory::mic_sink("Sound-Babound Mic", None, Some("UID".into()));
+        assert_eq!(driver.role(), StreamRole::MicSink);
+        assert_eq!(
+            driver.target(),
+            &OutputTarget::Named {
+                pattern: "Sound-Babound Mic".into(),
+                prefer: None,
+                uid: Some("UID".into()),
+            }
+        );
+    }
+
+    /// Outputs where a lookalike of the driver's device, with another UID,
+    /// is enumerated before the real one.
+    const LOOKALIKES: [(&str, &str); 3] = [
+        ("Speakers", "spk"),
+        ("Sound-Babound Mic", "SomeoneElse_Device_UID"),
+        ("Sound-Babound Mic", "SoundBaboundMic_Device_UID"),
+    ];
+
+    fn by_uid(uid: &str) -> MatchTarget<'_> {
+        MatchTarget {
+            pattern: "Sound-Babound Mic",
+            prefer: None,
+            uid: Some(uid),
+        }
+    }
+
+    #[test]
+    fn a_uid_takes_exactly_its_device_whatever_comes_first() {
+        assert_eq!(
+            best_match(LOOKALIKES, &by_uid("SoundBaboundMic_Device_UID"), labels),
+            Some(("Sound-Babound Mic", "SoundBaboundMic_Device_UID"))
+        );
+        // The name pattern alone would take the lookalike.
+        assert_eq!(
+            best_match(LOOKALIKES, &named("Sound-Babound Mic", None), labels),
+            Some(("Sound-Babound Mic", "SomeoneElse_Device_UID"))
+        );
+    }
+
+    #[test]
+    fn a_uid_ignores_the_pattern_and_the_preference() {
+        // The pattern and the preference name other devices: the uid wins.
+        let target = MatchTarget {
+            pattern: "Speakers",
+            prefer: Some("spk"),
+            uid: Some("SoundBaboundMic_Device_UID"),
+        };
+        assert_eq!(
+            best_match(LOOKALIKES, &target, labels),
+            Some(("Sound-Babound Mic", "SoundBaboundMic_Device_UID"))
+        );
+        // A blank pattern does not stop a uid match.
+        let blank = MatchTarget {
+            pattern: "",
+            prefer: None,
+            uid: Some("SoundBaboundMic_Device_UID"),
+        };
+        assert!(best_match(LOOKALIKES, &blank, labels).is_some());
+    }
+
+    #[test]
+    fn an_unmatched_uid_finds_nothing_even_when_names_match() {
+        let without = &LOOKALIKES[..2];
+        assert_eq!(
+            best_match(
+                without.iter().copied(),
+                &by_uid("SoundBaboundMic_Device_UID"),
+                labels
+            ),
+            None
+        );
+        // Exactly equal: no substring, no other case, no full id.
+        for uid in [
+            "SoundBaboundMic",
+            "soundbaboundmic_device_uid",
+            "host:SoundBaboundMic_Device_UID",
+            "",
+            "  ",
+        ] {
+            assert_eq!(
+                best_match(LOOKALIKES, &by_uid(uid), labels),
+                None,
+                "{uid:?}"
+            );
+        }
+        // A device without a backend id never matches a uid.
+        let no_id = |device: &(&str, &str)| DeviceLabels {
+            name: device.0.to_string(),
+            id: None,
+            uid: None,
+        };
+        assert_eq!(
+            best_match(LOOKALIKES, &by_uid("SoundBaboundMic_Device_UID"), no_id),
+            None
         );
     }
 
@@ -804,7 +983,7 @@ mod tests {
 
         let pattern = std::env::var("BABOUND_MIC_DEVICE")
             .unwrap_or_else(|_| crate::platform::SMOKE_MIC_PATTERN.to_string());
-        let mut mic = CpalOutputFactory::mic_sink(pattern.clone(), None);
+        let mut mic = CpalOutputFactory::mic_sink(pattern.clone(), None, None);
         let Ok(probe) = mic.probe() else {
             eprintln!("no output device matches {pattern:?}; mic streams skipped");
             return;

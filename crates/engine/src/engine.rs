@@ -44,9 +44,10 @@ pub(crate) trait Backends: fmt::Debug + Send + Sync + 'static {
     /// The monitor: the default output device.
     fn monitor(&self) -> OutputFactory;
 
-    /// The mic sink: the output device matching `pattern`, preferring one
-    /// that `prefer` names too.
-    fn mic_sink(&self, pattern: &str, prefer: Option<&str>) -> OutputFactory;
+    /// The mic sink: the output device whose backend id is `uid` when one
+    /// is given, otherwise the one matching `pattern`, preferring one that
+    /// `prefer` names too.
+    fn mic_sink(&self, pattern: &str, prefer: Option<&str>, uid: Option<&str>) -> OutputFactory;
 
     /// The capture: the default input, never one `exclusions` names.
     fn capture(&self, exclusions: &[String]) -> CaptureFactory;
@@ -64,10 +65,11 @@ impl Backends for CpalBackends {
         Box::new(CpalOutputFactory::monitor())
     }
 
-    fn mic_sink(&self, pattern: &str, prefer: Option<&str>) -> OutputFactory {
+    fn mic_sink(&self, pattern: &str, prefer: Option<&str>, uid: Option<&str>) -> OutputFactory {
         Box::new(CpalOutputFactory::mic_sink(
             pattern,
             prefer.map(str::to_owned),
+            uid.map(str::to_owned),
         ))
     }
 
@@ -90,6 +92,12 @@ pub struct MicSettings {
     /// enumeration order, whose name or id also contains this (ignoring
     /// case); the first match when none does or this is `None`.
     pub device_prefer: Option<String>,
+    /// The mic sink device's exact backend id (CoreAudio's device UID on
+    /// macOS). When set, the mic sink opens only the output whose id is
+    /// exactly this, and `device_match` and `device_prefer` pick nothing
+    /// (`device_match` still names the device in messages and is still
+    /// excluded from the capture).
+    pub device_uid: Option<String>,
     /// Inputs the capture must never open (the virtual device's own input
     /// side or monitor), matched like `device_match`. `device_match` itself
     /// is always excluded too.
@@ -110,6 +118,7 @@ impl MicSettings {
     fn same_streams(&self, other: &MicSettings) -> bool {
         self.device_match == other.device_match
             && self.device_prefer == other.device_prefer
+            && self.device_uid == other.device_uid
             && self.excluded_inputs == other.excluded_inputs
             && self.capture == other.capture
     }
@@ -234,6 +243,7 @@ pub fn probe_mic(settings: &MicSettings) -> MicProbe {
         sink: CpalOutputFactory::mic_sink(
             settings.device_match.clone(),
             settings.device_prefer.clone(),
+            settings.device_uid.clone(),
         )
         .probe(),
         capture,
@@ -242,12 +252,20 @@ pub fn probe_mic(settings: &MicSettings) -> MicProbe {
 }
 
 /// The display name of the output device the mic sink would open for
-/// `pattern` (preferring one `prefer` names too, see [`MicSettings`]), or
-/// `None` when no output device matches. It opens no stream and does not
-/// touch the capture; it reads only the output list of the mic host. Other
-/// failures (no host, the backend's error) stay errors.
-pub fn find_mic_sink(pattern: &str, prefer: Option<&str>) -> Result<Option<String>, BuildError> {
-    found(CpalOutputFactory::mic_sink(pattern, prefer.map(str::to_owned)).find())
+/// `pattern` (preferring one `prefer` names too), or for `uid`, which
+/// overrides both (see [`MicSettings`]), or `None` when no output device
+/// matches. It opens no stream and does not touch the capture; it reads
+/// only the output list of the mic host. Other failures (no host, the
+/// backend's error) stay errors.
+pub fn find_mic_sink(
+    pattern: &str,
+    prefer: Option<&str>,
+    uid: Option<&str>,
+) -> Result<Option<String>, BuildError> {
+    found(
+        CpalOutputFactory::mic_sink(pattern, prefer.map(str::to_owned), uid.map(str::to_owned))
+            .find(),
+    )
 }
 
 /// A mic sink lookup as presence: a device name is found, no matching
@@ -540,8 +558,11 @@ impl Engine {
             (MixerEndpoint::new(Arc::clone(&shared)), None)
         };
         let sink = spawn_supervisor(
-            self.backends
-                .mic_sink(&settings.device_match, settings.device_prefer.as_deref()),
+            self.backends.mic_sink(
+                &settings.device_match,
+                settings.device_prefer.as_deref(),
+                settings.device_uid.as_deref(),
+            ),
             endpoint,
             self.backends.watcher(StreamRole::MicSink),
             self.timings,
@@ -1052,6 +1073,7 @@ mod tests {
         MicSettings {
             device_match: "cable".into(),
             device_prefer: None,
+            device_uid: None,
             excluded_inputs: vec!["cable monitor".into()],
             sound_gain: 1.0,
             mic_gain: 1.0,
@@ -1501,6 +1523,35 @@ mod tests {
     }
 
     #[test]
+    fn a_uid_change_restarts_the_mic_path_with_it() {
+        let (mut engine, backends) = mic_rig();
+        mic_on(&mut engine, &backends, mic_settings());
+
+        let by_uid = MicSettings {
+            device_uid: Some("SoundBaboundMic_Device_UID".into()),
+            ..mic_settings()
+        };
+        engine.set_mic(Some(by_uid.clone())).unwrap();
+        assert!(wait_until(TIMEOUT, || backends.mic_sink.builds().len() == 2));
+        assert_eq!(
+            backends.mic_sink_uids(),
+            [None, Some("SoundBaboundMic_Device_UID".to_string())]
+        );
+        assert_eq!(backends.mic_sink.live_sinks(), 1);
+        assert_eq!(backends.mic_sink.overlapping_builds(), 0);
+
+        // The same uid with other gains keeps the running path.
+        engine
+            .set_mic(Some(MicSettings {
+                sound_gain: 0.5,
+                ..by_uid
+            }))
+            .unwrap();
+        assert_eq!(backends.mic_sink_uids().len(), 2);
+        engine.shutdown();
+    }
+
+    #[test]
     fn device_change_restarts_only_the_mic_path() {
         let (mut engine, backends) = mic_rig();
         mic_on(&mut engine, &backends, mic_settings());
@@ -1837,6 +1888,10 @@ mod tests {
             },
             MicSettings {
                 device_prefer: Some("2ch".into()),
+                ..mic_settings()
+            },
+            MicSettings {
+                device_uid: Some("UID".into()),
                 ..mic_settings()
             },
             MicSettings {

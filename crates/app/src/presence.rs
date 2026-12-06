@@ -269,11 +269,12 @@ pub struct PresenceWorker {
 }
 
 impl PresenceWorker {
-    /// Starts the thread: each request runs `query` on its target's pattern
-    /// and preference (in the app, the engine's `find_mic_sink`) and hands
-    /// the answer to `deliver` (in the app, a loop event).
+    /// Starts the thread: each request runs `query` on its target's
+    /// pattern, preference and exact device UID ([`DeviceTarget::uid`]; in
+    /// the app, the engine's `find_mic_sink`) and hands the answer to
+    /// `deliver` (in the app, a loop event).
     pub fn spawn<E: Display>(
-        query: impl Fn(&str, Option<&str>) -> Result<Option<String>, E> + Send + 'static,
+        query: impl Fn(&str, Option<&str>, Option<&str>) -> Result<Option<String>, E> + Send + 'static,
         deliver: impl Fn(PresenceResult) + Send + 'static,
     ) -> io::Result<PresenceWorker> {
         let (requests, received) = mpsc::channel::<PresenceRequest>();
@@ -282,7 +283,7 @@ impl PresenceWorker {
             .spawn(move || {
                 for request in received {
                     let target = &request.target;
-                    let result = query(&target.pattern, target.prefer.as_deref())
+                    let result = query(&target.pattern, target.prefer.as_deref(), target.uid())
                         .map_err(|err| err.to_string());
                     deliver(PresenceResult {
                         id: request.id,
@@ -558,31 +559,47 @@ mod tests {
     fn the_worker_answers_in_order_with_the_target() {
         let (results, delivered) = mpsc::channel();
         let worker = PresenceWorker::spawn(
-            |pattern: &str, prefer: Option<&str>| match pattern {
+            |pattern: &str, prefer: Option<&str>, uid: Option<&str>| match pattern {
                 "missing" => Ok(None),
                 "broken" => Err("no host"),
-                _ => Ok(Some(format!("{pattern} {}", prefer.unwrap_or("-")))),
+                _ => Ok(Some(format!(
+                    "{pattern} {} {}",
+                    prefer.unwrap_or("-"),
+                    uid.unwrap_or("-")
+                ))),
             },
             move |result| results.send(result).unwrap(),
         )
         .unwrap();
+        // The implicit target is looked up by the platform's UID, if any; a
+        // pattern the file sets by name only.
+        let implicit = format!(
+            "Sound-Babound Mic - {}",
+            crate::platform::default_virtual_device_uid().unwrap_or("-")
+        );
         let requests = [
-            ("CABLE", Some("2ch"), Ok(Some("CABLE 2ch".to_string()))),
-            ("missing", None, Ok(None)),
-            ("broken", None, Err("no host".to_string())),
+            (
+                "CABLE",
+                Some("2ch"),
+                true,
+                Ok(Some("CABLE 2ch -".to_string())),
+            ),
+            ("Sound-Babound Mic", None, false, Ok(Some(implicit))),
+            ("missing", None, true, Ok(None)),
+            ("broken", None, true, Err("no host".to_string())),
         ];
-        for (id, (pattern, prefer, _)) in requests.iter().enumerate() {
+        for (id, (pattern, prefer, explicit, _)) in requests.iter().enumerate() {
             assert!(worker.request(PresenceRequest {
                 id: id as u64,
                 generation: 7,
                 target: DeviceTarget {
                     pattern: pattern.to_string(),
                     prefer: prefer.map(str::to_owned),
-                    explicit: true,
+                    explicit: *explicit,
                 },
             }));
         }
-        for (id, (_, _, expected)) in requests.into_iter().enumerate() {
+        for (id, (_, _, _, expected)) in requests.into_iter().enumerate() {
             let result = delivered.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(
                 result,
