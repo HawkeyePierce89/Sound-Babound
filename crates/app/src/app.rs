@@ -37,6 +37,7 @@ use crate::config_edit::ConfigEdit;
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
 use crate::install::ElevationOwner;
+use crate::install::driver::DriverPayload;
 use crate::install::flow::{Effect, InstallFlow, InstallView};
 use crate::install::note::NoteStore;
 use crate::install::runner::{self, InstallEvent, Step};
@@ -144,6 +145,25 @@ pub fn run() -> Result<()> {
         }
     }
 
+    // The bundled Sound-Babound Mic driver (macOS), checked once here; the
+    // install checks it again right before it asks for authorization.
+    let driver_payload = match platform::driver_payload() {
+        None => None,
+        Some(Ok(payload)) => {
+            tracing::info!(
+                "the bundled Sound-Babound Mic driver matches its manifest: {}",
+                payload.source.display()
+            );
+            Some(payload)
+        }
+        Some(Err(reason)) => {
+            tracing::info!(
+                "the Sound-Babound Mic driver cannot be installed from the app: {reason}"
+            );
+            None
+        }
+    };
+
     let config_path = match paths::ensure_default_config() {
         Ok(path) => Some(path),
         Err(err) => {
@@ -208,6 +228,7 @@ pub fn run() -> Result<()> {
                 .ok(),
         ),
         elevation_owner: ElevationOwner::new(),
+        driver_payload,
         tray: None,
         mic_label: String::new(),
         last_mic_status: MicStatus::Off,
@@ -400,6 +421,11 @@ struct Shell {
     /// window is created, cleared before it is destroyed, read by the
     /// install runner right before the launch.
     elevation_owner: ElevationOwner,
+    /// The bundled Sound-Babound Mic driver that matched its manifest at
+    /// startup (macOS); `None` elsewhere or when it did not.
+    // Read by Task 5 (the driver install); until then only stored.
+    #[allow(dead_code)]
+    driver_payload: Option<DriverPayload>,
     /// The tray icon; `None` before `resumed`, after quit, or when it could
     /// not be created.
     tray: Option<Box<dyn TrayHost>>,

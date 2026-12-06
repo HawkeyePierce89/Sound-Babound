@@ -3,6 +3,8 @@
 //! Each OS has its own submodule, picked by `cfg(target_os)` here; shared code
 //! only calls the functions re-exported from this module.
 
+use crate::install::driver::{DriverPayload, Unavailable};
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -31,9 +33,10 @@ pub use macos::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "macos")]
 pub use macos::{
     activate, attach_parent_console, default_virtual_device, default_virtual_device_preference,
-    hotkey_keys, hotkey_style, install_reopen_handler, microphone_access, open_platform,
-    prepare_event_loop, set_accessory, set_regular, start_tray, virtual_device_missing_hint,
-    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
+    hotkey_keys, hotkey_style, install_reopen_handler, microphone_access, native_arch,
+    open_platform, prepare_event_loop, set_accessory, set_regular, start_tray,
+    virtual_device_missing_hint, virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
+    with_tray_icon,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{InstanceTransport, instance_endpoint};
@@ -47,6 +50,22 @@ pub use windows::{
 pub use windows::{one_click_install_supported, virtual_device_setup, window_owner};
 #[cfg(target_os = "windows")]
 pub use windows_installer::installer_os;
+
+/// The Sound-Babound Mic driver the app bundle carries, checked against the
+/// manifest bound into this build: `None` where no driver is bundled (every
+/// OS but macOS), otherwise the payload or why there is none. It reads the
+/// canonicalized running executable and the whole bundled tree, so the shell
+/// computes it once at startup.
+pub fn driver_payload() -> Option<Result<DriverPayload, Unavailable>> {
+    Some(crate::install::driver::bundled(native_arch()?))
+}
+
+/// Only macOS bundles the driver, so there is no native architecture to
+/// check it against elsewhere.
+#[cfg(not(target_os = "macos"))]
+pub fn native_arch() -> Option<crate::install::manifest::Arch> {
+    None
+}
 
 /// Whether the app looks up the virtual device the user installs: everywhere
 /// but Linux, where the app creates its own.

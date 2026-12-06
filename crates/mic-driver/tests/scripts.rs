@@ -713,6 +713,41 @@ fn the_manifest_generator_reproduces_the_fixture_manifest_byte_for_byte() {
     assert!(out.starts_with("sound-babound-mic-manifest 1\narch x86_64\ndir Contents\n"));
 }
 
+/// The entries come in byte order whatever the caller's locale: a signed
+/// bundle's `_CodeSignature` (`_` is 0x5F) sorts after `MacOS`, where a
+/// UTF-8 collation would put it first.
+#[test]
+fn the_manifest_generator_sorts_by_bytes_under_any_locale() {
+    let tmp = TempDir::new();
+    let bundle = fixture_bundle_copy(&tmp);
+    fs::create_dir(bundle.join("Contents/_CodeSignature")).unwrap();
+    fs::write(bundle.join("Contents/_CodeSignature/CodeResources"), "x").unwrap();
+    fs::write(bundle.join("Contents/a_lower"), "x").unwrap();
+    let (status, out) = run(
+        &format!("export LANG=en_US.UTF-8 LC_COLLATE=en_US.UTF-8; unset LC_ALL; {WRITE_MANIFEST}"),
+        &[text(&bundle)],
+    );
+    assert_eq!(status, 0);
+    let paths: Vec<&str> = out
+        .lines()
+        .skip(3)
+        .map(|line| line.split(' ').nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "Contents",
+            "Contents/Info.plist",
+            "Contents/MacOS",
+            "Contents/MacOS/Fixture",
+            "Contents/_CodeSignature",
+            "Contents/_CodeSignature/CodeResources",
+            "Contents/a_lower",
+        ],
+        "{out}"
+    );
+}
+
 /// A copy of the fixture bundle in a temp dir.
 fn fixture_bundle_copy(tmp: &TempDir) -> PathBuf {
     let bundle = tmp.0.join("Fixture.driver");

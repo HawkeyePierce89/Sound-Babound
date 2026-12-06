@@ -13,6 +13,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopBuilder};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
 use super::{HotkeyKeys, HotkeyStyle, MicrophoneAccess};
+use crate::install::manifest::Arch;
 use crate::lifecycle::OpenPlatform;
 use crate::tray::{TrayHost, TrayModel};
 use crate::tray_menu::IconTray;
@@ -196,6 +197,38 @@ fn access_of(permission: AVAudioApplicationRecordPermission) -> MicrophoneAccess
     }
 }
 
+/// The machine's native architecture, for the bundled driver's slice
+/// check: `hw.optional.arm64` reads 1 on Apple silicon, also for a process
+/// under Rosetta, so an Intel-only driver is refused there. On an Intel
+/// Mac the key reads 0 or does not exist.
+pub fn native_arch() -> Option<Arch> {
+    let mut value: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated, `value` and `size` are valid for
+    // writes and `size` is `value`'s size; no new value is set.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"hw.optional.arm64".as_ptr(),
+            (&raw mut value).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let read = (result == 0 && size == std::mem::size_of::<libc::c_int>()).then_some(value);
+    Some(arch_of(read))
+}
+
+/// The native architecture from `hw.optional.arm64`'s value (`None` when it
+/// could not be read).
+fn arch_of(arm64: Option<libc::c_int>) -> Arch {
+    if arm64 == Some(1) {
+        Arch::Arm64
+    } else {
+        Arch::X86_64
+    }
+}
+
 /// The single-instance endpoint: a Unix socket.
 pub type InstanceTransport = super::unix_endpoint::UnixTransport;
 
@@ -234,6 +267,22 @@ mod tests {
     fn the_reopen_event_is_the_core_rapp_event() {
         assert_eq!(CORE_EVENT_CLASS, 0x6165_7674);
         assert_eq!(REOPEN_APPLICATION, 0x7261_7070);
+    }
+
+    #[test]
+    fn only_a_read_arm64_flag_means_apple_silicon() {
+        assert_eq!(arch_of(Some(1)), Arch::Arm64);
+        assert_eq!(arch_of(Some(0)), Arch::X86_64);
+        assert_eq!(arch_of(None), Arch::X86_64);
+    }
+
+    #[test]
+    fn this_machine_has_a_native_arch() {
+        let arch = native_arch().unwrap();
+        // An x86_64 test binary may run natively or under Rosetta.
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(arch, Arch::Arm64);
+        }
     }
 
     #[test]

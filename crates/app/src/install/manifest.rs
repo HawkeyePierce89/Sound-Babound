@@ -186,7 +186,10 @@ impl Manifest {
         Ok(Manifest { archs, entries })
     }
 
-    /// The v1 text, which [`Manifest::parse`] reads back unchanged.
+    /// The v1 text, which [`Manifest::parse`] reads back unchanged (the
+    /// generator is `write_driver_manifest`; the tests check the round
+    /// trip).
+    #[cfg(test)]
     pub fn format(&self) -> String {
         let mut text = format!("{HEADER}\n");
         for arch in &self.archs {
@@ -251,6 +254,7 @@ fn lower_hex_digit(b: u8) -> Option<u8> {
     }
 }
 
+#[cfg(test)]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

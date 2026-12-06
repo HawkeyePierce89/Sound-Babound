@@ -319,7 +319,7 @@ write_driver_manifest() {
     if ((${#paths[@]} > 0)); then
         while IFS= read -r rel; do
             sorted+=("$rel")
-        done < <(printf '%s\n' "${paths[@]}" | sort)
+        done < <(printf '%s\n' "${paths[@]}" | LC_ALL=C sort)
     fi
 
     for rel in ${sorted[@]+"${sorted[@]}"}; do

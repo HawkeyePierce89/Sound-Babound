@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod archive;
+pub mod driver;
 #[cfg(test)]
 mod driver_embed;
 #[cfg(test)]
@@ -59,8 +60,6 @@ mod embed;
 #[cfg(test)]
 pub mod fake;
 pub mod flow;
-// Wired by Task 2 (the payload check); until then only the tests use it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod manifest;
 pub mod note;
 pub mod runner;
@@ -204,8 +203,6 @@ pub fn embedded_pack() -> Option<&'static [u8]> {
 /// The Sound-Babound Mic driver manifest bound into this build: `Some`
 /// only in a macOS build made with `SOUND_BABOUND_DRIVER_MANIFEST` set
 /// (`scripts/bundle-macos.sh`), already checked to be a v1 manifest.
-// Wired by Task 2 (the payload check); until then only the tests use it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn driver_manifest() -> Option<&'static str> {
     include!(concat!(env!("OUT_DIR"), "/driver_manifest.rs"))
 }

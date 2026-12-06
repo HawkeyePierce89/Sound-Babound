@@ -336,7 +336,7 @@ The Windows install's behaviour and its tests do not change.
   - `crates/app/src/install/driver.rs`
   - `crates/app/tests/bundle_macos.rs`
 
-- [ ] `bundle-macos.sh`:
+- [x] `bundle-macos.sh`:
   1. Runs `scripts/build-driver-macos.sh` once. That is the one implementation: its slice choice, signing rule and checks are kept, and so is its standalone listing-tool output.
   2. Writes `$target_dir/release/driver-manifest.txt` with `write_driver_manifest` and `lipo -archs` of the driver executable.
   3. Builds the app with `SOUND_BABOUND_DRIVER_MANIFEST` set to that file.
@@ -345,14 +345,14 @@ The Windows install's behaviour and its tests do not change.
   6. Verifies the copy with `codesign --verify --strict`.
   7. Signs the app last, with the same identity rule as the driver (ad hoc unless `SOUND_BABOUND_SIGN_IDENTITY` is set), never with `--deep`.
   8. Verifies the app with `codesign --verify --strict --deep`.
-- [ ] `install/driver.rs` (pure):
+- [x] `install/driver.rs` (pure):
   - `bundle_driver_path(exe) -> Option<PathBuf>`;
   - `DriverPayload { source, manifest: &'static str }`;
   - `payload(exe, manifest, native, verify) -> Result<DriverPayload, Unavailable>`, with a reason for each case: no manifest, not in a bundle, no native slice, missing, mismatching.
-- [ ] Platform:
+- [x] Platform:
   - `platform::driver_payload()`. On macOS it uses the canonicalized `current_exe`, the native architecture from `sysctlbyname("hw.optional.arm64")` and the full verify. The fallback elsewhere is `None`.
   - The shell computes it once at startup and logs the reason at info.
-- [ ] `tests/bundle_macos.rs`, the env-gated bundle gate:
+- [x] `tests/bundle_macos.rs`, the env-gated bundle gate:
   - Without `SOUND_BABOUND_BUNDLE_CHECK=1`, it prints a one-line skip note to stderr and returns at once, so a plain `cargo test --workspace` runs no packaging build.
   - With the variable set, it runs `bundle-macos.sh`:
     - with `CARGO_TARGET_DIR` under `CARGO_TARGET_TMPDIR`, kept between runs;
@@ -364,10 +364,10 @@ The Windows install's behaviour and its tests do not change.
     - the executable contains the manifest text (`grep -aF` of its digest lines);
     - the driver contains neither the checkout path nor the home path.
   - The command is `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`.
-- [ ] Pure tests:
+- [x] Pure tests:
   - `bundle_driver_path`, including a relocated bundle and a path with spaces, quotes and a newline;
   - `payload`, with each reason over the fixture.
-- [ ] Run the gates. Then run the bundle gate once with `SOUND_BABOUND_BUNDLE_CHECK=1`.
+- [x] Run the gates. Then run the bundle gate once with `SOUND_BABOUND_BUNDLE_CHECK=1`.
 
 ### Task 3: The shared intent logic and the pure driver flow
 
