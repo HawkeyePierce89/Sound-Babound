@@ -738,7 +738,7 @@ The Windows install's behaviour and its tests do not change.
 
 ### Task 12: Update documentation
 
-- [ ] `CLAUDE.md`:
+- [x] `CLAUDE.md`:
   - replace "the app never loads or installs it" with the in-app install;
   - document the new modules, the bundle layout (`Contents/PlugIns`, the bound manifest, `SOUND_BABOUND_DRIVER_MANIFEST`), `sha2` now in the app, and the UID matching;
   - update the macOS hint texts, the `DeviceSetup::Driver` block, `ServiceRestarted` and the rebuild table;
@@ -750,7 +750,7 @@ The Windows install's behaviour and its tests do not change.
     - the `cleanup=failed` handling;
     - the documented limits;
   - add the bundle gate (`SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`) to the Verification section, saying that agents run it explicitly and that a plain `cargo test --workspace` skips it.
-- [ ] `README.md`, macOS section:
+- [x] `README.md`, macOS section:
   - the in-app install, described as untested on real systems until its own end-to-end human check passes (the manual-script baseline alone does not lift that);
   - the manual scripts route, kept;
   - the audio interruption;
