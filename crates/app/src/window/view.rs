@@ -210,18 +210,50 @@ pub struct ViewPlatform {
 }
 
 impl ViewPlatform {
-    /// The running platform's.
-    pub fn current() -> ViewPlatform {
+    /// The running platform's. `driver_payload` says whether the bundled
+    /// driver matched its manifest at startup (macOS).
+    pub fn current(driver_payload: bool) -> ViewPlatform {
+        let setup = platform::virtual_device_setup();
         ViewPlatform {
             style: platform::hotkey_style(),
             keys: platform::hotkey_keys(),
             hotkeys_supported: platform::global_hotkeys_supported(),
             missing_hint: platform::virtual_device_missing_hint(),
-            setup: platform::virtual_device_setup(),
-            offer: device_block::offer(
-                install::embedded_pack().is_some(),
-                platform::one_click_install_supported(),
+            setup,
+            offer: platform_offer(
+                setup,
+                Installable {
+                    pack_embedded: install::embedded_pack().is_some(),
+                    one_click_supported: platform::one_click_install_supported(),
+                    driver_payload,
+                    driver_backend: platform::driver_backend().is_some(),
+                },
             ),
+        }
+    }
+}
+
+/// What the platform can install from the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Installable {
+    /// The build embeds the VB-CABLE pack.
+    pub pack_embedded: bool,
+    /// The machine can run the pack's setup.
+    pub one_click_supported: bool,
+    /// The bundled driver matched its manifest at startup.
+    pub driver_payload: bool,
+    /// The platform has a driver install backend.
+    pub driver_backend: bool,
+}
+
+/// The missing-device block's offer for `setup`: the driver's button needs
+/// a matching payload and a backend, VB-CABLE's an embedded pack and a
+/// machine that runs its setup. Pure.
+pub fn platform_offer(setup: DeviceSetup, can: Installable) -> Offer {
+    match setup {
+        DeviceSetup::Driver { .. } => device_block::offer(can.driver_payload, can.driver_backend),
+        DeviceSetup::VbCable | DeviceSetup::Hint(_) => {
+            device_block::offer(can.pack_embedded, can.one_click_supported)
         }
     }
 }
@@ -1540,6 +1572,66 @@ mod tests {
 
     fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
         view_on(host, PLATFORM)
+    }
+
+    #[test]
+    fn the_driver_button_needs_a_payload_and_a_backend() {
+        let driver = DeviceSetup::Driver { hint: "hint" };
+        let all = Installable {
+            pack_embedded: true,
+            one_click_supported: true,
+            driver_payload: true,
+            driver_backend: true,
+        };
+        assert_eq!(platform_offer(driver, all), Offer::Button);
+        for can in [
+            Installable {
+                driver_payload: false,
+                ..all
+            },
+            Installable {
+                driver_backend: false,
+                ..all
+            },
+        ] {
+            assert_eq!(platform_offer(driver, can), Offer::Link, "{can:?}");
+        }
+        // The VB-CABLE pack and setup do not make a driver installable.
+        let vbcable_only = Installable {
+            pack_embedded: true,
+            one_click_supported: true,
+            ..Installable::default()
+        };
+        assert_eq!(platform_offer(driver, vbcable_only), Offer::Link);
+    }
+
+    #[test]
+    fn the_vbcable_button_ignores_the_driver() {
+        let all = Installable {
+            pack_embedded: true,
+            one_click_supported: true,
+            driver_payload: true,
+            driver_backend: true,
+        };
+        assert_eq!(platform_offer(DeviceSetup::VbCable, all), Offer::Button);
+        let driver_only = Installable {
+            driver_payload: true,
+            driver_backend: true,
+            ..Installable::default()
+        };
+        for setup in [DeviceSetup::VbCable, DeviceSetup::Hint("hint")] {
+            assert_eq!(platform_offer(setup, driver_only), Offer::Link, "{setup:?}");
+        }
+        assert_eq!(
+            platform_offer(
+                DeviceSetup::VbCable,
+                Installable {
+                    one_click_supported: false,
+                    ..all
+                }
+            ),
+            Offer::Link
+        );
     }
 
     fn view_on(host: &FakeHost, platform: ViewPlatform) -> WindowView<FakeSpawner> {

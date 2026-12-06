@@ -568,6 +568,12 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         )
     }
 
+    /// Whether the mic is on and its capture is kept off because the
+    /// microphone permission was denied (the capture gate's last decision).
+    pub fn capture_denied(&self) -> bool {
+        self.board.map().mic().enabled && self.capture_gate.denied()
+    }
+
     /// Retries a master gain the engine rejected. Returns whether one is
     /// still pending, so the loop wakes again for it.
     pub fn retry_gain(&mut self) -> bool {
@@ -1824,9 +1830,24 @@ mod tests {
         let path = write_config(&dir, "[mic]\nenabled = true\nvirtual_device = \"Cable\"\n");
         let mut controller = TestController::start(Some(path), FakeAudio::new(), granted).unwrap();
         assert!(!controller.recheck_capture());
+        assert!(!controller.capture_denied());
         controller.access = denied;
         assert!(controller.recheck_capture());
         assert!(!audio(&controller).mics[1].as_ref().unwrap().capture);
+        assert!(controller.capture_denied());
+    }
+
+    #[test]
+    fn a_denied_capture_counts_only_while_the_mic_is_on() {
+        let dir = TempDir::new("controller-capture-denied");
+        let path = write_config(&dir, MIC_CONFIG);
+        let mut controller = TestController::start(Some(path), FakeAudio::new(), denied).unwrap();
+        assert!(!controller.map().mic().enabled);
+        assert!(!controller.capture_denied(), "the mic is off");
+        controller.toggle_mic().unwrap();
+        assert!(controller.capture_denied());
+        controller.toggle_mic().unwrap();
+        assert!(!controller.capture_denied());
     }
 
     #[test]

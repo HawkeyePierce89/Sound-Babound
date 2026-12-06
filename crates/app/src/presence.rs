@@ -133,9 +133,6 @@ impl PresenceTracker {
     /// the audio server was replaced): a new generation, so an answer in
     /// flight is dropped, the presence unknown until the next answer, and a
     /// lookup due at once (once nothing is in flight).
-    // Called by the shell for the driver flow's `Effect::FreshPresence`,
-    // which Task 5 wires.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn fresh_epoch(&mut self) {
         self.generation += 1;
         self.state = Presence::Unknown;

@@ -60,6 +60,14 @@ pub fn driver_payload() -> Option<Result<DriverPayload, Unavailable>> {
     Some(crate::install::driver::bundled(native_arch()?))
 }
 
+/// What installs the bundled Sound-Babound Mic driver: the elevated
+/// transaction and the audio server's processes. `None` until the macOS
+/// backend lands (Task 7), which fails a driver install attempt just as a
+/// missing [`installer_os`] fails a VB-CABLE one.
+pub fn driver_backend() -> Option<Box<dyn crate::install::driver::DriverBackend>> {
+    None
+}
+
 /// Only macOS bundles the driver, so there is no native architecture to
 /// check it against elsewhere.
 #[cfg(not(target_os = "macos"))]

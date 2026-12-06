@@ -491,7 +491,7 @@ The Windows install's behaviour and its tests do not change.
   - `crates/app/src/platform/mod.rs`
   - `crates/app/src/platform/macos.rs`
 
-- [ ] `install/driver.rs`:
+- [x] `install/driver.rs`:
   - The `DriverBackend` trait:
     - `run_elevated(source, manifest) -> io::Result<RawOutcome { exit_code: Option<i32>, stdout: String }>`, with stdout bounded to 64 KiB;
     - `audio_server_pids()` and `process_gone(pid)`, for Task 8.
@@ -502,12 +502,12 @@ The Windows install's behaviour and its tests do not change.
     - the separate `SBUID1` line, which is parsed apart and never taken as the result;
     - bounded single-line diagnostics.
   - `TxResult -> DriverStep`: `not-committed privileges` maps to `NoPrivileges`, and `cleanup=failed` maps to `Cleanup::LeftOver`.
-- [ ] `driver_runner::run_attempt(backend, payload, verify, attempt, send)`, on a detached thread named `driver-install` that is never joined:
+- [x] `driver_runner::run_attempt(backend, payload, verify, attempt, send)`, on a detached thread named `driver-install` that is never joined:
   - It re-verifies the payload (`Failed` if it no longer matches) and refuses a non-UTF-8 source path.
   - It calls the backend once, so there is one authorization request per click.
   - It parses the result, logs the `SBUID1` uids at info and logs a cleanup leftover at warn, sends the step and then `Finished`.
   - A spawn failure is `Failed`.
-- [ ] Shell:
+- [x] Shell:
   - It owns `DriverFlow` beside `InstallFlow` and handles `UserEvent::DriverInstall(DriverEvent)`.
   - `start_install` goes to the flow the platform's `DeviceSetup` names. For the driver:
     - it re-checks the committed target, the presence and the payload;
@@ -519,8 +519,8 @@ The Windows install's behaviour and its tests do not change.
   - `tick`, `next_due` and `fast_presence` combine both flows.
   - `post_install_note` sets `capture_denied` from the `CaptureGate`'s last decision while the mic is on.
   - There is no startup cleanup on macOS.
-- [ ] `ViewPlatform` gets the driver offer from the startup payload and the backend's availability.
-- [ ] Tests:
+- [x] `ViewPlatform` gets the driver offer from the startup payload and the backend's availability.
+- [x] Tests:
   - `parse_outcome` on canned outputs:
     - each wrapper header and each `SBTX1` result, `not-committed privileges` and `not-committed guard` included;
     - `committed … cleanup=failed`;
@@ -532,7 +532,7 @@ The Windows install's behaviour and its tests do not change.
     - cancelled, denied, no privileges, committed (with and without a cleanup leftover), unknown;
     - a spawn error.
   - The pure shell helpers: `schedule_background` with both flows' deadlines, and the effect order.
-- [ ] Run the gates.
+- [x] Run the gates.
 
 ### Task 6: The privileged transaction
 

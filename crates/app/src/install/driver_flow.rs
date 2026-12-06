@@ -93,6 +93,8 @@ pub enum DriverStep {
         cleanup: Cleanup,
     },
     /// The old audio server is gone and another one runs.
+    // Sent by the runner's restart confirmation (Task 8).
+    #[cfg_attr(not(test), allow(dead_code))]
     ServerReplaced,
     /// The runner is done; always its last step.
     Finished,

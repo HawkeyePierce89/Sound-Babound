@@ -55,9 +55,8 @@ pub mod archive;
 pub mod driver;
 #[cfg(test)]
 mod driver_embed;
-// Task 5 wires the driver flow into the shell.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod driver_flow;
+pub mod driver_runner;
 #[cfg(test)]
 mod embed;
 #[cfg(test)]

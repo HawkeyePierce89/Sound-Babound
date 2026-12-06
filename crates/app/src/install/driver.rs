@@ -14,6 +14,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::driver_flow::{Cleanup, DriverStep, RestartRequest};
 use super::manifest::{Arch, Manifest, Mismatch, MismatchKind, qualifies, verify_tree};
 
 /// The driver bundle's directory name, in the app's `Contents/PlugIns`.
@@ -41,8 +42,6 @@ pub fn bundle_driver_path(exe: &Path) -> Option<PathBuf> {
 }
 
 /// A bundled driver that matched its manifest: what the install copies.
-// Read by Task 5 (the install runner); until then only the tests read it.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverPayload {
     /// The bundled driver's directory.
@@ -139,6 +138,374 @@ pub fn bundled(native: Arch) -> Result<DriverPayload, Unavailable> {
         .and_then(fs::canonicalize)
         .map_err(|e| Unavailable::NoExecutable(e.to_string()))?;
     payload(&exe, super::driver_manifest(), native, verify_tree)
+}
+
+/// The most of the wrapper's stdout a backend keeps (the transaction prints
+/// a few short lines; anything past this is cut).
+pub const MAX_STDOUT: usize = 64 * 1024;
+
+/// The most characters a diagnostic keeps.
+pub const MAX_DIAGNOSTIC: usize = 300;
+
+/// The wrapper's header line starts with this word.
+pub const WRAPPER_HEADER: &str = "SBOSA1";
+/// The header word after [`WRAPPER_HEADER`]: the transaction ran, and its
+/// stdout follows.
+pub const WRAPPER_OK: &str = "ok";
+/// The header word for a cancelled authorization prompt.
+pub const WRAPPER_CANCELLED: &str = "cancelled";
+/// The header word for a denied authorization, followed by its code.
+pub const WRAPPER_DENIED: &str = "denied";
+/// The header word for any other error, followed by its code and message.
+pub const WRAPPER_ERROR: &str = "error";
+
+/// The transaction's result line starts with this word and a space.
+pub const TX_RESULT: &str = "SBTX1";
+/// The transaction's diagnostic uid line starts with this word and a space.
+pub const TX_UIDS: &str = "SBUID1";
+
+/// The result words of [`TX_RESULT`].
+pub const TX_BUSY: &str = "busy";
+pub const TX_NOT_COMMITTED: &str = "not-committed";
+pub const TX_NOTHING_IN_PLACE: &str = "nothing-in-place";
+pub const TX_COMMITTED: &str = "committed";
+
+/// The fields of a committed result, in order.
+pub const FIELD_REPLACED: &str = "replaced";
+pub const FIELD_PID: &str = "pid";
+pub const FIELD_RESTART: &str = "restart";
+pub const FIELD_CLEANUP: &str = "cleanup";
+/// The fields of the uid line, in order.
+pub const FIELD_RUID: &str = "ruid";
+pub const FIELD_EUID: &str = "euid";
+
+/// What the elevated wrapper gave back: its exit code (`None` when a signal
+/// ended it) and its stdout, at most [`MAX_STDOUT`] bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawOutcome {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+}
+
+impl RawOutcome {
+    /// The outcome of a wrapper that exited with `exit_code` and printed
+    /// `stdout`: cut to [`MAX_STDOUT`] bytes, invalid UTF-8 replaced.
+    // Built by the macOS backend (Task 7); until then only the tests do.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn new(exit_code: Option<i32>, stdout: &[u8]) -> RawOutcome {
+        let kept = stdout.get(..MAX_STDOUT).unwrap_or(stdout);
+        RawOutcome {
+            exit_code,
+            stdout: String::from_utf8_lossy(kept).into_owned(),
+        }
+    }
+}
+
+/// What the driver install needs from the OS: the elevated transaction and,
+/// for the restart's confirmation, the audio server's processes. The macOS
+/// backend is `platform::driver_backend`; tests use a fake.
+pub trait DriverBackend: Send {
+    /// Runs the privileged transaction over the bundled driver at `source`
+    /// with the bound `manifest` text, through the authorization prompt.
+    /// Returns once the wrapper exits; an error means it could not run.
+    fn run_elevated(&self, source: &str, manifest: &str) -> std::io::Result<RawOutcome>;
+    /// The pids of every running `coreaudiod`.
+    // Polled by the restart's confirmation (Task 8); until then nothing
+    // calls it, tests included.
+    #[allow(dead_code)]
+    fn audio_server_pids(&self) -> std::io::Result<Vec<u32>>;
+    /// Whether the process `pid` is gone.
+    // Polled by the restart's confirmation (Task 8); until then nothing
+    // calls it, tests included.
+    #[allow(dead_code)]
+    fn process_gone(&self, pid: u32) -> bool;
+}
+
+/// The transaction step a `not-committed` result names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxStep {
+    Privileges,
+    Manifest,
+    Ancestors,
+    Guard,
+    Staging,
+    Copy,
+    ExtraEntry,
+    Metadata,
+    Verify,
+    Signature,
+    Commit,
+}
+
+impl TxStep {
+    pub const ALL: [TxStep; 11] = [
+        TxStep::Privileges,
+        TxStep::Manifest,
+        TxStep::Ancestors,
+        TxStep::Guard,
+        TxStep::Staging,
+        TxStep::Copy,
+        TxStep::ExtraEntry,
+        TxStep::Metadata,
+        TxStep::Verify,
+        TxStep::Signature,
+        TxStep::Commit,
+    ];
+
+    /// The step's name in the result line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TxStep::Privileges => "privileges",
+            TxStep::Manifest => "manifest",
+            TxStep::Ancestors => "ancestors",
+            TxStep::Guard => "guard",
+            TxStep::Staging => "staging",
+            TxStep::Copy => "copy",
+            TxStep::ExtraEntry => "extra-entry",
+            TxStep::Metadata => "metadata",
+            TxStep::Verify => "verify",
+            TxStep::Signature => "signature",
+            TxStep::Commit => "commit",
+        }
+    }
+
+    fn parse(text: &str) -> Option<TxStep> {
+        TxStep::ALL.into_iter().find(|step| step.as_str() == text)
+    }
+}
+
+/// The transaction's result line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxResult {
+    /// Another install holds the guard.
+    Busy,
+    /// Stopped before the commit at this step; nothing was changed.
+    NotCommitted(TxStep),
+    /// A reinstall's rollback failed: no driver is in place.
+    NothingInPlace,
+    /// The driver is in the HAL folder.
+    Committed {
+        /// Whether an installed driver was replaced.
+        replaced: bool,
+        /// The audio server's pid sampled before the restart, if exactly one
+        /// ran.
+        pid: Option<u32>,
+        restart: RestartRequest,
+        cleanup: Cleanup,
+    },
+}
+
+/// The transaction's real and effective uids, from its diagnostic line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Uids {
+    pub ruid: u32,
+    pub euid: u32,
+}
+
+/// What an elevated run came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The authorization prompt was cancelled.
+    Cancelled,
+    /// The authorization was denied, with the wrapper's error code.
+    Denied(i32),
+    /// The transaction ran and gave this result.
+    Transaction(TxResult),
+    /// No result could be read (a missing or garbled one, a non-zero exit,
+    /// a wrapper error): whether the files were copied is unknown. With a
+    /// one-line diagnostic.
+    Unknown(String),
+}
+
+impl Outcome {
+    /// The runner's step for this outcome.
+    pub fn step(self) -> DriverStep {
+        match self {
+            Outcome::Cancelled => DriverStep::Cancelled,
+            Outcome::Denied(_) => DriverStep::Denied,
+            Outcome::Unknown(diagnostic) => DriverStep::Unknown(diagnostic),
+            Outcome::Transaction(result) => result.step(),
+        }
+    }
+}
+
+impl TxResult {
+    /// The runner's step for this result: `not-committed privileges` is
+    /// [`DriverStep::NoPrivileges`], `cleanup=failed` is
+    /// [`Cleanup::LeftOver`].
+    pub fn step(self) -> DriverStep {
+        match self {
+            TxResult::Busy => DriverStep::Busy,
+            TxResult::NotCommitted(TxStep::Privileges) => DriverStep::NoPrivileges,
+            TxResult::NotCommitted(step) => DriverStep::NotCommitted(step.as_str().to_owned()),
+            TxResult::NothingInPlace => DriverStep::NothingInPlace,
+            TxResult::Committed {
+                pid,
+                restart,
+                cleanup,
+                ..
+            } => DriverStep::Committed {
+                pid,
+                restart,
+                cleanup,
+            },
+        }
+    }
+}
+
+/// `text` as one line of at most [`MAX_DIAGNOSTIC`] characters: control
+/// characters (line breaks included) become spaces, the ends are trimmed.
+pub fn diagnostic(text: &str) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    line.trim().chars().take(MAX_DIAGNOSTIC).collect()
+}
+
+/// Reads what the wrapper gave back: the outcome, and the transaction's
+/// uids when its diagnostic line is there (never taken as the result).
+///
+/// The first line is the wrapper's header. After `SBOSA1 ok`, the result is
+/// the last line that starts with `SBTX1 `; a missing or unparsable one, a
+/// non-zero exit and a wrapper error are [`Outcome::Unknown`].
+pub fn parse_outcome(raw: &RawOutcome) -> (Outcome, Option<Uids>) {
+    let mut lines = raw.stdout.lines();
+    let header = lines.next().unwrap_or("");
+    let body: Vec<&str> = lines.collect();
+    let uids = body.iter().copied().find_map(parse_uids);
+    (outcome(raw.exit_code, header, &body), uids)
+}
+
+fn outcome(exit_code: Option<i32>, header: &str, body: &[&str]) -> Outcome {
+    match exit_code {
+        Some(0) => {}
+        Some(code) => {
+            return Outcome::Unknown(diagnostic(&format!(
+                "the installer exited with code {code}: {}",
+                last_line(header, body)
+            )));
+        }
+        None => {
+            return Outcome::Unknown(diagnostic(&format!(
+                "the installer was ended by a signal: {}",
+                last_line(header, body)
+            )));
+        }
+    }
+    let mut words = header.splitn(3, ' ');
+    if words.next() != Some(WRAPPER_HEADER) {
+        return Outcome::Unknown(if header.trim().is_empty() {
+            "the installer gave no result".to_owned()
+        } else {
+            diagnostic(&format!("unexpected installer output: {header}"))
+        });
+    }
+    let kind = words.next().unwrap_or("");
+    let rest = words.next();
+    match (kind, rest) {
+        (WRAPPER_OK, None) => transaction(body),
+        (WRAPPER_CANCELLED, None) => Outcome::Cancelled,
+        (WRAPPER_DENIED, Some(code)) => match code.parse() {
+            Ok(code) => Outcome::Denied(code),
+            Err(_) => Outcome::Unknown(diagnostic(&format!(
+                "unexpected installer output: {header}"
+            ))),
+        },
+        (WRAPPER_ERROR, Some(rest)) => {
+            let (code, message) = rest.split_once(' ').unwrap_or((rest, ""));
+            Outcome::Unknown(diagnostic(&format!(
+                "the authorization failed with error {code}: {message}"
+            )))
+        }
+        _ => Outcome::Unknown(diagnostic(&format!(
+            "unexpected installer output: {header}"
+        ))),
+    }
+}
+
+/// The last non-empty line printed, for a diagnostic.
+fn last_line<'a>(header: &'a str, body: &[&'a str]) -> &'a str {
+    body.iter()
+        .rev()
+        .chain(std::iter::once(&header))
+        .find(|line| !line.trim().is_empty())
+        .copied()
+        .unwrap_or("no output")
+}
+
+fn transaction(body: &[&str]) -> Outcome {
+    let prefix = format!("{TX_RESULT} ");
+    let Some((line, rest)) = body
+        .iter()
+        .rev()
+        .find_map(|line| Some((*line, line.strip_prefix(prefix.as_str())?)))
+    else {
+        return Outcome::Unknown("the installer gave no result".to_owned());
+    };
+    match parse_result(rest) {
+        Some(result) => Outcome::Transaction(result),
+        None => Outcome::Unknown(diagnostic(&format!("unreadable installer result: {line}"))),
+    }
+}
+
+fn parse_result(text: &str) -> Option<TxResult> {
+    let words: Vec<&str> = text.split(' ').collect();
+    match words.as_slice() {
+        [TX_BUSY] => Some(TxResult::Busy),
+        [TX_NOTHING_IN_PLACE] => Some(TxResult::NothingInPlace),
+        [TX_NOT_COMMITTED, step] => TxStep::parse(step).map(TxResult::NotCommitted),
+        [TX_COMMITTED, replaced, pid, restart, cleanup] => {
+            let replaced = match field(replaced, FIELD_REPLACED)? {
+                "yes" => true,
+                "no" => false,
+                _ => return None,
+            };
+            let pid = match field(pid, FIELD_PID)? {
+                "none" => None,
+                digits => Some(number(digits)?),
+            };
+            let restart = match field(restart, FIELD_RESTART)? {
+                "requested" => RestartRequest::Requested,
+                "failed" => RestartRequest::BothFailed,
+                _ => return None,
+            };
+            let cleanup = match field(cleanup, FIELD_CLEANUP)? {
+                "ok" => Cleanup::Done,
+                "failed" => Cleanup::LeftOver,
+                _ => return None,
+            };
+            Some(TxResult::Committed {
+                replaced,
+                pid,
+                restart,
+                cleanup,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The value of `word` when it reads `<name>=<value>`.
+fn field<'a>(word: &'a str, name: &str) -> Option<&'a str> {
+    word.strip_prefix(name)?.strip_prefix('=')
+}
+
+/// A plain decimal `u32` (no sign, no blanks).
+fn number(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_uids(line: &str) -> Option<Uids> {
+    let rest = line.strip_prefix(TX_UIDS)?.strip_prefix(' ')?;
+    let (ruid, euid) = rest.split_once(' ')?;
+    Some(Uids {
+        ruid: number(field(ruid, FIELD_RUID)?)?,
+        euid: number(field(euid, FIELD_EUID)?)?,
+    })
 }
 
 #[cfg(test)]
@@ -393,5 +760,242 @@ mod tests {
         ] {
             assert!(!reason.to_string().is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    fn ok(lines: &str) -> RawOutcome {
+        RawOutcome::new(Some(0), format!("SBOSA1 ok\n{lines}").as_bytes())
+    }
+
+    fn outcome_of(raw: &RawOutcome) -> Outcome {
+        parse_outcome(raw).0
+    }
+
+    fn unknown(raw: &RawOutcome) -> String {
+        match outcome_of(raw) {
+            Outcome::Unknown(diagnostic) => diagnostic,
+            other => panic!("expected an unknown outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_wrapper_headers_are_read() {
+        let cancelled = RawOutcome::new(Some(0), b"SBOSA1 cancelled\n");
+        assert_eq!(outcome_of(&cancelled), Outcome::Cancelled);
+        let denied = RawOutcome::new(Some(0), b"SBOSA1 denied -60005\n");
+        assert_eq!(outcome_of(&denied), Outcome::Denied(-60005));
+        let error = RawOutcome::new(Some(0), b"SBOSA1 error -10810 Something broke.\n");
+        let text = unknown(&error);
+        assert!(
+            text.contains("-10810") && text.contains("Something broke."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn every_transaction_result_is_read() {
+        assert_eq!(
+            outcome_of(&ok("SBTX1 busy\n")),
+            Outcome::Transaction(TxResult::Busy)
+        );
+        assert_eq!(
+            outcome_of(&ok("SBTX1 nothing-in-place\n")),
+            Outcome::Transaction(TxResult::NothingInPlace)
+        );
+        for step in TxStep::ALL {
+            assert_eq!(
+                outcome_of(&ok(&format!("SBTX1 not-committed {}\n", step.as_str()))),
+                Outcome::Transaction(TxResult::NotCommitted(step)),
+                "{step:?}"
+            );
+        }
+        assert_eq!(
+            outcome_of(&ok(
+                "SBTX1 committed replaced=no pid=412 restart=requested cleanup=ok\n"
+            )),
+            Outcome::Transaction(TxResult::Committed {
+                replaced: false,
+                pid: Some(412),
+                restart: RestartRequest::Requested,
+                cleanup: Cleanup::Done,
+            })
+        );
+        assert_eq!(
+            outcome_of(&ok(
+                "SBTX1 committed replaced=yes pid=none restart=failed cleanup=ok\n"
+            )),
+            Outcome::Transaction(TxResult::Committed {
+                replaced: true,
+                pid: None,
+                restart: RestartRequest::BothFailed,
+                cleanup: Cleanup::Done,
+            })
+        );
+    }
+
+    #[test]
+    fn privileges_and_guard_steps_are_named() {
+        assert_eq!(
+            outcome_of(&ok("SBTX1 not-committed privileges\n")).step(),
+            DriverStep::NoPrivileges
+        );
+        assert_eq!(
+            outcome_of(&ok("SBTX1 not-committed guard\n")).step(),
+            DriverStep::NotCommitted("guard".into())
+        );
+        assert_eq!(
+            outcome_of(&ok("SBTX1 not-committed extra-entry\n")).step(),
+            DriverStep::NotCommitted("extra-entry".into())
+        );
+    }
+
+    #[test]
+    fn a_failed_cleanup_is_a_leftover_of_a_commit() {
+        let raw = ok("SBTX1 committed replaced=yes pid=88 restart=requested cleanup=failed\n");
+        assert_eq!(
+            outcome_of(&raw).step(),
+            DriverStep::Committed {
+                pid: Some(88),
+                restart: RestartRequest::Requested,
+                cleanup: Cleanup::LeftOver,
+            }
+        );
+    }
+
+    #[test]
+    fn every_outcome_maps_to_its_step() {
+        assert_eq!(Outcome::Cancelled.step(), DriverStep::Cancelled);
+        assert_eq!(Outcome::Denied(-60007).step(), DriverStep::Denied);
+        assert_eq!(
+            Outcome::Unknown("x".into()).step(),
+            DriverStep::Unknown("x".into())
+        );
+        assert_eq!(
+            Outcome::Transaction(TxResult::Busy).step(),
+            DriverStep::Busy
+        );
+        assert_eq!(
+            Outcome::Transaction(TxResult::NothingInPlace).step(),
+            DriverStep::NothingInPlace
+        );
+    }
+
+    #[test]
+    fn the_uid_line_is_read_apart_and_never_taken_as_the_result() {
+        let raw = ok("SBUID1 ruid=501 euid=0\nSBTX1 busy\n");
+        assert_eq!(
+            parse_outcome(&raw),
+            (
+                Outcome::Transaction(TxResult::Busy),
+                Some(Uids { ruid: 501, euid: 0 })
+            )
+        );
+        let alone = ok("SBUID1 ruid=501 euid=501\n");
+        let (outcome, uids) = parse_outcome(&alone);
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        assert_eq!(
+            uids,
+            Some(Uids {
+                ruid: 501,
+                euid: 501
+            })
+        );
+        // A garbled uid line is no uids, and changes nothing else.
+        let garbled = ok("SBUID1 ruid=x euid=0\nSBTX1 busy\n");
+        assert_eq!(
+            parse_outcome(&garbled),
+            (Outcome::Transaction(TxResult::Busy), None)
+        );
+    }
+
+    #[test]
+    fn the_last_result_line_counts_and_other_lines_are_ignored() {
+        let raw = ok("noise\nSBTX1 busy\nmore noise\nSBTX1 not-committed copy\ntrailing\n");
+        assert_eq!(
+            outcome_of(&raw),
+            Outcome::Transaction(TxResult::NotCommitted(TxStep::Copy))
+        );
+        // Without the space the word is not a result line.
+        assert!(matches!(
+            outcome_of(&ok("SBTX1busy\n")),
+            Outcome::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn a_missing_garbled_or_truncated_result_is_unknown() {
+        for raw in [
+            ok(""),
+            ok("SBTX1 \n"),
+            ok("SBTX1 bogus\n"),
+            ok("SBTX1 not-committed\n"),
+            ok("SBTX1 not-committed somewhere\n"),
+            ok("SBTX1 busy extra\n"),
+            ok("SBTX1 committed replaced=no pid=412 restart=requested\n"),
+            ok("SBTX1 committed replaced=no pid=412 restart=requested cleanup=\n"),
+            ok("SBTX1 committed replaced=maybe pid=1 restart=requested cleanup=ok\n"),
+            ok("SBTX1 committed replaced=no pid=-1 restart=requested cleanup=ok\n"),
+            ok("SBTX1 committed replaced=no pid=+1 restart=requested cleanup=ok\n"),
+            ok("SBTX1 committed replaced=no pid=99999999999 restart=requested cleanup=ok\n"),
+            ok("SBTX1 committed replaced=no pid=1 restart=later cleanup=ok\n"),
+            ok("SBTX1 committed replaced=no pid=1 restart=requested cleanup=maybe\n"),
+            ok("SBTX1 committed pid=1 replaced=no restart=requested cleanup=ok\n"),
+            ok("SBTX1 committed  replaced=no pid=1 restart=requested cleanup=ok\n"),
+            RawOutcome::new(Some(0), b""),
+            RawOutcome::new(Some(0), b"hello\nSBTX1 busy\n"),
+            RawOutcome::new(Some(0), b"SBOSA1\n"),
+            RawOutcome::new(Some(0), b"SBOSA1 ok extra\nSBTX1 busy\n"),
+            RawOutcome::new(Some(0), b"SBOSA1 cancelled now\n"),
+            RawOutcome::new(Some(0), b"SBOSA1 denied\n"),
+            RawOutcome::new(Some(0), b"SBOSA1 denied soon\n"),
+            RawOutcome::new(Some(0), b"SBOSA1 whatever\n"),
+            RawOutcome::new(Some(0), b"SBOSA1 ok\nSBTX1 commi"),
+        ] {
+            let text = unknown(&raw);
+            assert!(!text.is_empty() && !text.contains('\n'), "{raw:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_non_zero_exit_is_unknown_whatever_it_printed() {
+        let raw = RawOutcome::new(Some(1), b"SBOSA1 ok\nSBTX1 busy\n");
+        let text = unknown(&raw);
+        assert!(text.contains("code 1"), "{text}");
+        let killed = RawOutcome::new(None, b"SBOSA1 ok\nSBTX1 busy\n");
+        assert!(unknown(&killed).contains("signal"));
+        let silent = RawOutcome::new(Some(2), b"");
+        assert!(unknown(&silent).contains("no output"));
+    }
+
+    #[test]
+    fn an_oversized_diagnostic_is_one_bounded_line() {
+        let long = format!("{}\r\n{}", "é".repeat(400), "x".repeat(400));
+        let raw = RawOutcome::new(Some(0), format!("SBOSA1 error 1 {long}\n").as_bytes());
+        let text = unknown(&raw);
+        assert_eq!(text.chars().count(), MAX_DIAGNOSTIC);
+        assert!(!text.contains('\n') && !text.contains('\r'));
+        let garbled = RawOutcome::new(Some(0), format!("{}\n", "z".repeat(5000)).as_bytes());
+        assert_eq!(unknown(&garbled).chars().count(), MAX_DIAGNOSTIC);
+        assert_eq!(diagnostic("  a\tb\nc  "), "a b c");
+    }
+
+    #[test]
+    fn the_stdout_is_bounded_and_lossy() {
+        let big = vec![b'a'; MAX_STDOUT + 10];
+        assert_eq!(RawOutcome::new(Some(0), &big).stdout.len(), MAX_STDOUT);
+        let invalid = RawOutcome::new(Some(0), b"SBOSA1 ok\n\xff\nSBTX1 busy\n");
+        assert_eq!(outcome_of(&invalid), Outcome::Transaction(TxResult::Busy));
+    }
+
+    #[test]
+    fn every_step_name_parses_back() {
+        for step in TxStep::ALL {
+            assert_eq!(TxStep::parse(step.as_str()), Some(step));
+        }
+        assert_eq!(TxStep::parse("Copy"), None);
     }
 }

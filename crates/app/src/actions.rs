@@ -266,6 +266,12 @@ impl CaptureGate {
         }
         allowed
     }
+
+    /// Whether the last decision kept the capture off (the permission was
+    /// denied).
+    pub fn denied(&self) -> bool {
+        self.decided == Some(false)
+    }
 }
 
 /// Re-reads the microphone permission (`access`) while `mic` is enabled and,
@@ -985,6 +991,17 @@ mod tests {
 
         assert!(gate.capture(MicrophoneAccess::Granted, &on));
         assert!(!gate.denial_logged, "a grant re-arms the warning");
+    }
+
+    #[test]
+    fn the_gate_reports_its_last_decision() {
+        let mut gate = CaptureGate::default();
+        assert!(!gate.denied(), "nothing decided yet");
+        let on = mic_on("Cable");
+        gate.capture(MicrophoneAccess::Denied, &on);
+        assert!(gate.denied());
+        gate.capture(MicrophoneAccess::Undetermined, &on);
+        assert!(!gate.denied());
     }
 
     #[test]

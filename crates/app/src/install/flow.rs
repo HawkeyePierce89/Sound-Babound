@@ -71,30 +71,22 @@ pub enum OfferNote {
     /// attempt's setup still runs.
     AlreadyRunning,
     /// macOS: the administrator authorization was denied.
-    // Constructed by the driver flow, which Task 5 wires into the shell.
-    #[cfg_attr(not(test), allow(dead_code))]
     Denied,
     /// macOS: the installer's result is unknown (whether the driver files
     /// were copied is not known), with a one-line diagnostic.
-    #[cfg_attr(not(test), allow(dead_code))]
     Unknown(String),
     /// macOS: the transaction stopped before the commit at this step; an
     /// installed driver was left as it was.
-    #[cfg_attr(not(test), allow(dead_code))]
     NotCommitted(String),
     /// macOS: the transaction did not get administrator rights; nothing was
     /// installed.
-    #[cfg_attr(not(test), allow(dead_code))]
     NoPrivileges,
     /// macOS: a reinstall's rollback failed, and no driver is in place.
-    #[cfg_attr(not(test), allow(dead_code))]
     NothingInPlace,
 }
 
 /// Which step after a committed driver install could not be confirmed
 /// (macOS).
-// Constructed by the driver flow, which Task 5 wires into the shell.
-#[cfg_attr(not(test), allow(dead_code))]
 // `ReplacementUnconfirmed` is the plan's name, matching its block text.
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,21 +127,15 @@ pub enum InstallState {
     RestartNeeded,
     /// macOS: the authorization prompt is up, or the privileged
     /// transaction runs.
-    // The variants below are constructed by the driver flow, which Task 5
-    // wires into the shell.
-    #[cfg_attr(not(test), allow(dead_code))]
     Authorizing,
     /// macOS: the driver was committed; waiting until `until` for the audio
     /// server's replacement.
-    #[cfg_attr(not(test), allow(dead_code))]
     ConfirmingRestart { until: Instant },
     /// macOS: the audio server was replaced; waiting until `until` for the
     /// device.
-    #[cfg_attr(not(test), allow(dead_code))]
     DetectingDriver { until: Instant },
     /// macOS: the driver files were copied, but this step was not
     /// confirmed; a restart of the Mac is advised.
-    #[cfg_attr(not(test), allow(dead_code))]
     DriverNotConfirmed(Unconfirmed),
 }
 
@@ -187,8 +173,6 @@ pub enum Effect {
     /// Start a fresh presence epoch: answers in flight are dropped, the
     /// presence is unknown and a lookup is due at once (the driver flow,
     /// once the audio server was replaced).
-    // Constructed by the driver flow, which Task 5 wires into the shell.
-    #[cfg_attr(not(test), allow(dead_code))]
     FreshPresence,
 }
 
