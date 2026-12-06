@@ -2,6 +2,10 @@
 //! and checks that it carries exactly the signed driver its executable was
 //! built against, and that the app executable has the driver's slices
 //! (universal, arm64 and x86_64, when both Darwin targets are installed).
+//! A universal app is also zipped with `scripts/package-macos.sh`, which
+//! must pass its own archive check, and `scripts/check-macos-archive.sh`
+//! must refuse a copy thinned to one slice and an archive with a second
+//! top-level entry.
 //!
 //! It does nothing (but print a one-line note) unless
 //! `SOUND_BABOUND_BUNDLE_CHECK=1` is set, so a plain `cargo test --workspace`
@@ -13,13 +17,13 @@
 //!
 //! The script runs in a target directory of its own under Cargo's test temp
 //! dir, kept between runs, with no signing identity and no manifest given,
-//! so it signs ad hoc. It only builds and signs: nothing is installed or
-//! launched and no audio server is touched.
+//! so it signs ad hoc. It only builds, signs and zips: nothing is installed
+//! or launched and no audio server is touched.
 #![cfg(target_os = "macos")]
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 const GATE: &str = "SOUND_BABOUND_BUNDLE_CHECK";
 
@@ -88,6 +92,129 @@ fn manifest_of(repo: &Path, bundle: &Path, archs: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+/// Runs `scripts/<name>` with bash.
+fn run_script(repo: &Path, name: &str, args: &[&Path]) -> Output {
+    Command::new("bash")
+        .arg(repo.join("scripts").join(name))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Runs `program` and requires success.
+fn run_ok(program: &str, args: &[&std::ffi::OsStr]) {
+    let output = Command::new(program).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{program} {args:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Zips the universal `app` with `package-macos.sh`, which must pass, and
+/// checks that `check-macos-archive.sh` refuses a copy whose app executable
+/// is thinned to one slice and an archive with a second top-level entry.
+fn check_the_archive_scripts(repo: &Path, app: &Path) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bundle-check-package");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let zip = dir.join("Sound-Babound.zip");
+    let packaged = run_script(repo, "package-macos.sh", &[app, &zip]);
+    assert!(
+        packaged.status.success(),
+        "package-macos.sh failed:\n{}",
+        String::from_utf8_lossy(&packaged.stderr)
+    );
+    assert!(zip.is_file());
+    let again = run_script(repo, "package-macos.sh", &[app, &zip]);
+    assert!(
+        !again.status.success(),
+        "an existing output was overwritten"
+    );
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+
+    // A copy whose app executable has only the arm64 slice, signed again
+    // (ad hoc, never --deep) so only the slice is wrong.
+    let thin_parent = dir.join("thin");
+    fs::create_dir_all(&thin_parent).unwrap();
+    let thin_app = thin_parent.join("Sound-Babound.app");
+    run_ok("ditto", &[app.as_os_str(), thin_app.as_os_str()]);
+    let exe = thin_app.join("Contents/MacOS/sound-babound");
+    let thinned = dir.join("sound-babound-arm64");
+    run_ok(
+        "lipo",
+        &[
+            exe.as_os_str(),
+            "-thin".as_ref(),
+            "arm64".as_ref(),
+            "-output".as_ref(),
+            thinned.as_os_str(),
+        ],
+    );
+    fs::rename(&thinned, &exe).unwrap();
+    assert_eq!(slices_of(&exe), ["arm64"]);
+    run_ok(
+        "codesign",
+        &[
+            "--force".as_ref(),
+            "--sign".as_ref(),
+            "-".as_ref(),
+            thin_app.as_os_str(),
+        ],
+    );
+    let thin_zip = dir.join("thin.zip");
+    run_ok(
+        "ditto",
+        &[
+            "-c".as_ref(),
+            "-k".as_ref(),
+            "--keepParent".as_ref(),
+            thin_app.as_os_str(),
+            thin_zip.as_os_str(),
+        ],
+    );
+    let refused = run_script(repo, "check-macos-archive.sh", &[&thin_zip]);
+    assert!(!refused.status.success(), "a one-slice app was accepted");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("app executable lacks the x86_64 slice"),
+        "{stderr}"
+    );
+
+    // Two top-level entries: the app and a stray file.
+    let two = dir.join("two");
+    fs::create_dir_all(&two).unwrap();
+    run_ok(
+        "ditto",
+        &[app.as_os_str(), two.join("Sound-Babound.app").as_os_str()],
+    );
+    fs::write(two.join("extra.txt"), "stray").unwrap();
+    let two_zip = dir.join("two.zip");
+    run_ok(
+        "ditto",
+        &[
+            "-c".as_ref(),
+            "-k".as_ref(),
+            two.as_os_str(),
+            two_zip.as_os_str(),
+        ],
+    );
+    let refused = run_script(repo, "check-macos-archive.sh", &[&two_zip]);
+    assert!(
+        !refused.status.success(),
+        "a second top-level entry was accepted"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("exactly one top-level entry"), "{stderr}");
+
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -205,6 +332,11 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
                 "the {slice} slice of the executable lacks the manifest line {line}"
             );
         }
+    }
+
+    // A universal app passes the CI packaging and its archive check.
+    if app_slices == ["arm64", "x86_64"] {
+        check_the_archive_scripts(&repo, &app);
     }
 
     // No build machine path in the bundled driver.

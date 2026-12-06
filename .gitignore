@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 # The VB-CABLE driver pack, fetched by scripts/fetch-vbcable.sh (or .ps1)
 crates/app/vendor/
+
+# CI archives, written by the workflow
+/dist/

@@ -100,32 +100,32 @@ Other changes in this plan:
 - Create: `crates/app/tests/ci_scripts.rs`
 - Modify: `crates/app/tests/bundle_macos.rs`, `.gitignore`
 
-- [ ] `scripts/ci-toolchain.sh [--print] [target…]` (bash, `set -euo pipefail`):
+- [x] `scripts/ci-toolchain.sh [--print] [target…]` (bash, `set -euo pipefail`):
   - Reads `rust-version` from the `[workspace.package]` table of `Cargo.toml` with awk, and requires `^[0-9]+\.[0-9]+(\.[0-9]+)?$`.
   - `--print` prints the version and stops.
   - Otherwise it runs `rustup toolchain install "$v" --profile minimal --no-self-update -c rustfmt -c clippy`, adding `-t <target>` for each given target.
   - When `GITHUB_ENV` is set, it appends `RUSTUP_TOOLCHAIN` and `RUSTC_VERSION`. It never runs `rustup default`.
-- [ ] `scripts/ci-artifact-name.sh <platform>`: the platform must match `^[a-z0-9-]+$`. The version comes from `cargo pkgid -p sound-babound`, parsed as the other scripts do, and the hash from `git rev-parse --short=7 HEAD`. It prints `sound-babound-<version>-<sha7>-<platform>`.
-- [ ] `scripts/check-macos-archive.sh <zip>` (macOS, sources `driver-common.sh`):
+- [x] `scripts/ci-artifact-name.sh <platform>`: the platform must match `^[a-z0-9-]+$`. The version comes from `cargo pkgid -p sound-babound`, parsed as the other scripts do, and the hash from `git rev-parse --short=7 HEAD`. It prints `sound-babound-<version>-<sha7>-<platform>`.
+- [x] `scripts/check-macos-archive.sh <zip>` (macOS, sources `driver-common.sh`):
   - Unpacks with `ditto -x -k` into a fresh `mktemp -d`, removed on exit.
   - Requires exactly one top-level entry, `Sound-Babound.app`.
   - Requires `arm64` and `x86_64` in both `Contents/MacOS/sound-babound` and `Contents/PlugIns/$DRIVER_BUNDLE/Contents/MacOS/$DRIVER_EXECUTABLE`.
   - Runs `codesign --verify --strict --deep` on the unpacked app.
   - Each failure says what failed.
-- [ ] `scripts/package-macos.sh <app> <out.zip>` (macOS): refuses an existing output, runs `ditto -c -k --keepParent <app> <out.zip>`, then runs `check-macos-archive.sh` on that very archive.
-- [ ] `scripts/package-linux.sh <binary> <out.tar.gz>`:
+- [x] `scripts/package-macos.sh <app> <out.zip>` (macOS): refuses an existing output, runs `ditto -c -k --keepParent <app> <out.zip>`, then runs `check-macos-archive.sh` on that very archive.
+- [x] `scripts/package-linux.sh <binary> <out.tar.gz>`:
   - Requires a regular executable file.
   - Writes a gzip tar with one top-level directory, named after the archive without its suffix, that holds `sound-babound` at mode 0755.
   - Verifies the entry's mode with `tar -tvzf`.
   - Prints `ldd` output when `ldd` exists (on Linux, for the job log).
-- [ ] Add `/dist/` to `.gitignore`. The workflow writes its archives there.
-- [ ] Tests in `crates/app/tests/ci_scripts.rs` (`#![cfg(unix)]`, scripts run with bash and never install anything):
+- [x] Add `/dist/` to `.gitignore`. The workflow writes its archives there.
+- [x] Tests in `crates/app/tests/ci_scripts.rs` (`#![cfg(unix)]`, scripts run with bash and never install anything):
   - `ci-toolchain.sh --print` equals `env!("CARGO_PKG_RUST_VERSION")`.
   - `ci-artifact-name.sh linux-x64` equals the name built from `CARGO_PKG_VERSION` and `git rev-parse --short=7 HEAD`, and a platform with a space or a slash is refused.
   - `package-linux.sh` on a fake executable in a temp dir gives an archive whose one file entry is `<name>/sound-babound` at mode `-rwxr-xr-x`. A missing or non-executable binary is refused.
-- [ ] Extend the bundle gate: when the built app is universal, run `package-macos.sh` on it into the test's temp dir, which must pass. Then repack a copy whose app executable is thinned to one slice, and check that `check-macos-archive.sh` refuses it.
-- [ ] Run `bash -n` on the new scripts and the bundle gate as in Task 2.
-- [ ] Run the project's test suite; it must pass before Task 4.
+- [x] Extend the bundle gate: when the built app is universal, run `package-macos.sh` on it into the test's temp dir, which must pass. Then repack a copy whose app executable is thinned to one slice, and check that `check-macos-archive.sh` refuses it.
+- [x] Run `bash -n` on the new scripts and the bundle gate as in Task 2.
+- [x] Run the project's test suite; it must pass before Task 4.
 
 ### Task 4: The workflow's check jobs
 
