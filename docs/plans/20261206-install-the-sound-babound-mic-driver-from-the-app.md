@@ -450,14 +450,14 @@ The Windows install's behaviour and its tests do not change.
   - `crates/app/src/platform/mod.rs`
   - `crates/app/src/platform/macos.rs`
 
-- [ ] `DeviceSetup::Driver { hint: &'static str }`:
+- [x] `DeviceSetup::Driver { hint: &'static str }`:
   - macOS's `virtual_device_setup()` returns it, re-exported from `macos.rs`.
   - The fallback moves to Linux and other OSes.
   - The dead-code allow covers the variant the platform does not construct.
-- [ ] `block()` for `Driver`:
+- [x] `block()` for `Driver`:
   - With `Offer::Button`, the lines are `INTRO`, `DRIVER_TEXT`, `DRIVER_APPROVAL` and `DRIVER_ENABLES`, with the button. `DRIVER_APPROVAL` names the administrator password and says that all audio on the Mac stops for a moment.
   - With `Offer::Link` (no payload), the block shows today's hint lines and offers nothing.
-- [ ] Constants next to the existing ones:
+- [x] Constants next to the existing ones:
   - `DRIVER_INSTALL_BUTTON` ("Install Sound-Babound Mic"), and `DRIVER_PROMPT` (the dialog's text, naming Sound-Babound and the driver);
   - `AUTHORIZING` (the combined "waiting for approval / installing" status), `CONFIRMING_RESTART` and `DETECTING_DRIVER`;
   - `RESTART_FAILED_TEXT`, `REPLACEMENT_UNCONFIRMED_TEXT` and `DEVICE_NOT_DETECTED_TEXT`. Each says "Driver files were copied", names the unconfirmed step and advises restarting the Mac. None says the driver works.
@@ -466,11 +466,11 @@ The Windows install's behaviour and its tests do not change.
   - `driver_failed_text(step)`, which says an installed driver was left as it was;
   - `commit_unknown_text(diagnostic)`, which says it is unknown whether the files were copied;
   - `DRIVER_NOTE_TEXT` (choose "Sound-Babound Mic" as the microphone in the call app), and `MIC_ACCESS_DENIED_NOTE`.
-- [ ] `install_lines` and `activity` cover the new variants: confirming and detecting count as running, and not-confirmed counts as restart-needed. A committed attempt with a cleanup leftover adds no line.
-- [ ] `install_button_text(setup)` and `note_text(setup)` pick the VB-CABLE constant or the driver one.
-- [ ] `PostInstallNote` gains `capture_denied`. The one view test that builds it literally gains `..Default::default()`, with no assertion changed.
-- [ ] The view draws the button text, the note text and the `capture_denied` line according to the setup. Every new fixed text is in the font-coverage table.
-- [ ] Tests:
+- [x] `install_lines` and `activity` cover the new variants: confirming and detecting count as running, and not-confirmed counts as restart-needed. A committed attempt with a cleanup leftover adds no line.
+- [x] `install_button_text(setup)` and `note_text(setup)` pick the VB-CABLE constant or the driver one.
+- [x] `PostInstallNote` gains `capture_denied`. The one view test that builds it literally gains `..Default::default()`, with no assertion changed.
+- [x] The view draws the button text, the note text and the `capture_denied` line according to the setup. Every new fixed text is in the font-coverage table.
+- [x] Tests:
   - the `block`, `install_lines` and `activity` cases for `Driver`: the button, the link fallback, every new state and note (`NoPrivileges` included);
   - the headless view with a `Driver` platform:
     - the button, the statuses, the failure lines (the privileges line included);
@@ -478,7 +478,7 @@ The Windows install's behaviour and its tests do not change.
     - no block while the device is present and nothing runs;
     - a disabled button while an attempt runs;
   - the existing Windows and hint tests, unchanged.
-- [ ] Run the gates.
+- [x] Run the gates.
 
 ### Task 5: Wire the driver flow and its runner into the shell
 

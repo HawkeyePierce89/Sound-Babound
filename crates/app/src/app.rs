@@ -600,6 +600,8 @@ impl Shell {
             .shows(&self.controller.map().mic().target(), self.presence.state())
             .then(|| PostInstallNote {
                 enable_error: self.install.enable_error().map(str::to_owned),
+                // Task 5 sets it from the capture gate while the mic is on.
+                capture_denied: false,
             })
     }
 

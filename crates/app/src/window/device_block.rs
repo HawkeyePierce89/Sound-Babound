@@ -8,7 +8,7 @@
 //! view only draws them.
 
 use crate::config::DeviceTarget;
-use crate::install::flow::{InstallState, InstallView, OfferNote};
+use crate::install::flow::{InstallState, InstallView, OfferNote, Unconfirmed};
 use crate::platform::DeviceSetup;
 use crate::presence::Presence;
 
@@ -82,6 +82,113 @@ pub const ALREADY_RUNNING: &str = "An installation is already running, or anothe
 pub const NOTE_TEXT: &str =
     "VB-CABLE is installed. In your call app, choose \"CABLE Output\" as the microphone.";
 
+/// The macOS block's driver line.
+pub const DRIVER_TEXT: &str = "Sound-Babound Mic, the app's own audio driver, provides it. It \
+                               comes with the app.";
+
+/// What installing the driver asks for.
+pub const DRIVER_APPROVAL: &str = "macOS will ask for an administrator password, and all audio \
+                                   on the Mac stops for a moment while the audio service \
+                                   restarts.";
+
+/// What the one-click driver install does once it is done.
+pub const DRIVER_ENABLES: &str = "Installing it turns \"Mic to call\" on when it is done.";
+
+/// The driver's one-click install button.
+pub const DRIVER_INSTALL_BUTTON: &str = "Install Sound-Babound Mic";
+
+/// The text of the administrator authorization dialog.
+// The elevation wrapper (Task 7) passes it to the dialog.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const DRIVER_PROMPT: &str = "Sound-Babound wants to install its audio driver, Sound-Babound \
+                                 Mic, so that call apps can use it as a microphone.";
+
+/// The authorization dialog is up, or the privileged installer runs.
+pub const AUTHORIZING: &str = "Waiting for administrator approval, then installing \
+                               Sound-Babound Mic…";
+
+/// The driver was committed; the audio service's restart is awaited.
+pub const CONFIRMING_RESTART: &str =
+    "Driver files were copied. Waiting for the macOS audio service to restart…";
+
+/// The audio service restarted; the device is awaited.
+pub const DETECTING_DRIVER: &str =
+    "The macOS audio service restarted. Waiting for the Sound-Babound Mic device…";
+
+/// Both restart commands of the audio service failed. Never says the
+/// driver works.
+pub const RESTART_FAILED_TEXT: &str = "Driver files were copied, but the macOS audio service \
+                                       could not be restarted. Restart the Mac to finish.";
+
+/// The audio service's replacement was not seen. Never says the driver
+/// works.
+pub const REPLACEMENT_UNCONFIRMED_TEXT: &str = "Driver files were copied, but Sound-Babound \
+                                                could not confirm that the macOS audio service \
+                                                restarted. Restart the Mac to finish.";
+
+/// The device did not show up after the restart. Never says the driver
+/// works.
+pub const DEVICE_NOT_DETECTED_TEXT: &str = "Driver files were copied, but Sound-Babound hasn't \
+                                            detected the Sound-Babound Mic device. Restart the \
+                                            Mac to finish.";
+
+/// The administrator authorization was denied.
+pub const DENIED_TEXT: &str =
+    "The administrator authorization was denied, so nothing was installed.";
+
+/// A reinstall's rollback failed: no driver is in place.
+pub const NOTHING_IN_PLACE_TEXT: &str = "The installation failed while replacing the installed \
+                                         driver, and no driver is in place now. Try installing \
+                                         again.";
+
+/// The privileged installer did not run with administrator rights.
+pub const DRIVER_NO_PRIVILEGES_TEXT: &str =
+    "The installer did not get administrator rights, so nothing was installed.";
+
+/// The driver's post-install note.
+pub const DRIVER_NOTE_TEXT: &str = "Sound-Babound Mic is installed. In your call app, choose \
+                                    \"Sound-Babound Mic\" as the microphone.";
+
+/// The line under the note while the app may not use the microphone: the
+/// call still gets the sounds.
+pub const MIC_ACCESS_DENIED_NOTE: &str = "Sound-Babound has no access to your microphone, so \
+                                          the call hears only the sounds. Allow it in System \
+                                          Settings, Privacy & Security, Microphone.";
+
+/// The line for a driver transaction that stopped before its commit, at
+/// `step`.
+pub fn driver_failed_text(step: &str) -> String {
+    format!(
+        "The installation stopped at the {step} step. Nothing was changed: an installed driver \
+         was left as it was."
+    )
+}
+
+/// The line for a driver install whose result is unknown, with its
+/// diagnostic.
+pub fn commit_unknown_text(diagnostic: &str) -> String {
+    format!(
+        "The installer's result is unknown, so it is not known whether the driver files were \
+         copied: {diagnostic}"
+    )
+}
+
+/// The install button's text for `setup`.
+pub fn install_button_text(setup: DeviceSetup) -> &'static str {
+    match setup {
+        DeviceSetup::Driver { .. } => DRIVER_INSTALL_BUTTON,
+        DeviceSetup::VbCable | DeviceSetup::Hint(_) => INSTALL_BUTTON,
+    }
+}
+
+/// The post-install note's text for `setup`.
+pub fn note_text(setup: DeviceSetup) -> &'static str {
+    match setup {
+        DeviceSetup::Driver { .. } => DRIVER_NOTE_TEXT,
+        DeviceSetup::VbCable | DeviceSetup::Hint(_) => NOTE_TEXT,
+    }
+}
+
 /// The line for a failed install, with its reason.
 pub fn failed_text(reason: &str) -> String {
     format!("The installation failed: {reason}")
@@ -99,6 +206,9 @@ pub fn enable_failed_text(error: &str) -> String {
 pub struct PostInstallNote {
     /// Why turning "Mic to call" on afterwards failed, if it did.
     pub enable_error: Option<String>,
+    /// The mic is on, but the app may not use the microphone
+    /// ([`MIC_ACCESS_DENIED_NOTE`]).
+    pub capture_denied: bool,
 }
 
 /// A line the block shows of the install.
@@ -122,6 +232,10 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
     let line = |text: &str| StatusLine {
         text: text.to_owned(),
         problem: false,
+    };
+    let problem = |text: String| StatusLine {
+        text,
+        problem: true,
     };
     let lines = match &view.state {
         InstallState::Offer {
@@ -152,19 +266,29 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
         InstallState::SetupSlow => vec![line(SETUP_SLOW)],
         InstallState::WaitingForDevice { .. } => vec![line(FINISHING)],
         InstallState::RestartNeeded => vec![line(RESTART_NEEDED)],
-        // The driver's states and notes get their lines in Task 4.
         InstallState::Offer {
-            note:
-                OfferNote::Denied
-                | OfferNote::Unknown(_)
-                | OfferNote::NotCommitted(_)
-                | OfferNote::NoPrivileges
-                | OfferNote::NothingInPlace,
-        }
-        | InstallState::Authorizing
-        | InstallState::ConfirmingRestart { .. }
-        | InstallState::DetectingDriver { .. }
-        | InstallState::DriverNotConfirmed(_) => Vec::new(),
+            note: OfferNote::Denied,
+        } => vec![problem(DENIED_TEXT.to_owned())],
+        InstallState::Offer {
+            note: OfferNote::Unknown(diagnostic),
+        } => vec![problem(commit_unknown_text(diagnostic))],
+        InstallState::Offer {
+            note: OfferNote::NotCommitted(step),
+        } => vec![problem(driver_failed_text(step))],
+        InstallState::Offer {
+            note: OfferNote::NoPrivileges,
+        } => vec![problem(DRIVER_NO_PRIVILEGES_TEXT.to_owned())],
+        InstallState::Offer {
+            note: OfferNote::NothingInPlace,
+        } => vec![problem(NOTHING_IN_PLACE_TEXT.to_owned())],
+        InstallState::Authorizing => vec![line(AUTHORIZING)],
+        InstallState::ConfirmingRestart { .. } => vec![line(CONFIRMING_RESTART)],
+        InstallState::DetectingDriver { .. } => vec![line(DETECTING_DRIVER)],
+        InstallState::DriverNotConfirmed(unconfirmed) => vec![line(match unconfirmed {
+            Unconfirmed::RestartFailed => RESTART_FAILED_TEXT,
+            Unconfirmed::ReplacementUnconfirmed => REPLACEMENT_UNCONFIRMED_TEXT,
+            Unconfirmed::DeviceNotDetected => DEVICE_NOT_DETECTED_TEXT,
+        })],
     };
     InstallLines {
         lines,
@@ -175,9 +299,11 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
 /// What the block offers to get the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
-    /// The one-click install ([`INSTALL_BUTTON`]).
+    /// The one-click install ([`INSTALL_BUTTON`], or
+    /// [`DRIVER_INSTALL_BUTTON`] for the driver).
     Button,
-    /// A link to the vendor page ([`VB_CABLE_URL`]).
+    /// A link to the vendor page ([`VB_CABLE_URL`]); for the driver, no
+    /// installable driver: the block gives the platform's hint.
     Link,
 }
 
@@ -281,7 +407,9 @@ pub fn custom_not_found(pattern: &str) -> String {
 /// shows otherwise only for an install started before the pattern was set,
 /// whose status lines the view draws in any block); otherwise the
 /// platform's block explains what is missing and why, then gives the
-/// platform's way to get it.
+/// platform's way to get it: its hint, VB-CABLE with the button or the
+/// link, or the driver with the button (the hint when the bundle carries no
+/// installable driver).
 pub fn block(
     target: &DeviceTarget,
     presence: Presence,
@@ -304,12 +432,25 @@ pub fn block(
         return Some(BlockView::Custom { lines });
     }
     let intro = Line::Text(INTRO.to_string());
-    Some(match setup {
-        DeviceSetup::Hint(hint) => BlockView::Platform {
-            lines: vec![intro, Line::Text(capitalized(hint))],
-            offer: None,
+    Some(match (setup, offer) {
+        // Without an installable driver, macOS gives its hint like the
+        // platforms that install nothing.
+        (DeviceSetup::Hint(hint), _) | (DeviceSetup::Driver { hint }, Offer::Link) => {
+            BlockView::Platform {
+                lines: vec![intro, Line::Text(capitalized(hint))],
+                offer: None,
+            }
+        }
+        (DeviceSetup::Driver { .. }, Offer::Button) => BlockView::Platform {
+            lines: vec![
+                intro,
+                Line::Text(DRIVER_TEXT.to_string()),
+                Line::Text(DRIVER_APPROVAL.to_string()),
+                Line::Text(DRIVER_ENABLES.to_string()),
+            ],
+            offer: Some(Offer::Button),
         },
-        DeviceSetup::VbCable => {
+        (DeviceSetup::VbCable, _) => {
             let after = match offer {
                 Offer::Button => VB_CABLE_ENABLES,
                 Offer::Link => VB_CABLE_MANUAL,
@@ -754,6 +895,274 @@ mod tests {
         ] {
             assert_eq!(activity(&state), InstallActivity::Idle, "{state:?}");
         }
+    }
+
+    const DRIVER: DeviceSetup = DeviceSetup::Driver {
+        hint: "install the Sound-Babound Mic driver",
+    };
+
+    fn mac_target() -> DeviceTarget {
+        DeviceTarget {
+            pattern: "Sound-Babound Mic".to_string(),
+            prefer: None,
+            explicit: false,
+        }
+    }
+
+    #[test]
+    fn the_driver_block_with_the_button() {
+        let view = block(
+            &mac_target(),
+            Presence::Absent,
+            DRIVER,
+            Offer::Button,
+            InstallActivity::Idle,
+        )
+        .expect("shown");
+        assert_eq!(
+            view,
+            BlockView::Platform {
+                lines: vec![
+                    Line::Text(INTRO.to_string()),
+                    Line::Text(DRIVER_TEXT.to_string()),
+                    Line::Text(DRIVER_APPROVAL.to_string()),
+                    Line::Text(DRIVER_ENABLES.to_string()),
+                ],
+                offer: Some(Offer::Button),
+            }
+        );
+        assert!(DRIVER_APPROVAL.contains("administrator password"));
+        assert!(DRIVER_APPROVAL.contains("all audio on the Mac stops for a moment"));
+        assert!(!text_of(&view).contains("VB-CABLE"));
+    }
+
+    #[test]
+    fn the_driver_block_without_a_payload_gives_the_hint_and_offers_nothing() {
+        let view = block(
+            &mac_target(),
+            Presence::Absent,
+            DRIVER,
+            Offer::Link,
+            InstallActivity::Idle,
+        )
+        .expect("shown");
+        assert_eq!(
+            view,
+            BlockView::Platform {
+                lines: vec![
+                    Line::Text(INTRO.to_string()),
+                    Line::Text("Install the Sound-Babound Mic driver.".to_string()),
+                ],
+                offer: None,
+            }
+        );
+    }
+
+    #[test]
+    fn the_driver_block_hides_and_shows_like_the_others() {
+        for presence in [Presence::Present, Presence::Unknown] {
+            assert_eq!(
+                block(
+                    &mac_target(),
+                    presence,
+                    DRIVER,
+                    Offer::Button,
+                    InstallActivity::Idle
+                ),
+                None
+            );
+            for install in [InstallActivity::Running, InstallActivity::RestartNeeded] {
+                assert!(
+                    block(&mac_target(), presence, DRIVER, Offer::Button, install).is_some(),
+                    "{presence:?} {install:?}"
+                );
+            }
+        }
+        // An explicit pattern gives the custom block, with nothing offered.
+        let explicit = DeviceTarget {
+            explicit: true,
+            ..mac_target()
+        };
+        let view = block(
+            &explicit,
+            Presence::Absent,
+            DRIVER,
+            Offer::Button,
+            InstallActivity::Idle,
+        )
+        .expect("shown");
+        assert!(matches!(view, BlockView::Custom { .. }));
+        assert_eq!(view.offer(), None);
+    }
+
+    #[test]
+    fn every_driver_state_has_its_lines() {
+        let until = std::time::Instant::now();
+        let cases: [(InstallState, &str); 6] = [
+            (InstallState::Authorizing, AUTHORIZING),
+            (
+                InstallState::ConfirmingRestart { until },
+                CONFIRMING_RESTART,
+            ),
+            (InstallState::DetectingDriver { until }, DETECTING_DRIVER),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+                RESTART_FAILED_TEXT,
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+                REPLACEMENT_UNCONFIRMED_TEXT,
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
+                DEVICE_NOT_DETECTED_TEXT,
+            ),
+        ];
+        for (state, expected) in cases {
+            let lines = install_lines(&view_of(state.clone(), false));
+            assert_eq!(texts(&lines), [expected], "{state:?}");
+            assert!(lines.lines.iter().all(|line| !line.problem), "{state:?}");
+        }
+    }
+
+    /// The not-confirmed texts say the files were copied, name what was not
+    /// confirmed and advise a restart of the Mac, never that the driver
+    /// works.
+    #[test]
+    fn the_not_confirmed_texts_never_claim_a_working_driver() {
+        for (text, step) in [
+            (RESTART_FAILED_TEXT, "could not be restarted"),
+            (
+                REPLACEMENT_UNCONFIRMED_TEXT,
+                "could not confirm that the macOS audio service restarted",
+            ),
+            (DEVICE_NOT_DETECTED_TEXT, "hasn't detected"),
+        ] {
+            assert!(text.starts_with("Driver files were copied"), "{text}");
+            assert!(text.contains(step), "{text}");
+            assert!(text.contains("Restart the Mac"), "{text}");
+            let lower = text.to_lowercase();
+            for claim in ["installed", "works", "ready"] {
+                assert!(!lower.contains(claim), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_driver_note_is_a_problem_line() {
+        let cases = [
+            (OfferNote::Denied, DENIED_TEXT.to_owned()),
+            (
+                OfferNote::Unknown("exit 1".to_owned()),
+                commit_unknown_text("exit 1"),
+            ),
+            (
+                OfferNote::NotCommitted("signature".to_owned()),
+                driver_failed_text("signature"),
+            ),
+            (
+                OfferNote::NoPrivileges,
+                DRIVER_NO_PRIVILEGES_TEXT.to_owned(),
+            ),
+            (OfferNote::NothingInPlace, NOTHING_IN_PLACE_TEXT.to_owned()),
+        ];
+        for (note, text) in cases {
+            let lines = install_lines(&view_of(InstallState::Offer { note: note.clone() }, false));
+            assert_eq!(
+                lines.lines,
+                [StatusLine {
+                    text,
+                    problem: true
+                }],
+                "{note:?}"
+            );
+            assert!(lines.button_enabled, "{note:?}");
+            assert_eq!(
+                activity(&InstallState::Offer { note: note.clone() }),
+                InstallActivity::Idle,
+                "{note:?}"
+            );
+        }
+        assert!(DRIVER_NO_PRIVILEGES_TEXT.contains("administrator rights"));
+        assert!(DRIVER_NO_PRIVILEGES_TEXT.contains("nothing was installed"));
+        assert!(driver_failed_text("copy").contains("copy step"));
+        assert!(driver_failed_text("copy").contains("an installed driver was left as it was"));
+        let unknown = commit_unknown_text("no result");
+        assert!(unknown.contains("not known whether the driver files were copied"));
+        assert!(unknown.ends_with("no result"));
+    }
+
+    #[test]
+    fn the_activity_of_every_driver_state() {
+        let until = std::time::Instant::now();
+        for state in [
+            InstallState::Authorizing,
+            InstallState::ConfirmingRestart { until },
+            InstallState::DetectingDriver { until },
+        ] {
+            assert_eq!(activity(&state), InstallActivity::Running, "{state:?}");
+            assert!(!install_lines(&view_of(state, true)).button_enabled);
+        }
+        for unconfirmed in [
+            Unconfirmed::RestartFailed,
+            Unconfirmed::ReplacementUnconfirmed,
+            Unconfirmed::DeviceNotDetected,
+        ] {
+            let state = InstallState::DriverNotConfirmed(unconfirmed);
+            assert_eq!(activity(&state), InstallActivity::RestartNeeded);
+            assert!(install_lines(&view_of(state, false)).button_enabled);
+        }
+    }
+
+    /// A committed attempt that left staging behind shows exactly what one
+    /// that cleaned up shows: no extra line.
+    #[test]
+    fn a_cleanup_leftover_adds_no_line() {
+        use crate::install::driver_flow::{
+            Cleanup, DriverEvent, DriverFlow, DriverStep, RestartRequest,
+        };
+        let lines_after = |cleanup, pid, restart| {
+            let mut flow = DriverFlow::new();
+            assert!(
+                flow.start(mac_target(), false, Presence::Absent, true)
+                    .is_some()
+            );
+            let now = std::time::Instant::now();
+            flow.event(
+                DriverEvent {
+                    attempt: 1,
+                    step: DriverStep::Committed {
+                        pid,
+                        restart,
+                        cleanup,
+                    },
+                },
+                now,
+            );
+            install_lines(&flow.view())
+        };
+        for (pid, restart) in [
+            (Some(7), RestartRequest::Requested),
+            (None, RestartRequest::Requested),
+            (Some(7), RestartRequest::BothFailed),
+        ] {
+            let left_over = lines_after(Cleanup::LeftOver, pid, restart);
+            assert_eq!(left_over.lines.len(), 1, "{pid:?} {restart:?}");
+            assert_eq!(left_over, lines_after(Cleanup::Done, pid, restart));
+        }
+    }
+
+    #[test]
+    fn the_button_and_the_note_follow_the_setup() {
+        assert_eq!(install_button_text(DRIVER), DRIVER_INSTALL_BUTTON);
+        assert_eq!(install_button_text(DeviceSetup::VbCable), INSTALL_BUTTON);
+        assert_eq!(note_text(DRIVER), DRIVER_NOTE_TEXT);
+        assert_eq!(note_text(DeviceSetup::VbCable), NOTE_TEXT);
+        assert!(DRIVER_NOTE_TEXT.contains("choose \"Sound-Babound Mic\" as the microphone"));
+        assert_eq!(DRIVER_INSTALL_BUTTON, "Install Sound-Babound Mic");
+        assert!(DRIVER_PROMPT.contains("Sound-Babound"));
+        assert!(DRIVER_PROMPT.contains("driver"));
+        assert!(!PostInstallNote::default().capture_denied);
     }
 
     #[test]

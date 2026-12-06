@@ -12,7 +12,7 @@ use tray_icon::TrayIconBuilder;
 use winit::event_loop::{ActiveEventLoop, EventLoopBuilder};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
-use super::{HotkeyKeys, HotkeyStyle, MicrophoneAccess};
+use super::{DeviceSetup, HotkeyKeys, HotkeyStyle, MicrophoneAccess};
 use crate::install::manifest::Arch;
 use crate::lifecycle::OpenPlatform;
 use crate::tray::{TrayHost, TrayModel};
@@ -162,6 +162,14 @@ pub fn virtual_mic_hint() -> &'static str {
      \"Sound-Babound Mic\" as the microphone in the call app"
 }
 
+/// How the user gets the virtual microphone: the driver the app bundle
+/// carries, with the hint for a bundle that carries no installable one.
+pub fn virtual_device_setup() -> DeviceSetup {
+    DeviceSetup::Driver {
+        hint: virtual_mic_hint(),
+    }
+}
+
 /// The tray status when no output matches the virtual device pattern.
 pub fn virtual_mic_not_found() -> &'static str {
     "not found, install the Sound-Babound Mic driver"
@@ -301,6 +309,12 @@ mod tests {
         assert_eq!(virtual_input_exclusions("BlackHole"), ["BlackHole"]);
         assert!(virtual_mic_hint().contains("scripts/install-driver-macos.sh"));
         assert!(virtual_mic_hint().contains("\"Sound-Babound Mic\" as the microphone"));
+        assert_eq!(
+            virtual_device_setup(),
+            DeviceSetup::Driver {
+                hint: virtual_mic_hint()
+            }
+        );
         assert_eq!(
             virtual_mic_not_found(),
             "not found, install the Sound-Babound Mic driver"

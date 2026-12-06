@@ -35,8 +35,8 @@ pub use macos::{
     activate, attach_parent_console, default_virtual_device, default_virtual_device_preference,
     hotkey_keys, hotkey_style, install_reopen_handler, microphone_access, native_arch,
     open_platform, prepare_event_loop, set_accessory, set_regular, start_tray,
-    virtual_device_missing_hint, virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
-    with_tray_icon,
+    virtual_device_missing_hint, virtual_device_setup, virtual_input_exclusions, virtual_mic_hint,
+    virtual_mic_not_found, with_tray_icon,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{InstanceTransport, instance_endpoint};
@@ -79,16 +79,20 @@ pub fn detects_virtual_device() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceSetup {
     /// Only advice: the platform's [`virtual_mic_hint`].
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
     Hint(&'static str),
     /// VB-CABLE, which the app can install (Windows).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     VbCable,
+    /// The Sound-Babound Mic driver the app bundle carries, which the app
+    /// can install (macOS). `hint` is the advice the block shows when the
+    /// bundle carries no installable driver.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Driver { hint: &'static str },
 }
 
-/// Everywhere but Windows the block shows the platform's hint, so macOS
-/// shows whatever its hint says.
-#[cfg(not(target_os = "windows"))]
+/// On Linux and other OSes the block shows the platform's hint.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn virtual_device_setup() -> DeviceSetup {
     DeviceSetup::Hint(virtual_mic_hint())
 }
