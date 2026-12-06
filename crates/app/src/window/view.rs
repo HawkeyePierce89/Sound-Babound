@@ -37,7 +37,6 @@ use crate::config_edit::ConfigEdit;
 use crate::controller::Invalidated;
 use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
-use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
 use crate::install;
 use crate::install::flow::InstallView;
 use crate::mic_report::ProbeResult;
@@ -55,7 +54,8 @@ use crate::window::layout::{
     COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, columns, elide_end, elide_middle,
 };
 use crate::window::model::{
-    AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, Snapshot, WindowModel,
+    AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
+    WindowModel,
 };
 use crate::window::report::{ReportPanel, ReportText};
 
@@ -628,7 +628,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             Intent::GainDraft(gain) => self.gain_draft = Some(gain),
             Intent::GainCommit(gain) => {
                 self.gain_draft = None;
-                if let Some(edit) = self.model.set_master_gain(gain) {
+                if let Some(edit) = self.model.set_volume(VolumeControl::Sounds, gain) {
                     self.apply(edit, host);
                 }
             }
@@ -1130,11 +1130,13 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         ui.horizontal(|ui| {
             ui.label(MASTER_VOLUME_LABEL);
-            let mut gain = self.gain_draft.unwrap_or(self.model.master_gain());
+            let mut gain = self
+                .gain_draft
+                .unwrap_or(self.model.volume(VolumeControl::Sounds).position);
             let response = ui
                 .add_enabled(
                     editable,
-                    Slider::new(&mut gain, MIN_GAIN..=MAX_GAIN).fixed_decimals(2),
+                    Slider::new(&mut gain, 0.0..=SLIDER_MAX).fixed_decimals(2),
                 )
                 .on_hover_text(GAIN_TOOLTIP);
             if response.changed() {

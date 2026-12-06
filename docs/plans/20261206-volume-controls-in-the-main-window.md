@@ -132,12 +132,12 @@ Design decisions:
 **Files:**
 - Modify: `crates/app/src/window/model.rs`
 
-- [ ] add `VolumeControl::{Sounds, CallSounds, CallMic}`, `SLIDER_MAX = 2.0`, `percent(gain)`, `percent_text(gain)` ("350%") and `slider_position(gain)` (0 to `SLIDER_MAX`)
-- [ ] `volume(control) -> VolumeView { gain, position, text, above_range }`, read from the committed `master_gain` and the map's resolved `mic().sound_gain`/`mic_gain`
-- [ ] `set_volume(control, position) -> Option<ConfigEdit>`: nothing while not editable, for a NaN position, or for a position that rounds to the same whole percent as the displayed position. Otherwise the matching edit (`SetMasterGain`, `SetMicSoundGain`, `SetMicInputGain`) with the rounded value. This replaces `set_master_gain`
-- [ ] `sound_gain(id) -> Option<f32>`: a row's own gain, for the audition
+- [x] add `VolumeControl::{Sounds, CallSounds, CallMic}`, `SLIDER_MAX = 2.0`, `percent(gain)`, `percent_text(gain)` ("350%") and `slider_position(gain)` (0 to `SLIDER_MAX`)
+- [x] `volume(control) -> VolumeView { gain, position, text, above_range }`, read from the committed `master_gain` and the map's resolved `mic().sound_gain`/`mic_gain`
+- [x] `set_volume(control, position) -> Option<ConfigEdit>`: nothing while not editable, for a NaN position, or for a position that rounds to the same whole percent as the displayed position. Otherwise the matching edit (`SetMasterGain`, `SetMicSoundGain`, `SetMicInputGain`) with the rounded value. This replaces `set_master_gain`
+- [x] `sound_gain(id) -> Option<f32>`: a row's own gain, for the audition
 - note: Task 2 put `#[cfg_attr(not(test), allow(dead_code))]` on `ConfigEdit::SetMicSoundGain` and `SetMicInputGain`; remove both once `set_volume` constructs them
-- [ ] tests:
+- [x] tests:
   - percent mapping (0, 1.0 → 100%, 3.5 → 350%, 4.0)
   - position clamping
   - 350% gives position 2.0 and `above_range`, and `set_volume(…, 2.0)` makes no edit
@@ -146,7 +146,7 @@ Design decisions:
   - each control's edit at a new position
   - no edit while broken
   - `sound_gain` of a row with `gain = 0.7` and of a built-in without an entry (1.0)
-- [ ] run `cargo test --workspace`; it must pass before Task 6
+- [x] run `cargo test --workspace`; it must pass before Task 6
 
 ### Task 6: The audition plays at the Sounds volume
 
@@ -156,6 +156,7 @@ Design decisions:
 
 - [ ] add `AuditionVolume { master: f32, gain: f32 }`. `AuditionSpawner::spawn`, `Auditions::play` and `Auditions::toggle` take it. `ProcessAudition`'s command becomes `play --output-only --master-gain <m> --gain <g> -- <target>`, with the floats in their shortest round-trip text
 - [ ] the view's `Intent::Audition` builds the volume from `model.volume(Sounds).gain` and `model.sound_gain(id)`
+- note: Task 5 put `#[cfg_attr(not(test), allow(dead_code))]` on `WindowModel::sound_gain`; remove it once the audition intent calls it
 - [ ] tests (fake spawner, no process): toggle spawns with the master and the row gain; the command function's argument list holds both flags before `--`. Update the existing tests to the new signature
 - [ ] update the Play tooltip so it no longer claims full volume
 - [ ] run `cargo test --workspace`; it must pass before Task 7
@@ -175,6 +176,7 @@ Design decisions:
 - [ ] intents and draft:
   - `Intent::VolumeDraft(control, position)` sets the draft, `Intent::VolumeCommit(control, position)` calls `model.set_volume`; the commit rule is unchanged (drag stopped, or changed without a drag)
   - `volume_draft: Option<(VolumeControl, f32)>` replaces `gain_draft` and is dropped on hide, reload and commit
+- note: Task 5 put `#[cfg_attr(not(test), allow(dead_code))]` on `VolumeControl::CallSounds` and `CallMic`; remove both once the panel shows them. Until then the Settings page's interim master slider runs over 0..=`SLIDER_MAX` through `set_volume(Sounds, …)`
 - [ ] remove the Settings page's master slider, `MASTER_VOLUME_LABEL` and the old `GAIN_TOOLTIP`; add the three labels and tooltips as constants and add every new fixed text (labels, tooltips, a "350%" sample) to the font-coverage table
 - [ ] under `#[cfg(test)]`, record the sliders' rects and enabled states, the header, block and note rects, and the readout texts
 - [ ] headless tests driving the rendered sliders with pointer and keyboard events (file values master 0.8, `sound_gain` 0.7, `mic_gain` 1.3):

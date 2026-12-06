@@ -46,13 +46,9 @@ pub enum ConfigEdit {
     SetMicEnabled(bool),
     /// Sets `[mic] sound_gain` (the sounds in the call), clamped like
     /// [`ConfigEdit::SetMasterGain`], creating the table if it is missing.
-    // Only the window model makes it (the volume panel, coming next).
-    #[cfg_attr(not(test), allow(dead_code))]
     SetMicSoundGain(f32),
     /// Sets `[mic] mic_gain` (the microphone in the call), clamped like
     /// [`ConfigEdit::SetMasterGain`], creating the table if it is missing.
-    // Only the window model makes it (the volume panel, coming next).
-    #[cfg_attr(not(test), allow(dead_code))]
     SetMicInputGain(f32),
     /// Appends a `[[sound]]` entry.
     AddSound {

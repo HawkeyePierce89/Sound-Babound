@@ -48,6 +48,64 @@ pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "ogg", "mp3"];
 /// register.
 pub const REFUSED_TEXT: &str = "Saved, but not available: another app may already use this hotkey.";
 
+/// The right end of a volume slider, as a gain (200%). A committed gain
+/// above it (the file may set up to [`MAX_GAIN`]) shows at the right end
+/// with its own percentage.
+pub const SLIDER_MAX: f32 = 2.0;
+
+/// One of the window's three volume controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VolumeControl {
+    /// "Sounds": the top-level `master_gain`, every path's sounds.
+    Sounds,
+    /// "Sounds in call": `[mic] sound_gain`.
+    // Only the volume panel (coming next) shows it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    CallSounds,
+    /// "My mic in call": `[mic] mic_gain`.
+    // Only the volume panel (coming next) shows it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    CallMic,
+}
+
+/// A volume control as the view shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeView {
+    /// The committed gain.
+    pub gain: f32,
+    /// The slider's position: the gain clamped to 0..=[`SLIDER_MAX`].
+    pub position: f32,
+    /// The gain as a whole percentage ("350%").
+    pub text: String,
+    /// The gain lies beyond the slider's right end.
+    pub above_range: bool,
+}
+
+/// `gain` as a whole percentage, the gain clamped to
+/// [`MIN_GAIN`, `MAX_GAIN`] first (NaN gives 0).
+pub fn percent(gain: f32) -> u32 {
+    if gain.is_nan() {
+        return 0;
+    }
+    // In 0..=400 after the clamp, so the cast is exact.
+    (gain.clamp(MIN_GAIN, MAX_GAIN) * 100.0).round() as u32
+}
+
+/// `gain` as the readout shows it: "350%".
+pub fn percent_text(gain: f32) -> String {
+    format!("{}%", percent(gain))
+}
+
+/// The slider position of `gain`: clamped to 0..=[`SLIDER_MAX`] (NaN
+/// gives 0).
+pub fn slider_position(gain: f32) -> f32 {
+    if gain.is_nan() {
+        0.0
+    } else {
+        gain.clamp(0.0, SLIDER_MAX)
+    }
+}
+
 /// What the model is built from: the controller's committed state.
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot<'a> {
@@ -137,6 +195,8 @@ struct Row {
     refused: bool,
     /// The committed hotkey's problem.
     problem: Option<HotkeyProblem>,
+    /// The row's own gain.
+    gain: f32,
     /// `None` while the config is broken: nothing can be edited.
     target: Option<EntryTarget>,
 }
@@ -159,6 +219,10 @@ pub struct WindowModel {
     /// The banner's error and path while the config is broken.
     broken: Option<(String, std::path::PathBuf)>,
     master_gain: f32,
+    /// The resolved `[mic] sound_gain`.
+    call_sound_gain: f32,
+    /// The resolved `[mic] mic_gain`.
+    call_mic_gain: f32,
     minimize_to_tray: bool,
     mic_enabled: bool,
     name_drafts: HashMap<SoundId, String>,
@@ -174,6 +238,8 @@ impl WindowModel {
             stop_all: StopAll::default(),
             broken: None,
             master_gain: DEFAULT_MASTER_GAIN,
+            call_sound_gain: 1.0,
+            call_mic_gain: 1.0,
             minimize_to_tray: true,
             mic_enabled: false,
             name_drafts: HashMap::new(),
@@ -233,8 +299,33 @@ impl WindowModel {
         })
     }
 
-    pub fn master_gain(&self) -> f32 {
-        self.master_gain
+    /// The committed gain behind `control`.
+    fn committed_gain(&self, control: VolumeControl) -> f32 {
+        match control {
+            VolumeControl::Sounds => self.master_gain,
+            VolumeControl::CallSounds => self.call_sound_gain,
+            VolumeControl::CallMic => self.call_mic_gain,
+        }
+    }
+
+    /// The volume control `control` as the view shows it, from the
+    /// committed `master_gain` and the resolved `[mic]` gains.
+    pub fn volume(&self, control: VolumeControl) -> VolumeView {
+        let gain = self.committed_gain(control);
+        VolumeView {
+            gain,
+            position: slider_position(gain),
+            text: percent_text(gain),
+            above_range: gain > SLIDER_MAX,
+        }
+    }
+
+    /// The row's own gain (the entry's `gain`, 1.0 for a built-in without
+    /// one), for the audition.
+    // Only the audition (coming next) asks for it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sound_gain(&self, id: SoundId) -> Option<f32> {
+        self.find(id).map(|row| row.gain)
     }
 
     pub fn minimize_to_tray(&self) -> bool {
@@ -377,15 +468,30 @@ impl WindowModel {
         }))
     }
 
-    /// The master volume slider was released at `gain` (clamped to
-    /// [`MIN_GAIN`, `MAX_GAIN`]); nothing if unchanged.
-    pub fn set_master_gain(&self, gain: f32) -> Option<ConfigEdit> {
-        let gain = if gain.is_nan() {
-            1.0
-        } else {
-            gain.clamp(MIN_GAIN, MAX_GAIN)
-        };
-        (self.editable() && gain != self.master_gain).then_some(ConfigEdit::SetMasterGain(gain))
+    /// The slider of `control` was released (or changed by the keyboard)
+    /// at `position`, clamped to 0..=[`SLIDER_MAX`] and rounded to a whole
+    /// percent. Nothing while the config is broken, for a NaN position, or
+    /// when it rounds to the same whole percent as the displayed position
+    /// (`min(committed, SLIDER_MAX)`): so a gain above the slider's range,
+    /// a hand-written value such as 0.333 and a missing key's default all
+    /// survive a press and release without movement. Otherwise the
+    /// control's edit with the rounded gain.
+    pub fn set_volume(&self, control: VolumeControl, position: f32) -> Option<ConfigEdit> {
+        if !self.editable() || position.is_nan() {
+            return None;
+        }
+        let wanted = percent(slider_position(position));
+        let shown = percent(slider_position(self.committed_gain(control)));
+        if wanted == shown {
+            return None;
+        }
+        // At most 200, so the f32 is exact before the division.
+        let gain = wanted as f32 / 100.0;
+        Some(match control {
+            VolumeControl::Sounds => ConfigEdit::SetMasterGain(gain),
+            VolumeControl::CallSounds => ConfigEdit::SetMicSoundGain(gain),
+            VolumeControl::CallMic => ConfigEdit::SetMicInputGain(gain),
+        })
     }
 
     /// The "Minimize to tray" checkbox; nothing if unchanged.
@@ -560,12 +666,15 @@ impl WindowModel {
                     unplayable: unplayable.get(&row.id).cloned().flatten(),
                     refused: claimed.is_some_and(|hotkey| snapshot.refused.contains(&hotkey.id())),
                     problem,
+                    gain: row.gain,
                     target,
                 }
             })
             .collect();
         self.stop_all = stop_all_of(raw, map, snapshot.refused, self.style);
         self.master_gain = map.master_gain();
+        self.call_sound_gain = map.mic().sound_gain;
+        self.call_mic_gain = map.mic().mic_gain;
         self.minimize_to_tray = map.minimize_to_tray();
         self.mic_enabled = map.mic().enabled;
     }
@@ -750,7 +859,10 @@ path = "sounds/mine.wav"
         assert_eq!(model.banner(), None);
         assert!(model.minimize_to_tray());
         assert!(!model.mic_enabled());
-        assert_eq!(model.master_gain(), DEFAULT_MASTER_GAIN);
+        assert_eq!(
+            model.volume(VolumeControl::Sounds).gain,
+            DEFAULT_MASTER_GAIN
+        );
     }
 
     #[test]
@@ -811,10 +923,13 @@ path = "sounds/mine.wav"
             Some(ConfigEdit::SetStopAllHotkey(None))
         );
         assert_eq!(
-            model.set_master_gain(9.0),
-            Some(ConfigEdit::SetMasterGain(MAX_GAIN))
+            model.set_volume(VolumeControl::Sounds, 9.0),
+            Some(ConfigEdit::SetMasterGain(SLIDER_MAX))
         );
-        assert_eq!(model.set_master_gain(DEFAULT_MASTER_GAIN), None);
+        assert_eq!(
+            model.set_volume(VolumeControl::Sounds, DEFAULT_MASTER_GAIN),
+            None
+        );
         assert_eq!(
             model.set_minimize_to_tray(false),
             Some(ConfigEdit::SetMinimizeToTray(false))
@@ -1170,9 +1285,184 @@ path = "sounds/mine.wav"
         assert_eq!(model.captured(CaptureTarget::StopAll, None), None);
         assert_eq!(model.remove(first), None);
         assert_eq!(model.add_file(Path::new("/s/a.wav")), Ok(None));
-        assert_eq!(model.set_master_gain(2.0), None);
+        for control in ALL_CONTROLS {
+            assert_eq!(model.set_volume(control, 1.5), None, "{control:?}");
+        }
         assert_eq!(model.set_minimize_to_tray(false), None);
         assert_eq!(model.set_mic_enabled(true), None);
+    }
+
+    const ALL_CONTROLS: [VolumeControl; 3] = [
+        VolumeControl::Sounds,
+        VolumeControl::CallSounds,
+        VolumeControl::CallMic,
+    ];
+
+    #[test]
+    fn gains_map_to_whole_percentages() {
+        assert_eq!(percent(0.0), 0);
+        assert_eq!(percent(1.0), 100);
+        assert_eq!(percent(3.5), 350);
+        assert_eq!(percent(MAX_GAIN), 400);
+        assert_eq!(percent(0.333), 33);
+        assert_eq!(percent(0.795), 80);
+        // Out of range and NaN.
+        assert_eq!(percent(9.0), 400);
+        assert_eq!(percent(-1.0), 0);
+        assert_eq!(percent(f32::NAN), 0);
+        assert_eq!(percent_text(0.0), "0%");
+        assert_eq!(percent_text(1.0), "100%");
+        assert_eq!(percent_text(3.5), "350%");
+        assert_eq!(percent_text(MAX_GAIN), "400%");
+    }
+
+    #[test]
+    fn slider_positions_are_clamped_to_the_slider() {
+        assert_eq!(slider_position(0.0), 0.0);
+        assert_eq!(slider_position(0.5), 0.5);
+        assert_eq!(slider_position(SLIDER_MAX), SLIDER_MAX);
+        assert_eq!(slider_position(3.5), SLIDER_MAX);
+        assert_eq!(slider_position(MAX_GAIN), SLIDER_MAX);
+        assert_eq!(slider_position(-1.0), 0.0);
+        assert_eq!(slider_position(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn a_gain_above_the_slider_shows_at_its_end_and_survives_a_release_there() {
+        let state = State::of("master_gain = 3.5\n[mic]\nsound_gain = 3.5\nmic_gain = 4.0\n");
+        let model = state.model();
+        assert_eq!(
+            model.volume(VolumeControl::Sounds),
+            VolumeView {
+                gain: 3.5,
+                position: SLIDER_MAX,
+                text: "350%".to_owned(),
+                above_range: true,
+            }
+        );
+        assert_eq!(model.volume(VolumeControl::CallSounds).text, "350%");
+        assert_eq!(model.volume(VolumeControl::CallMic).text, "400%");
+        for control in ALL_CONTROLS {
+            assert!(model.volume(control).above_range, "{control:?}");
+            assert_eq!(model.volume(control).position, SLIDER_MAX);
+            // A release at the end, or anywhere that rounds to it.
+            assert_eq!(model.set_volume(control, SLIDER_MAX), None, "{control:?}");
+            assert_eq!(model.set_volume(control, 1.996), None, "{control:?}");
+            assert_eq!(model.set_volume(control, 9.0), None, "{control:?}");
+        }
+        // Moving off the end saves the new position.
+        assert_eq!(
+            model.set_volume(VolumeControl::Sounds, 1.9),
+            Some(ConfigEdit::SetMasterGain(1.9))
+        );
+    }
+
+    #[test]
+    fn a_gain_inside_the_slider_is_not_above_its_range() {
+        let state = State::of("master_gain = 2.0\n");
+        let view = state.model().volume(VolumeControl::Sounds);
+        assert_eq!(view.position, SLIDER_MAX);
+        assert_eq!(view.text, "200%");
+        assert!(!view.above_range);
+    }
+
+    #[test]
+    fn a_hand_written_gain_survives_a_release_at_its_own_position() {
+        let state = State::of("master_gain = 0.333\n[mic]\nsound_gain = 0.333\nmic_gain = 1.337\n");
+        let model = state.model();
+        assert_eq!(model.volume(VolumeControl::Sounds).text, "33%");
+        assert_eq!(model.volume(VolumeControl::CallMic).text, "134%");
+        for control in ALL_CONTROLS {
+            let view = model.volume(control);
+            assert_eq!(view.position, view.gain);
+            assert_eq!(
+                model.set_volume(control, view.position),
+                None,
+                "{control:?}"
+            );
+        }
+        // A release a fraction of a percent off saves nothing either.
+        assert_eq!(model.set_volume(VolumeControl::Sounds, 0.334), None);
+    }
+
+    #[test]
+    fn a_missing_key_shows_its_default_and_saves_nothing_at_it() {
+        let state = State::of("");
+        let model = state.model();
+        assert_eq!(
+            model.volume(VolumeControl::Sounds).gain,
+            DEFAULT_MASTER_GAIN
+        );
+        assert_eq!(model.volume(VolumeControl::Sounds).text, "50%");
+        assert_eq!(model.volume(VolumeControl::CallSounds).text, "100%");
+        assert_eq!(model.volume(VolumeControl::CallMic).text, "100%");
+        for control in ALL_CONTROLS {
+            let view = model.volume(control);
+            assert!(!view.above_range);
+            assert_eq!(
+                model.set_volume(control, view.position),
+                None,
+                "{control:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_control_saves_its_own_key_at_a_new_position() {
+        let state = State::of("master_gain = 0.8\n[mic]\nsound_gain = 0.7\nmic_gain = 1.3\n");
+        let model = state.model();
+        assert_eq!(
+            model.set_volume(VolumeControl::Sounds, 0.79),
+            Some(ConfigEdit::SetMasterGain(0.79))
+        );
+        // Rounded to a whole percent.
+        assert_eq!(
+            model.set_volume(VolumeControl::CallSounds, 1.234),
+            Some(ConfigEdit::SetMicSoundGain(1.23))
+        );
+        assert_eq!(
+            model.set_volume(VolumeControl::CallMic, 0.0),
+            Some(ConfigEdit::SetMicInputGain(0.0))
+        );
+        // Clamped to the slider.
+        assert_eq!(
+            model.set_volume(VolumeControl::CallMic, 3.0),
+            Some(ConfigEdit::SetMicInputGain(SLIDER_MAX))
+        );
+        assert_eq!(
+            model.set_volume(VolumeControl::CallSounds, -1.0),
+            Some(ConfigEdit::SetMicSoundGain(0.0))
+        );
+        // NaN, and each control at its own committed position.
+        for control in ALL_CONTROLS {
+            assert_eq!(model.set_volume(control, f32::NAN), None, "{control:?}");
+            let position = model.volume(control).position;
+            assert_eq!(model.set_volume(control, position), None, "{control:?}");
+        }
+        // The other controls' values are not what a control compares with.
+        assert_eq!(
+            model.set_volume(VolumeControl::Sounds, 0.7),
+            Some(ConfigEdit::SetMasterGain(0.7))
+        );
+    }
+
+    #[test]
+    fn a_rows_own_gain_is_there_for_the_audition() {
+        let state = State::of(
+            "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\ngain = 0.7\n\n\
+             [[sound]]\nname = \"Horn\"\npath = \"builtin:airhorn\"\n",
+        );
+        let model = state.model();
+        assert_eq!(model.sound_gain(id_of(&model, "Mine")), Some(0.7));
+        // A built-in's canonical row whose entry sets no gain.
+        let airhorn = config::builtin("airhorn").unwrap().label;
+        assert_eq!(model.sound_gain(id_of(&model, airhorn)), Some(1.0));
+        // The first listed built-in (Rimshot) has no entry at all.
+        let first = model.rows()[0].id;
+        assert_eq!(model.rows()[0].name, config::listed_builtins()[0].label);
+        assert_eq!(model.sound_gain(first), Some(1.0));
+        let unknown = SoundId(u64::MAX);
+        assert_eq!(model.sound_gain(unknown), None);
     }
 
     #[test]
