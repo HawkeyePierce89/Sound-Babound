@@ -32,14 +32,16 @@ trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
 cp "$binary" "$stage/$name/sound-babound"
 chmod 0755 "$stage/$name" "$stage/$name/sound-babound"
-# No AppleDouble (._) entries or extended attributes from macOS's tar. GNU
-# tar and bsdtar both take these owner options.
-COPYFILE_DISABLE=1 tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "$out" "$name"
-
+# From here on $out is ours (it did not exist above): every failure removes
+# it, so a partial archive never blocks a retry.
 fail() {
     rm -f "$out"
     die "$*"
 }
+# No AppleDouble (._) entries or extended attributes from macOS's tar. GNU
+# tar and bsdtar both take these owner options.
+COPYFILE_DISABLE=1 tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "$out" "$name" ||
+    fail "tar could not write $out"
 verbose="$(tar -tvzf "$out")" || fail "cannot list $out"
 mode=""
 while read -r line; do

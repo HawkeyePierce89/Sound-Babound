@@ -1,9 +1,10 @@
 //! The CI helper scripts under `scripts/`, run with bash: the toolchain
 //! script (its version, its install command and what it exports to later
 //! steps, against stub `rustup` and `rustc` first on `PATH`), the artifact
-//! name and the Linux tarball. Nothing here installs a toolchain, fetches or
-//! packages the app; the macOS archive scripts are exercised by the bundle
-//! gate (`bundle_macos.rs`).
+//! name and the Linux tarball (a failed `tar` leaves no partial archive,
+//! against a stub `tar` first on `PATH`). Nothing here installs a
+//! toolchain, fetches or packages the app; the macOS archive scripts are
+//! exercised by the bundle gate (`bundle_macos.rs`).
 #![cfg(unix)]
 
 use std::fs;
@@ -403,4 +404,37 @@ fn the_linux_archive_refuses_a_bad_output_name() {
         assert!(stderr.contains(reason), "{}: {stderr}", out.display());
         assert!(!out.exists());
     }
+}
+
+#[test]
+fn a_failed_tar_leaves_no_partial_archive_behind() {
+    let tmp = Scratch::new("linux-tar-fails");
+    let binary = fake_binary(tmp.path(), 0o755);
+    // A `tar` first on `PATH` that writes part of its archive, then fails.
+    let bin = tmp.path().join("stub-bin");
+    fs::create_dir(&bin).unwrap();
+    let tar = bin.join("tar");
+    fs::write(
+        &tar,
+        "#!/bin/bash\nprev=\"\"\nfor arg in \"$@\"; do\n    \
+         if [[ \"$prev\" == -*f ]]; then printf partial >\"$arg\"; fi\n    \
+         prev=\"$arg\"\ndone\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tar, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin.clone()];
+    dirs.extend(std::env::split_paths(&path));
+
+    let out = tmp.path().join("sound-babound-x-linux-x64.tar.gz");
+    let output = Command::new("bash")
+        .arg(script("package-linux.sh"))
+        .args([binary.to_str().unwrap(), out.to_str().unwrap()])
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("tar could not write"), "{stderr}");
+    assert!(!out.exists(), "the partial archive was left behind");
 }
