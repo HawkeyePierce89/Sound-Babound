@@ -1,1 +1,6 @@
+# Text files are checked out with LF on every OS, so a Windows checkout
+# (whose git may set core.autocrlf) keeps the scripts runnable by bash and
+# the text the tests read byte for byte. Binary files are detected and left
+# alone.
+* text=auto eol=lf
 crates/app/testdata/driver-fixture/** -text

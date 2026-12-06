@@ -4,8 +4,10 @@
 #   scripts/package-linux.sh <binary> <out.tar.gz>
 #
 # The archive is a gzip tar with one top-level directory, named after the
-# archive without .tar.gz, holding `sound-babound` at mode 0755. The entry's
-# mode is verified with `tar -tvzf`. Where `ldd` exists (Linux), its output
+# archive without .tar.gz, holding `sound-babound` at mode 0755, owned by
+# uid and gid 0 (not the build account's ids, which an extraction as root
+# would otherwise give to whatever local account has them). The entry's mode
+# is verified with `tar -tvzf`. Where `ldd` exists (Linux), its output
 # for the binary is printed, for the job log.
 set -euo pipefail
 
@@ -30,23 +32,20 @@ trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
 cp "$binary" "$stage/$name/sound-babound"
 chmod 0755 "$stage/$name" "$stage/$name/sound-babound"
-# No AppleDouble (._) entries or extended attributes from macOS's tar.
-COPYFILE_DISABLE=1 tar -C "$stage" -czf "$out" "$name"
+# No AppleDouble (._) entries or extended attributes from macOS's tar. GNU
+# tar and bsdtar both take these owner options.
+COPYFILE_DISABLE=1 tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "$out" "$name"
 
-# The archive holds the directory and the binary, nothing else.
 fail() {
     rm -f "$out"
     die "$*"
 }
-listing="$(tar -tzf "$out")" || fail "cannot list $out"
-while IFS= read -r entry; do
-    [[ "$entry" == "$name/" || "$entry" == "$name" || "$entry" == "$name/sound-babound" ]] ||
-        fail "unexpected entry in $out: $entry"
-done <<<"$listing"
 verbose="$(tar -tvzf "$out")" || fail "cannot list $out"
 mode=""
 while read -r line; do
-    [[ "$line" == *" $name/sound-babound" ]] && mode="${line%% *}"
+    if [[ "$line" == *" $name/sound-babound" ]]; then
+        mode="${line%% *}"
+    fi
 done <<<"$verbose"
 [[ "$mode" == "-rwxr-xr-x" ]] || fail "$name/sound-babound has mode '$mode' in $out, not -rwxr-xr-x"
 

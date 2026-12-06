@@ -1,5 +1,6 @@
 //! The CI helper scripts under `scripts/`, run with bash: the toolchain
-//! version (`ci-toolchain.sh --print`, which installs nothing), the artifact
+//! script (its version, its install command and what it exports to later
+//! steps, against stub `rustup` and `rustc` first on `PATH`), the artifact
 //! name and the Linux tarball. Nothing here installs a toolchain, fetches or
 //! packages the app; the macOS archive scripts are exercised by the bundle
 //! gate (`bundle_macos.rs`).
@@ -53,6 +54,70 @@ fn run(script: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Stub `rustup` and `rustc` first on `PATH`, so no test can install a
+/// toolchain even if the script regressed. Both append their calls to `log`
+/// (`rustc` with the `RUSTUP_TOOLCHAIN` it saw); `rustc -V` prints
+/// `rustc_says`.
+struct FakeTools {
+    dir: Scratch,
+    log: PathBuf,
+}
+
+impl FakeTools {
+    fn new(rustc_says: &str) -> Self {
+        let dir = Scratch::new("tools");
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let log = dir.path().join("calls.log");
+        let stub = |name: &str, body: String| {
+            let path = bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let quoted_log = format!("'{}'", log.display());
+        stub(
+            "rustup",
+            format!(r#"printf '%s\n' "rustup $*" >>{quoted_log}"#),
+        );
+        stub(
+            "rustc",
+            format!(
+                r#"printf '%s\n' "rustc RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN $*" >>{quoted_log}
+echo '{rustc_says}'"#
+            ),
+        );
+        Self { dir, log }
+    }
+
+    /// The calls the stubs saw, one per line.
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Runs `script` with the stubs first on `PATH`, and `GITHUB_ENV` set
+    /// only when `github_env` is given.
+    fn run(&self, script: &Path, args: &[&str], github_env: Option<&Path>) -> Output {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = vec![self.dir.path().join("bin")];
+        dirs.extend(std::env::split_paths(&path));
+        let mut command = Command::new("bash");
+        command
+            .arg(script)
+            .args(args)
+            .env("PATH", std::env::join_paths(dirs).unwrap())
+            .env_remove("GITHUB_ENV")
+            .env_remove("RUSTUP_TOOLCHAIN");
+        if let Some(file) = github_env {
+            command.env("GITHUB_ENV", file);
+        }
+        command.output().unwrap()
+    }
+}
+
 fn stdout_line(output: &Output) -> String {
     assert!(
         output.status.success(),
@@ -86,8 +151,77 @@ fn the_scripts_parse_and_are_executable() {
 
 #[test]
 fn the_toolchain_is_the_workspace_rust_version() {
-    let printed = stdout_line(&run(&script("ci-toolchain.sh"), &["--print"]));
+    let tools = FakeTools::new("rustc 1.91.1 (abcdef012 2025-01-01)");
+    let printed = stdout_line(&tools.run(&script("ci-toolchain.sh"), &["--print"], None));
     assert_eq!(printed, env!("CARGO_PKG_RUST_VERSION"));
+    assert_eq!(tools.calls(), Vec::<String>::new(), "--print installed");
+}
+
+#[test]
+fn the_toolchain_is_installed_with_the_targets_and_exported_to_later_steps() {
+    let version = env!("CARGO_PKG_RUST_VERSION");
+    let tools = FakeTools::new("rustc 1.91.1 (abcdef012 2025-01-01)");
+    let github_env = tools.dir.path().join("github_env");
+    fs::write(&github_env, "EARLIER=1\n").unwrap();
+    let output = tools.run(
+        &script("ci-toolchain.sh"),
+        &["aarch64-apple-darwin", "x86_64-pc-windows-msvc"],
+        Some(&github_env),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        tools.calls(),
+        [
+            format!(
+                "rustup toolchain install {version} --profile minimal --no-self-update \
+                 -c rustfmt -c clippy -t aarch64-apple-darwin -t x86_64-pc-windows-msvc"
+            ),
+            format!("rustc RUSTUP_TOOLCHAIN={version} -V"),
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(&github_env).unwrap(),
+        format!("EARLIER=1\nRUSTUP_TOOLCHAIN={version}\nRUSTC_VERSION=1.91.1\n")
+    );
+}
+
+#[test]
+fn the_toolchain_is_installed_without_exports_outside_actions() {
+    let version = env!("CARGO_PKG_RUST_VERSION");
+    let tools = FakeTools::new("rustc 1.91.1 (abcdef012 2025-01-01)");
+    let output = tools.run(&script("ci-toolchain.sh"), &[], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Only the install: no `rustup default`, no rustc call, nothing exported.
+    assert_eq!(
+        tools.calls(),
+        [format!(
+            "rustup toolchain install {version} --profile minimal --no-self-update \
+             -c rustfmt -c clippy"
+        )]
+    );
+}
+
+#[test]
+fn an_unreadable_rustc_version_exports_nothing() {
+    let tools = FakeTools::new("garbage");
+    let github_env = tools.dir.path().join("github_env");
+    fs::write(&github_env, "EARLIER=1\n").unwrap();
+    let output = tools.run(&script("ci-toolchain.sh"), &[], Some(&github_env));
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot read the rustc version"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(&github_env).unwrap(), "EARLIER=1\n");
 }
 
 /// Runs a copy of `ci-toolchain.sh --print` over a `Cargo.toml` of our own.
@@ -97,7 +231,10 @@ fn print_with(cargo_toml: &str) -> Output {
     fs::create_dir(&scripts).unwrap();
     fs::copy(script("ci-toolchain.sh"), scripts.join("ci-toolchain.sh")).unwrap();
     fs::write(tmp.path().join("Cargo.toml"), cargo_toml).unwrap();
-    run(&scripts.join("ci-toolchain.sh"), &["--print"])
+    let tools = FakeTools::new("rustc 1.91.1 (abcdef012 2025-01-01)");
+    let output = tools.run(&scripts.join("ci-toolchain.sh"), &["--print"], None);
+    assert_eq!(tools.calls(), Vec::<String>::new(), "--print installed");
+    output
 }
 
 #[test]
@@ -122,13 +259,19 @@ fn the_toolchain_version_comes_from_the_workspace_package_table_only() {
 
 #[test]
 fn the_toolchain_script_refuses_a_bad_target_before_installing() {
-    let output = run(&script("ci-toolchain.sh"), &["x86_64-apple-darwin; true"]);
+    let tools = FakeTools::new("rustc 1.91.1 (abcdef012 2025-01-01)");
+    let output = tools.run(
+        &script("ci-toolchain.sh"),
+        &["x86_64-apple-darwin; true"],
+        None,
+    );
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("not a target triple"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(tools.calls(), Vec::<String>::new(), "installed anyway");
 }
 
 #[test]
@@ -197,6 +340,15 @@ fn the_linux_archive_holds_the_binary_at_0755_in_one_directory() {
         .collect();
     let entry = format!("{name}/sound-babound");
     assert_eq!(files, [("-rwxr-xr-x", entry.as_str())], "{listed}");
+    // Every entry is owned by uid and gid 0 (GNU tar lists `0/0`, bsdtar
+    // `0 0`), never by the account that packed it.
+    for line in listed.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        assert!(
+            fields[1] == "0/0" || (fields[2] == "0" && fields[3] == "0"),
+            "not owned by 0:0: {line}"
+        );
+    }
     for line in listed.lines().filter(|line| line.starts_with('d')) {
         let path = line.split_whitespace().last().unwrap();
         assert_eq!(path.trim_end_matches('/'), name, "{listed}");
@@ -216,12 +368,39 @@ fn the_linux_archive_refuses_a_missing_or_non_executable_binary() {
     let out = tmp.path().join("sound-babound-x-linux-x64.tar.gz");
     let missing = tmp.path().join("missing");
     let not_executable = fake_binary(tmp.path(), 0o644);
-    for binary in [&missing, &not_executable, &tmp.path().to_path_buf()] {
+    for (binary, reason) in [
+        (&missing, "no regular file"),
+        (&not_executable, "is not executable"),
+        (&tmp.path().to_path_buf(), "no regular file"),
+    ] {
         let output = run(
             &script("package-linux.sh"),
             &[binary.to_str().unwrap(), out.to_str().unwrap()],
         );
         assert!(!output.status.success(), "accepted {}", binary.display());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{}: {stderr}", binary.display());
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn the_linux_archive_refuses_a_bad_output_name() {
+    let tmp = Scratch::new("linux-name");
+    let binary = fake_binary(tmp.path(), 0o755);
+    for (out, reason) in [
+        ("sound-babound.zip", "must end in .tar.gz"),
+        ("sound babound.tar.gz", "not a usable directory name"),
+        (".hidden.tar.gz", "not a usable directory name"),
+    ] {
+        let out = tmp.path().join(out);
+        let output = run(
+            &script("package-linux.sh"),
+            &[binary.to_str().unwrap(), out.to_str().unwrap()],
+        );
+        assert!(!output.status.success(), "accepted {}", out.display());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{}: {stderr}", out.display());
         assert!(!out.exists());
     }
 }

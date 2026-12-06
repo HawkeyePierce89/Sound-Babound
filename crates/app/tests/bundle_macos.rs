@@ -4,8 +4,10 @@
 //! (universal, arm64 and x86_64, when both Darwin targets are installed).
 //! A universal app is also zipped with `scripts/package-macos.sh`, which
 //! must pass its own archive check, and `scripts/check-macos-archive.sh`
-//! must refuse a copy thinned to one slice and an archive with a second
-//! top-level entry.
+//! must refuse a copy thinned to one slice (and `package-macos.sh` must
+//! remove that archive), an archive with a second top-level entry, one whose
+//! only entry has another name and a copy whose signature no longer
+//! verifies. A host-only app skips the archive checks with a note.
 //!
 //! It does nothing (but print a one-line note) unless
 //! `SOUND_BABOUND_BUNDLE_CHECK=1` is set, so a plain `cargo test --workspace`
@@ -187,6 +189,13 @@ fn check_the_archive_scripts(repo: &Path, app: &Path) {
         stderr.contains("app executable lacks the x86_64 slice"),
         "{stderr}"
     );
+    // package-macos.sh runs the same check and removes the failing archive.
+    let thin_out = dir.join("thin-packaged.zip");
+    let refused = run_script(repo, "package-macos.sh", &[&thin_app, &thin_out]);
+    assert!(!refused.status.success(), "a one-slice app was packaged");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("failed its check"), "{stderr}");
+    assert!(!thin_out.exists(), "the failing archive was kept");
 
     // Two top-level entries: the app and a stray file.
     let two = dir.join("two");
@@ -214,7 +223,50 @@ fn check_the_archive_scripts(repo: &Path, app: &Path) {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("exactly one top-level entry"), "{stderr}");
 
+    // A changed Info.plist, not signed again: the signature no longer
+    // verifies.
+    let tampered_parent = dir.join("tampered");
+    fs::create_dir_all(&tampered_parent).unwrap();
+    let tampered = tampered_parent.join("Sound-Babound.app");
+    run_ok("ditto", &[app.as_os_str(), tampered.as_os_str()]);
+    let plist = tampered.join("Contents/Info.plist");
+    let mut bytes = fs::read(&plist).unwrap();
+    bytes.extend_from_slice(b"\n");
+    fs::write(&plist, bytes).unwrap();
+    let tampered_zip = dir.join("tampered.zip");
+    zip_keep_parent(&tampered, &tampered_zip);
+    let refused = run_script(repo, "check-macos-archive.sh", &[&tampered_zip]);
+    assert!(!refused.status.success(), "a broken signature was accepted");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("does not verify"), "{stderr}");
+
+    // One top-level entry under another name.
+    let other_parent = dir.join("other");
+    fs::create_dir_all(&other_parent).unwrap();
+    let other = other_parent.join("Other.app");
+    run_ok("ditto", &[app.as_os_str(), other.as_os_str()]);
+    let other_zip = dir.join("other.zip");
+    zip_keep_parent(&other, &other_zip);
+    let refused = run_script(repo, "check-macos-archive.sh", &[&other_zip]);
+    assert!(!refused.status.success(), "Other.app was accepted");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("has: Other.app"), "{stderr}");
+
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Zips `app` as the archive's one top-level entry, as package-macos.sh does.
+fn zip_keep_parent(app: &Path, zip: &Path) {
+    run_ok(
+        "ditto",
+        &[
+            "-c".as_ref(),
+            "-k".as_ref(),
+            "--keepParent".as_ref(),
+            app.as_os_str(),
+            zip.as_os_str(),
+        ],
+    );
 }
 
 #[test]
@@ -337,6 +389,11 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
     // A universal app passes the CI packaging and its archive check.
     if app_slices == ["arm64", "x86_64"] {
         check_the_archive_scripts(&repo, &app);
+    } else {
+        eprintln!(
+            "bundle_macos: the app is not universal ({app_slices:?}); the archive \
+             scripts were not checked (install both Darwin targets to check them)"
+        );
     }
 
     // No build machine path in the bundled driver.

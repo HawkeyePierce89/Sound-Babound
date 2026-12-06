@@ -1,10 +1,14 @@
 //! Text-only checks of the GitHub Actions workflow `.github/workflows/ci.yml`:
 //! its safety rules (read-only permissions, pinned actions, no persisted
 //! credentials, no event data, no VB-CABLE fetch outside the Windows release
-//! job), that the release jobs wait for every check job and run only on
-//! `master` pushes and dispatches with caches of their own, and that its
-//! macOS job carries every command of `CLAUDE.md`'s "Verification" section. Nothing here runs a workflow or a command; it
-//! reads two files, so it runs on every OS.
+//! job, no run line that plays audio, runs ignored tests, runs the
+//! human-only driver scripts or elevates beyond the package manager), that
+//! the release jobs wait for every check job and run only on `master` pushes
+//! and dispatches with caches of their own, that its macOS job carries every
+//! command of `CLAUDE.md`'s "Verification" section, and that
+//! `.gitattributes` checks text out with LF (the Windows jobs run bash
+//! scripts). Nothing here runs a workflow or a command; it reads files, so it
+//! runs on every OS.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -168,12 +172,24 @@ fn permissions_are_read_only() {
     assert_eq!(lines[i + 1], "  contents: read");
     assert_eq!(indent(lines[i + 2]), 0, "contents: read is the only grant");
     for line in &lines {
-        let value = key_value(line).map(|(_, v)| v);
+        let value = key_value(line).map(|(_, v)| without_comment(v));
         assert!(
             value != Some("write") && !line.contains("write-all"),
             "grants write: {line}"
         );
     }
+}
+
+/// A value without its trailing ` # comment`.
+fn without_comment(value: &str) -> &str {
+    value.find(" #").map_or(value, |at| value[..at].trim_end())
+}
+
+#[test]
+fn a_comment_does_not_hide_a_value() {
+    assert_eq!(without_comment("write # widened"), "write");
+    assert_eq!(without_comment("write"), "write");
+    assert_eq!(without_comment("read"), "read");
 }
 
 #[test]
@@ -250,19 +266,27 @@ fn the_pin_check_refuses_tags_and_short_hashes() {
 #[test]
 fn every_checkout_keeps_no_credentials() {
     let text = workflow();
-    let lines = code_lines(&text);
-    let checkouts = lines
-        .iter()
-        .filter(|l| {
-            key_value(l).is_some_and(|(k, v)| k == "uses" && v.starts_with("actions/checkout@"))
-        })
-        .count();
-    let no_credentials = lines
-        .iter()
-        .filter(|l| l.trim() == "persist-credentials: false")
+    let mut checkouts = 0;
+    for job in jobs(&text) {
+        for step in steps(&job) {
+            if uses_action(&step, "actions/checkout") {
+                checkouts += 1;
+                assert_eq!(
+                    step_value(&step, "persist-credentials").map(without_comment),
+                    Some("false"),
+                    "{}: a checkout keeps its credentials",
+                    job.name
+                );
+            }
+        }
+    }
+    let uses = code_lines(&text)
+        .into_iter()
+        .filter_map(key_value)
+        .filter(|(k, v)| *k == "uses" && v.starts_with("actions/checkout@"))
         .count();
     assert!(checkouts > 0);
-    assert_eq!(checkouts, no_credentials);
+    assert_eq!(checkouts, uses, "a checkout outside a job's steps");
 }
 
 #[test]
@@ -285,27 +309,100 @@ fn vb_cable_is_fetched_only_by_the_windows_release_build() {
     for banned in ["SOUND_BABOUND_REQUIRE_VBCABLE", "fetch-vbcable"] {
         assert!(!text.contains(banned), "the workflow names {banned}");
     }
-    // The header comment names the script once; the code may run it only
-    // in the Windows release job, exactly once.
+    // The file names the script exactly once, comments included: the run
+    // line of the Windows release job.
+    assert_eq!(
+        text.matches("build-windows.ps1").count(),
+        1,
+        "build-windows.ps1 appears exactly once"
+    );
     let jobs = jobs(&text);
-    let mut runs = 0;
-    for job in &jobs {
-        let here = job
-            .lines
-            .iter()
-            .filter(|l| l.contains("build-windows.ps1"))
-            .count();
-        if here > 0 {
-            assert_eq!(
-                job.name, "release-windows",
-                "build-windows.ps1 in {}",
-                job.name
-            );
-        }
-        runs += here;
+    let runs = job_runs(job(&jobs, "release-windows"));
+    assert!(
+        runs.contains(&"pwsh -File scripts/build-windows.ps1"),
+        "{runs:?}"
+    );
+}
+
+/// Commands, scripts and options no job may run: the app and its headless
+/// commands, ignored (real-device) tests, the human-only driver scripts and
+/// the listing tool, elevation and the Linux virtual device.
+const FORBIDDEN_IN_RUN: [&str; 14] = [
+    "--ignored",
+    "--include-ignored",
+    "install-driver-macos.sh",
+    "uninstall-driver-macos.sh",
+    "notarize-driver-macos.sh",
+    "sound-babound-mic-list",
+    "mic-check",
+    "sound-babound play",
+    "cargo run",
+    "osascript",
+    "pactl",
+    "coreaudiod",
+    "runas",
+    "notarytool",
+];
+
+/// Why a run line breaks the no-real-audio rules, if it does.
+fn forbidden(run: &str) -> Option<String> {
+    if let Some(banned) = FORBIDDEN_IN_RUN.iter().find(|b| run.contains(**b)) {
+        return Some(format!("runs {banned}"));
     }
-    let expected = usize::from(jobs.iter().any(|j| j.name == "release-windows"));
-    assert_eq!(runs, expected, "build-windows.ps1 runs exactly once");
+    let elevates = run
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | '`'))
+        .any(|word| word == "sudo");
+    if elevates && !run.starts_with("sudo apt-get ") {
+        return Some("sudo outside the package manager".to_owned());
+    }
+    None
+}
+
+#[test]
+fn no_job_runs_audio_devices_ignored_tests_or_elevation() {
+    let text = workflow();
+    for job in jobs(&text) {
+        for run in job_runs(&job) {
+            assert_eq!(forbidden(run), None, "{}: {run}", job.name);
+        }
+    }
+}
+
+#[test]
+fn the_forbidden_check_finds_what_it_names() {
+    for bad in [
+        "cargo test -p babound-engine -- --ignored",
+        "cargo test --workspace -- --include-ignored",
+        "sudo bash scripts/install-driver-macos.sh",
+        "target/release/sound-babound play",
+        "cargo run -p sound-babound -- mic-check",
+        "pactl load-module module-null-sink",
+        "echo ok && sudo killall coreaudiod",
+        "sudo true",
+        "x; sudo apt-get install foo",
+    ] {
+        assert!(forbidden(bad).is_some(), "accepted: {bad}");
+    }
+    for good in [
+        "sudo apt-get update",
+        "sudo apt-get install -y --no-install-recommends pkg-config",
+        "cargo test --workspace",
+        "bash scripts/bundle-macos.sh",
+        "pwsh -File scripts/build-windows.ps1",
+    ] {
+        assert_eq!(forbidden(good), None, "{good}");
+    }
+}
+
+#[test]
+fn text_files_check_out_with_lf_on_every_os() {
+    // A Windows runner's git may set core.autocrlf; a CRLF checkout breaks
+    // `bash scripts/…` there (`set -euo pipefail\r`).
+    let attributes = read(".gitattributes");
+    assert!(
+        attributes.lines().any(|l| l.trim() == "* text=auto eol=lf"),
+        "{attributes}"
+    );
 }
 
 #[test]
@@ -483,11 +580,6 @@ fn release_caches_are_only_the_release_jobs() {
                 continue;
             }
             let key = step_value(&step, "key").expect("a cache key");
-            assert!(
-                step_value(&step, "restore-keys").is_none(),
-                "{}: restore-keys",
-                job.name
-            );
             if key.starts_with("cargo-") {
                 let used = if release { "-release-" } else { "-check-" };
                 assert!(key.contains(used), "{}: {key}", job.name);
@@ -499,7 +591,7 @@ fn release_caches_are_only_the_release_jobs() {
         }
     }
     assert_eq!(release_keys, 3, "one release cargo cache per release job");
-    assert!(!text.contains("restore-keys"));
+    assert!(!text.contains("restore-keys"), "a cache has restore-keys");
 }
 
 #[test]
@@ -526,7 +618,6 @@ fn the_vb_cable_cache_is_only_the_windows_release_job() {
                 step_value(&step, "path"),
                 Some("crates/app/vendor/vbcable/*.zip")
             );
-            assert!(step_value(&step, "restore-keys").is_none());
         }
     }
     assert_eq!(found, 1);
@@ -564,6 +655,15 @@ fn each_release_job_uploads_one_artifact_that_must_exist() {
         let upload = &uploads[0];
         assert_eq!(step_value(upload, "retention-days"), Some("14"));
         assert_eq!(step_value(upload, "if-no-files-found"), Some("error"));
+        // The zip and the tarball go up as is, named after their files; the
+        // Windows executable is zipped by the upload.
+        let as_is = matches!(job.name, "release-macos" | "release-linux");
+        assert_eq!(
+            step_value(upload, "archive"),
+            as_is.then_some("false"),
+            "{}",
+            job.name
+        );
     }
 }
 

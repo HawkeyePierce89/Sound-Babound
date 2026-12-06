@@ -9,7 +9,7 @@
 # installs or uninstalls the mic driver, restarts coreaudiod, runs the
 # VB-CABLE setup or elevates (no UAC, no administrator privileges). Two
 # exceptions, and only these:
-#   - the Windows release job runs scripts/build-windows.ps1, the only step
+#   - the Windows release job runs the Windows build script, the only step
 #     in any job that contacts the vendor (it fetches the pinned VB-CABLE
 #     pack);
 #   - the Linux jobs use sudo for the package manager (apt-get).

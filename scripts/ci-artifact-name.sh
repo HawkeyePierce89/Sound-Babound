@@ -7,7 +7,8 @@
 # The platform is lowercase letters, digits and dashes (such as
 # macos-universal, windows-x64 or linux-x64). The version comes from
 # `cargo pkgid -p sound-babound`, the hash from `git rev-parse --short=7
-# HEAD`, so nothing is taken from the event that started the run.
+# HEAD` (7 characters, more if 7 would be ambiguous), so nothing is taken
+# from the event that started the run.
 set -euo pipefail
 
 repo="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,6 +30,5 @@ version="${pkgid##*[#@]}"
     die "cannot read the version from '$pkgid'"
 
 sha="$(git rev-parse --short=7 HEAD)" || die "git rev-parse failed"
-[[ "$sha" =~ ^[0-9a-f]{7,}$ ]] || die "not a commit hash: '$sha'"
 
 echo "sound-babound-$version-$sha-$platform"

@@ -28,6 +28,8 @@ ditto -x -k "$zip" "$work" || die "cannot unpack $zip"
 shopt -s nullglob dotglob
 entries=("$work"/*)
 shopt -u nullglob dotglob
+# Before the loop: macOS's bash 3.2 treats an empty array as unbound under -u.
+((${#entries[@]})) || die "$zip must hold exactly one top-level entry, Sound-Babound.app (has: nothing)"
 names=()
 for entry in "${entries[@]}"; do
     names+=("$(basename "$entry")")
