@@ -7,8 +7,8 @@ use std::str::FromStr;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic, ResolvedConfig, ResolvedSound,
-    SoundSource,
+    DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic, ResolvedConfig,
+    ResolvedSound, SoundSource,
 };
 use crate::platform;
 
@@ -70,8 +70,14 @@ fn clamp_gain(value: f32, what: &str, warnings: &mut Vec<String>) -> f32 {
 }
 
 /// Resolves the top-level `master_gain`: clamped to [`MIN_GAIN`,
-/// `MAX_GAIN`] with a warning when it changes, NaN read as 1.0.
+/// `MAX_GAIN`] with a warning when it changes, NaN read as its default,
+/// [`DEFAULT_MASTER_GAIN`].
 pub fn resolve_master_gain(value: f32, warnings: &mut Vec<String>) -> f32 {
+    if value.is_nan() {
+        let default = DEFAULT_MASTER_GAIN;
+        warnings.push(format!("master_gain is NaN, using {default}"));
+        return default;
+    }
     clamp_gain(value, "master_gain", warnings)
 }
 
@@ -454,6 +460,22 @@ mod tests {
         let gains: Vec<f32> = resolved.sounds.iter().map(|s| s.gain).collect();
         assert_eq!(gains, [MAX_GAIN, MIN_GAIN, 0.5, 1.0]);
         assert_eq!(warnings.len(), 4, "{warnings:?}");
+    }
+
+    #[test]
+    fn a_nan_master_gain_reads_as_its_default() {
+        let mut warnings = Vec::new();
+        assert_eq!(
+            resolve_master_gain(f32::NAN, &mut warnings),
+            config::DEFAULT_MASTER_GAIN
+        );
+        assert_eq!(warnings, ["master_gain is NaN, using 0.5"]);
+        let raw = RawConfig {
+            master_gain: f32::NAN,
+            ..RawConfig::default()
+        };
+        let (resolved, _) = resolve(&raw, Path::new("/cfg"));
+        assert_eq!(resolved.master_gain, config::DEFAULT_MASTER_GAIN);
     }
 
     #[test]

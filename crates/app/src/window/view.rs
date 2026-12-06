@@ -30,7 +30,8 @@ use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
     Align, Atom, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel,
-    RichText, ScrollArea, Slider, TextEdit, TextStyle, ThemePreference, Ui, Vec2, Visuals,
+    RichText, ScrollArea, Slider, SliderClamping, TextEdit, TextStyle, ThemePreference, Ui, Vec2,
+    Visuals,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -381,6 +382,9 @@ pub struct WindowView<S> {
     /// cells.
     #[cfg(test)]
     last_readouts: Vec<(VolumeControl, String, egui::Rect)>,
+    /// The list's vertical scroll offset in the last frame.
+    #[cfg(test)]
+    last_list_offset: f32,
 }
 
 /// A volume slider as a frame drew it, for the tests.
@@ -434,6 +438,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_sliders: Vec::new(),
             #[cfg(test)]
             last_readouts: Vec::new(),
+            #[cfg(test)]
+            last_list_offset: 0.0,
         }
     }
 
@@ -657,12 +663,13 @@ impl<S: AuditionSpawner> WindowView<S> {
             }
             Intent::Audition(id) => {
                 let name = self.model.row(id).map(|row| row.name).unwrap_or_default();
-                let Some(source) = self.model.source(id) else {
+                let (Some(source), Some(gain)) = (self.model.source(id), self.model.sound_gain(id))
+                else {
                     return;
                 };
                 let volume = AuditionVolume {
                     master: self.model.volume(VolumeControl::Sounds).gain,
-                    gain: self.model.sound_gain(id).unwrap_or(1.0),
+                    gain,
                 };
                 match self.auditions.toggle(id, &name, source, volume) {
                     Ok(()) if self.auditions.playing().is_some() => self.message = None,
@@ -1087,7 +1094,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         let columns = columns(width);
         self.last_columns = Some(columns);
         let rows = self.model.rows();
-        ScrollArea::vertical()
+        let _output = ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = COLUMN_GAP;
@@ -1106,6 +1113,10 @@ impl<S: AuditionSpawner> WindowView<S> {
                     intents.push(Intent::AddSound);
                 }
             });
+        #[cfg(test)]
+        {
+            self.last_list_offset = _output.state.clamped_offset().y;
+        }
     }
 
     /// One row: name, Play/Stop, the hotkey field and remove, then its
@@ -1265,15 +1276,19 @@ impl<S: AuditionSpawner> WindowView<S> {
             cell(ui, columns.slider, |ui| {
                 ui.spacing_mut().slider_width = columns.slider;
                 let mut position = draft.unwrap_or(volume.position);
+                // `Edits`: egui's default re-stores the value snapped to
+                // the step on every frame, which reports a change for a
+                // committed gain off the 0.01 grid (0.105) with no input.
                 let slider = Slider::new(&mut position, 0.0..=SLIDER_MAX)
                     .step_by(0.01)
+                    .clamping(SliderClamping::Edits)
                     .show_value(false);
                 let response = ui.add_enabled(editable, slider).on_hover_text(tooltip);
                 #[cfg(test)]
                 self.last_sliders.push(SliderRecord {
                     control,
                     rect: response.rect,
-                    enabled: editable,
+                    enabled: response.enabled(),
                     id: response.id,
                 });
                 if response.changed() {
@@ -2486,6 +2501,64 @@ mod tests {
     }
 
     #[test]
+    fn the_readout_shows_the_committed_volume_after_a_release() {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, mut view) = volume_view(&mut host);
+        let saved = VOLUMES.replace("master_gain = 0.8", "master_gain = 1.5");
+        host.next_edit = Some(Ok((saved, ListChange::Metadata)));
+        drag_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds, 1.5);
+        assert_eq!(host.edits, [ConfigEdit::SetMasterGain(1.5)]);
+        assert_eq!(view.volume_draft, None);
+        assert_eq!(view.model.volume(VolumeControl::Sounds).gain, 1.5);
+        assert_eq!(view.last_readouts[0].1, "150%");
+        // A later frame without input makes no second edit.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(host.edits.len(), 1);
+    }
+
+    /// Gains off the slider's 0.01 grid, half-percent ones included.
+    const OFF_GRID: &str = "master_gain = 0.105\n[mic]\nsound_gain = 0.333\nmic_gain = 1.335\n";
+
+    #[test]
+    fn gains_off_the_slider_grid_are_never_saved_without_input() {
+        let mut host = FakeHost::of(OFF_GRID);
+        let (ctx, mut view) = volume_view(&mut host);
+        for _ in 0..3 {
+            frame(&ctx, &mut view, &mut host, Vec::new());
+        }
+        assert!(host.edits.is_empty(), "{:?}", host.edits);
+        assert_eq!(view.volume_draft, None);
+        // Focus and a press at the handle save nothing either.
+        for control in CONTROLS {
+            focus_slider(&ctx, &mut view, &mut host, control);
+            press_handle(&ctx, &mut view, &mut host, control);
+        }
+        assert!(host.edits.is_empty(), "{:?}", host.edits);
+    }
+
+    #[test]
+    fn a_drag_keeps_its_draft_beside_gains_off_the_grid() {
+        let mut host = FakeHost::of(OFF_GRID);
+        let (ctx, mut view) = volume_view(&mut host);
+        let rect = slider(&view, VolumeControl::Sounds).rect;
+        let from = handle_at(rect, 0.105);
+        let to = handle_at(rect, 1.5);
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![Event::PointerMoved(from), pointer(from, true)],
+        );
+        frame(&ctx, &mut view, &mut host, vec![Event::PointerMoved(to)]);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_readouts[0].1, "150%");
+        assert!(host.edits.is_empty(), "{:?}", host.edits);
+        frame(&ctx, &mut view, &mut host, vec![pointer(to, false)]);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(host.edits, [ConfigEdit::SetMasterGain(1.5)]);
+    }
+
+    #[test]
     fn every_slider_is_disabled_while_the_config_is_broken() {
         let mut host = FakeHost::of(VOLUMES);
         let (ctx, mut view) = volume_view(&mut host);
@@ -2607,6 +2680,7 @@ mod tests {
 
             let before: Vec<egui::Rect> =
                 view.last_sliders.iter().map(|record| record.rect).collect();
+            assert_eq!(view.last_list_offset, 0.0);
             let over_list = egui::pos2(MIN_SIZE.width / 2.0, MIN_SIZE.height - 30.0);
             let wheel = Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
@@ -2624,6 +2698,12 @@ mod tests {
             );
             for _ in 0..3 {
                 frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+            }
+            // The list did scroll, and the sliders stayed. With the block
+            // and the note at the minimum size the list starts below the
+            // window, so the wheel there scrolls nothing.
+            if !with_block {
+                assert!(view.last_list_offset > 0.0, "the list scrolled");
             }
             let after: Vec<egui::Rect> =
                 view.last_sliders.iter().map(|record| record.rect).collect();

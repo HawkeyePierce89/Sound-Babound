@@ -48,13 +48,7 @@ fn main() -> anyhow::Result<ExitCode> {
             output_only,
             master_gain,
             gain,
-        }) => {
-            let gains = cli::PlayGains {
-                master: master_gain,
-                sound: gain,
-            };
-            cli::run_play(file, output_only, gains).map(|()| ExitCode::SUCCESS)
-        }
+        }) => cli::run_play(file, output_only, master_gain, gain).map(|()| ExitCode::SUCCESS),
         Some(Command::MicCheck) => cli::run_mic_check(),
     }
 }

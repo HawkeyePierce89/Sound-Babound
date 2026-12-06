@@ -143,7 +143,7 @@ sound-babound play --master-gain 1.0 --gain 0.5 builtin:airhorn   # set the volu
 
 With `[mic] enabled = true` in the config file, `play` also plays the sound into the virtual microphone. It waits up to 3 seconds for the virtual device; if that does not come up, it warns and plays on the default output only. `play` never opens your real microphone, and on Linux it does not create the virtual device (only the app does). It reads the config file but never creates it; a missing or malformed file means the defaults (mic off, `master_gain` 0.5), with a note. With `--output-only`, `play` plays on the default output only and never into the virtual microphone, even when `[mic] enabled = true`; it does not wait for the virtual device either.
 
-`play` plays at the config file's `master_gain` (the "Sounds" volume), on the default output and in the call alike. `--master-gain <G>` overrides it for this play, and `--gain <G>` sets the sound's own gain (default 1.0); the sound plays at their product, like a hotkey play at the sound's `gain`. Both take a number from 0 to 4; a larger or smaller one is clamped, and anything that is not a finite number is refused. In the call, `[mic] sound_gain` applies on top, as in the app.
+`play` plays at the config file's `master_gain` (the "Sounds" volume), on the default output and in the call alike. `--master-gain <G>` overrides it for this play, and `--gain <G>` sets the sound's own gain (default 1.0); the sound plays at their product, like a hotkey play at the sound's `gain`. Both take a number from 0 to 4; a larger or smaller one is clamped, and anything that is not a finite number is refused. `play` waits for the output to take the volume before it plays; if that does not happen within 10 seconds, it warns and plays anyway. In the call, `[mic] sound_gain` applies on top, as in the app.
 
 ### Checking the virtual microphone
 
@@ -238,7 +238,7 @@ mic_gain = 1.0                 # volume of your microphone in the call, 0.0 to 4
 | `sound_gain`     | `1.0`   | Volume of the sounds in the call, on top of their own gain and `master_gain`. It does not change what you hear. |
 | `mic_gain`       | `1.0`   | Volume of your microphone in the call. |
 
-Gains outside [0, 4] are clamped, with a warning in the log. "Reload config" applies a changed `[mic]` section without interrupting the sounds you hear; only the virtual microphone is restarted, and a change of the gains alone restarts nothing.
+`master_gain` defaults to 0.5; earlier versions used 1.0, so a config file without the key now plays at half the volume it did (add `master_gain = 1.0`, or move the "Sounds" slider, to keep the old level). Gains outside [0, 4] are clamped, with a warning in the log. "Reload config" applies a changed `[mic]` section without interrupting the sounds you hear; only the virtual microphone is restarted, and a change of the gains alone restarts nothing.
 
 Path forms:
 

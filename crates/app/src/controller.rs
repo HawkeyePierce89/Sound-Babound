@@ -2025,6 +2025,34 @@ mod tests {
     }
 
     #[test]
+    fn a_rechecked_permission_updates_the_pending_mic_gains() {
+        let dir = TempDir::new("controller-recheck-gains");
+        let path = write_config(&dir, "[mic]\nenabled = true\nvirtual_device = \"Cable\"\n");
+        let mut controller = TestController::start(Some(path), FakeAudio::new(), granted).unwrap();
+        controller.audio_mut().unwrap().mic_gains_pending.set(true);
+        controller.edit(ConfigEdit::SetMicSoundGain(0.7)).unwrap();
+        assert!(controller.retry_gains());
+
+        // The re-apply after a permission change was taken: nothing more
+        // to retry.
+        controller.audio_mut().unwrap().mic_gains_pending.set(false);
+        controller.access = denied;
+        assert!(controller.recheck_capture());
+        let sent = audio(&controller).mics.len();
+        assert!(!controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), sent);
+
+        // A re-apply the engine refuses is retried.
+        controller.audio_mut().unwrap().mic_gains_pending.set(true);
+        controller.access = granted;
+        assert!(controller.recheck_capture());
+        let sent = audio(&controller).mics.len();
+        assert!(controller.retry_gains());
+        assert_eq!(audio(&controller).mics.len(), sent + 1);
+        assert!(audio(&controller).mics[sent].as_ref().unwrap().capture);
+    }
+
+    #[test]
     fn a_denied_capture_counts_only_while_the_mic_is_on() {
         let dir = TempDir::new("controller-capture-denied");
         let path = write_config(&dir, MIC_CONFIG);

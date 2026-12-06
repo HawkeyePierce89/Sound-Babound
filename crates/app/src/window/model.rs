@@ -69,7 +69,8 @@ pub enum VolumeControl {
 pub struct VolumeView {
     /// The committed gain.
     pub gain: f32,
-    /// The slider's position: the gain clamped to 0..=[`SLIDER_MAX`].
+    /// The slider's position: the gain clamped to 0..=[`SLIDER_MAX`] and
+    /// rounded to a whole percent ([`slider_position`]).
     pub position: f32,
     /// The gain as a whole percentage ("350%").
     pub text: String,
@@ -92,13 +93,17 @@ pub fn percent_text(gain: f32) -> String {
     format!("{}%", percent(gain))
 }
 
-/// The slider position of `gain`: clamped to 0..=[`SLIDER_MAX`] (NaN
-/// gives 0).
+/// The slider position of `gain`: clamped to 0..=[`SLIDER_MAX`] and
+/// rounded to the whole percent the readout shows (NaN gives 0). On the
+/// slider's 0.01 grid, so egui never snaps it by itself, and a press at the
+/// handle of a hand-written gain such as 0.105 or 1.335 lands on the
+/// handle's own percent rather than on either side of a half percent.
 pub fn slider_position(gain: f32) -> f32 {
     if gain.is_nan() {
         0.0
     } else {
-        gain.clamp(0.0, SLIDER_MAX)
+        // At most 200, so the f32 is exact before the division.
+        percent(gain.clamp(0.0, SLIDER_MAX)) as f32 / 100.0
     }
 }
 
@@ -1319,6 +1324,10 @@ path = "sounds/mine.wav"
         assert_eq!(slider_position(MAX_GAIN), SLIDER_MAX);
         assert_eq!(slider_position(-1.0), 0.0);
         assert_eq!(slider_position(f32::NAN), 0.0);
+        // Rounded to the readout's whole percent.
+        assert_eq!(slider_position(0.333), 0.33);
+        assert_eq!(slider_position(1.337), 1.34);
+        assert_eq!(slider_position(1.996), SLIDER_MAX);
     }
 
     #[test]
@@ -1366,9 +1375,12 @@ path = "sounds/mine.wav"
         let model = state.model();
         assert_eq!(model.volume(VolumeControl::Sounds).text, "33%");
         assert_eq!(model.volume(VolumeControl::CallMic).text, "134%");
+        // The handle sits at the readout's percent.
+        assert_eq!(model.volume(VolumeControl::Sounds).position, 0.33);
+        assert_eq!(model.volume(VolumeControl::CallMic).position, 1.34);
         for control in ALL_CONTROLS {
             let view = model.volume(control);
-            assert_eq!(view.position, view.gain);
+            assert_eq!(model.set_volume(control, view.gain), None, "{control:?}");
             assert_eq!(
                 model.set_volume(control, view.position),
                 None,
