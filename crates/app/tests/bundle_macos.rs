@@ -1,6 +1,7 @@
 //! The bundle gate: builds `Sound-Babound.app` with `scripts/bundle-macos.sh`
 //! and checks that it carries exactly the signed driver its executable was
-//! built against.
+//! built against, and that the app executable has the driver's slices
+//! (universal, arm64 and x86_64, when both Darwin targets are installed).
 //!
 //! It does nothing (but print a one-line note) unless
 //! `SOUND_BABOUND_BUNDLE_CHECK=1` is set, so a plain `cargo test --workspace`
@@ -30,6 +31,44 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// The slices of a Mach-O file, sorted.
+fn slices_of(file: &Path) -> Vec<String> {
+    let output = Command::new("lipo")
+        .arg("-archs")
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "lipo -archs {} failed:\n{}",
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut slices: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    slices.sort();
+    slices
+}
+
+/// Whether rustup lists both Darwin targets as installed (the condition
+/// under which the driver, and so the app, is built universal).
+fn both_darwin_targets_installed() -> bool {
+    let Ok(output) = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+    else {
+        return false;
+    };
+    let installed = String::from_utf8_lossy(&output.stdout);
+    output.status.success()
+        && ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+            .iter()
+            .all(|target| installed.lines().any(|line| line.trim() == *target))
 }
 
 /// The v1 manifest of `bundle`, from the same generator the script uses.
@@ -121,16 +160,51 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
         "{bound}"
     );
 
-    // The executable carries the bound manifest: every file line, digest
-    // included.
-    let exe = fs::read(app.join("Contents/MacOS/sound-babound")).unwrap();
+    // The app executable has the driver's slices: both Darwin slices when
+    // both targets are installed.
+    let app_exe = app.join("Contents/MacOS/sound-babound");
+    let app_slices = slices_of(&app_exe);
+    let driver_slices = slices_of(&driver_exe);
+    assert_eq!(
+        app_slices, driver_slices,
+        "the app's slices differ from the driver's"
+    );
+    if both_darwin_targets_installed() {
+        assert_eq!(app_slices, ["arm64", "x86_64"]);
+    }
+
+    // Each slice of the executable carries the bound manifest: every file
+    // line, digest included.
     let digests: Vec<&str> = bound.lines().filter(|l| l.starts_with("file ")).collect();
     assert!(!digests.is_empty(), "{bound}");
-    for line in digests {
-        assert!(
-            contains_bytes(&exe, line.as_bytes()),
-            "the executable lacks the manifest line {line}"
-        );
+    let thin_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bundle-check-thin");
+    fs::create_dir_all(&thin_dir).unwrap();
+    for slice in &app_slices {
+        let exe = if app_slices.len() == 1 {
+            fs::read(&app_exe).unwrap()
+        } else {
+            let thin = thin_dir.join(format!("sound-babound-{slice}"));
+            let _ = fs::remove_file(&thin);
+            let thinned = Command::new("lipo")
+                .arg(&app_exe)
+                .args(["-thin", slice, "-output"])
+                .arg(&thin)
+                .output()
+                .unwrap();
+            assert!(
+                thinned.status.success(),
+                "lipo -thin {slice} failed:\n{}",
+                String::from_utf8_lossy(&thinned.stderr)
+            );
+            assert_eq!(slices_of(&thin), [slice.as_str()]);
+            fs::read(&thin).unwrap()
+        };
+        for line in &digests {
+            assert!(
+                contains_bytes(&exe, line.as_bytes()),
+                "the {slice} slice of the executable lacks the manifest line {line}"
+            );
+        }
     }
 
     // No build machine path in the bundled driver.

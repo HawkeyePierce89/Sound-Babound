@@ -80,18 +80,18 @@ Other changes in this plan:
 - Modify: `scripts/bundle-macos.sh`
 - Modify: `crates/app/tests/bundle_macos.rs`
 
-- [ ] In `bundle-macos.sh`, after the driver is built, take the driver executable's slices (already read with `lipo -archs`).
+- [x] In `bundle-macos.sh`, after the driver is built, take the driver executable's slices (already read with `lipo -archs`).
   - When the slices are exactly `arm64` and `x86_64`, build the app with `SOUND_BABOUND_DRIVER_MANIFEST="$manifest" cargo build --release -p sound-babound --target aarch64-apple-darwin --target x86_64-apple-darwin`. Combine `$target_dir/<triple>/release/sound-babound` with `lipo -create` into the staged executable, and check that it has both slices.
   - Otherwise keep the host build as today. The driver build has already printed its host-only note; add one line saying the app follows it.
   - Fail unless the app executable's `lipo -archs` equals the driver's. The universal build follows from the driver build's rule, since both use the same installed targets.
   - Update the header comment and the final `built …` line, which names the app's slices too.
-- [ ] In `bundle_macos.rs`:
+- [x] In `bundle_macos.rs`:
   - Assert that the app executable's slices equal the driver's.
   - When `rustup target list --installed` lists both Darwin targets, assert that the slices are exactly `arm64` and `x86_64`.
   - Run the manifest check (every `file` line of the bound manifest is present) on each slice of the app executable, thinned with `lipo -thin` into the test's temp directory, instead of on the fat file.
-- [ ] Run `bash -n scripts/bundle-macos.sh`.
-- [ ] Run `rustup target add x86_64-apple-darwin`, then `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`. It must pass with a universal app.
-- [ ] Run the project's test suite; it must pass before Task 3.
+- [x] Run `bash -n scripts/bundle-macos.sh`.
+- [x] Run `rustup target add x86_64-apple-darwin`, then `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`. It must pass with a universal app.
+- [x] Run the project's test suite; it must pass before Task 3.
 
 ### Task 3: CI helper scripts
 
