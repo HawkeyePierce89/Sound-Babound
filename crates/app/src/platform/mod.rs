@@ -847,14 +847,30 @@ mod tests {
 
     use super::*;
 
+    /// A runtime and a cache directory that are absolute on the running OS
+    /// (a Unix literal such as `/run/user/1000` is not absolute on Windows).
+    fn per_user_dirs() -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir();
+        assert!(root.is_absolute());
+        (
+            root.join("run").join("user").join("1000"),
+            root.join("home").join("ann").join(".cache"),
+        )
+    }
+
     #[test]
     fn the_device_lock_lives_in_a_per_user_dir() {
-        let cache = Some(std::path::PathBuf::from("/home/ann/.cache"));
+        let (runtime, cache_dir) = per_user_dirs();
+        let cache = Some(cache_dir.clone());
         assert_eq!(
-            device_lock_path(Some("/run/user/1000".into()), cache.clone()),
-            Some("/run/user/1000/sound-babound-virtual-mic.lock".into())
+            device_lock_path(Some(runtime.clone().into_os_string()), cache.clone()),
+            Some(runtime.join("sound-babound-virtual-mic.lock"))
         );
-        let in_cache = Some("/home/ann/.cache/sound-babound/sound-babound-virtual-mic.lock".into());
+        let in_cache = Some(
+            cache_dir
+                .join("sound-babound")
+                .join("sound-babound-virtual-mic.lock"),
+        );
         // An empty or relative runtime dir does not count.
         assert_eq!(device_lock_path(Some("".into()), cache.clone()), in_cache);
         assert_eq!(
@@ -1077,12 +1093,13 @@ mod tests {
 
     #[test]
     fn the_instance_lives_in_a_per_user_dir() {
-        let cache = Some(std::path::PathBuf::from("/home/ann/.cache"));
+        let (runtime, cache_dir) = per_user_dirs();
+        let cache = Some(cache_dir.clone());
         assert_eq!(
-            instance_dir(Some("/run/user/1000".into()), cache.clone()),
-            Some("/run/user/1000/sound-babound".into())
+            instance_dir(Some(runtime.clone().into_os_string()), cache.clone()),
+            Some(runtime.join("sound-babound"))
         );
-        let in_cache = Some("/home/ann/.cache/sound-babound".into());
+        let in_cache = Some(cache_dir.join("sound-babound"));
         assert_eq!(instance_dir(Some("".into()), cache.clone()), in_cache);
         assert_eq!(instance_dir(Some("run".into()), cache.clone()), in_cache);
         assert_eq!(instance_dir(None, cache), in_cache);
