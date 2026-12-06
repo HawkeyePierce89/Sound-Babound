@@ -1,8 +1,9 @@
 //! Text-only checks of the GitHub Actions workflow `.github/workflows/ci.yml`:
 //! its safety rules (read-only permissions, pinned actions, no persisted
 //! credentials, no event data, no VB-CABLE fetch outside the Windows release
-//! job) and that its macOS job carries every command of `CLAUDE.md`'s
-//! "Verification" section. Nothing here runs a workflow or a command; it
+//! job), that the release jobs wait for every check job and run only on
+//! `master` pushes and dispatches with caches of their own, and that its
+//! macOS job carries every command of `CLAUDE.md`'s "Verification" section. Nothing here runs a workflow or a command; it
 //! reads two files, so it runs on every OS.
 
 use std::fs;
@@ -418,4 +419,195 @@ fn the_clippy_line_gains_deny_warnings() {
         in_workflow("cargo test --workspace"),
         "cargo test --workspace"
     );
+}
+
+const RELEASE_IF: &str = "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')";
+
+/// The value of a job-level key (indent 4).
+fn job_value<'a>(job: &Job<'a>, key: &str) -> Option<&'a str> {
+    job.lines
+        .iter()
+        .filter(|l| indent(l) == 4)
+        .filter_map(|l| key_value(l))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+/// The value of a key anywhere in a step (its own keys and its `with:`).
+fn step_value<'a>(step: &[&'a str], key: &str) -> Option<&'a str> {
+    step.iter()
+        .filter_map(|l| key_value(l))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+fn uses_action(step: &[&str], action: &str) -> bool {
+    step_value(step, "uses").is_some_and(|v| v.starts_with(&format!("{action}@")))
+}
+
+#[test]
+fn the_release_jobs_wait_for_every_check_on_master_or_a_dispatch() {
+    let text = workflow();
+    let jobs = jobs(&text);
+    let release: Vec<&str> = jobs
+        .iter()
+        .map(|j| j.name)
+        .filter(|n| n.starts_with("release-"))
+        .collect();
+    assert_eq!(
+        release,
+        ["release-macos", "release-windows", "release-linux"]
+    );
+    for job in &jobs {
+        let needs = job_value(job, "needs");
+        let condition = job_value(job, "if");
+        if job.name.starts_with("release-") {
+            assert_eq!(needs, Some("[macos, linux, windows]"), "{}", job.name);
+            assert_eq!(condition, Some(RELEASE_IF), "{}", job.name);
+        } else {
+            // A check job runs on every trigger, a dispatch included.
+            assert_eq!(condition, None, "{} has an if", job.name);
+        }
+    }
+}
+
+#[test]
+fn release_caches_are_only_the_release_jobs() {
+    let text = workflow();
+    let jobs = jobs(&text);
+    let mut release_keys = 0;
+    for job in &jobs {
+        let release = job.name.starts_with("release-");
+        for step in steps(job) {
+            if !uses_action(&step, "actions/cache") {
+                continue;
+            }
+            let key = step_value(&step, "key").expect("a cache key");
+            assert!(
+                step_value(&step, "restore-keys").is_none(),
+                "{}: restore-keys",
+                job.name
+            );
+            if key.starts_with("cargo-") {
+                let used = if release { "-release-" } else { "-check-" };
+                assert!(key.contains(used), "{}: {key}", job.name);
+            }
+            if key.contains("-release-") {
+                assert!(release, "{} uses a release key: {key}", job.name);
+                release_keys += 1;
+            }
+        }
+    }
+    assert_eq!(release_keys, 3, "one release cargo cache per release job");
+    assert!(!text.contains("restore-keys"));
+}
+
+#[test]
+fn the_vb_cable_cache_is_only_the_windows_release_job() {
+    let text = workflow();
+    let jobs = jobs(&text);
+    let mut found = 0;
+    for job in &jobs {
+        for step in steps(job) {
+            let Some(key) = step_value(&step, "key") else {
+                continue;
+            };
+            if !key.starts_with("vbcable-") {
+                continue;
+            }
+            found += 1;
+            assert_eq!(job.name, "release-windows");
+            assert!(uses_action(&step, "actions/cache"));
+            assert_eq!(
+                key,
+                "vbcable-${{ hashFiles('crates/app/vbcable-release.toml') }}"
+            );
+            assert_eq!(
+                step_value(&step, "path"),
+                Some("crates/app/vendor/vbcable/*.zip")
+            );
+            assert!(step_value(&step, "restore-keys").is_none());
+        }
+    }
+    assert_eq!(found, 1);
+    assert_eq!(text.matches("vbcable-${{").count(), 1);
+}
+
+#[test]
+fn pwsh_names_its_shell() {
+    let text = workflow();
+    let mut found = 0;
+    for job in jobs(&text) {
+        for step in steps(&job) {
+            if run_lines(&step).iter().any(|r| r.contains("pwsh")) {
+                found += 1;
+                assert_eq!(step_value(&step, "shell"), Some("pwsh"), "{}", job.name);
+            }
+        }
+    }
+    assert_eq!(found, 1, "one pwsh step: the Windows release build");
+}
+
+#[test]
+fn each_release_job_uploads_one_artifact_that_must_exist() {
+    let text = workflow();
+    for job in jobs(&text) {
+        let uploads: Vec<Vec<&str>> = steps(&job)
+            .into_iter()
+            .filter(|s| uses_action(s, "actions/upload-artifact"))
+            .collect();
+        if !job.name.starts_with("release-") {
+            assert!(uploads.is_empty(), "{} uploads", job.name);
+            continue;
+        }
+        assert_eq!(uploads.len(), 1, "{}", job.name);
+        let upload = &uploads[0];
+        assert_eq!(step_value(upload, "retention-days"), Some("14"));
+        assert_eq!(step_value(upload, "if-no-files-found"), Some("error"));
+    }
+}
+
+#[test]
+fn the_release_jobs_build_with_the_scripts() {
+    let text = workflow();
+    let jobs = jobs(&text);
+    let expect = [
+        (
+            "release-macos",
+            vec![
+                "bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin",
+                "bash scripts/bundle-macos.sh",
+                r#"name="$(bash scripts/ci-artifact-name.sh macos-universal)""#,
+                r#"bash scripts/package-macos.sh target/release/Sound-Babound.app "dist/$name.zip""#,
+            ],
+        ),
+        (
+            "release-windows",
+            vec![
+                "bash scripts/ci-toolchain.sh x86_64-pc-windows-msvc",
+                "pwsh -File scripts/build-windows.ps1",
+                r#"name="$(bash scripts/ci-artifact-name.sh windows-x64)""#,
+            ],
+        ),
+        (
+            "release-linux",
+            vec![
+                "bash scripts/ci-toolchain.sh",
+                "cargo build --release -p sound-babound",
+                r#"name="$(bash scripts/ci-artifact-name.sh linux-x64)""#,
+                r#"bash scripts/package-linux.sh target/release/sound-babound "dist/$name.tar.gz""#,
+            ],
+        ),
+    ];
+    for (name, commands) in expect {
+        let runs = job_runs(job(&jobs, name));
+        let mut at = 0;
+        for command in commands {
+            let found = runs[at..]
+                .iter()
+                .position(|r| *r == command)
+                .unwrap_or_else(|| panic!("{name} does not run `{command}` in order: {runs:?}"));
+            at += found + 1;
+        }
+    }
 }

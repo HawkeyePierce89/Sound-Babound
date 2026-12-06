@@ -174,30 +174,30 @@ Other changes in this plan:
 - Modify: `.github/workflows/ci.yml`
 - Modify: `crates/app/tests/ci_workflow.rs`
 
-- [ ] Job `release-macos` (`macos-15`, `needs: [macos, linux, windows]`, the release `if`):
+- [x] Job `release-macos` (`macos-15`, `needs: [macos, linux, windows]`, the release `if`):
   1. Checkout, the toolchain with both Darwin targets, and the `release` cache.
   2. `bash scripts/bundle-macos.sh`.
   3. `name="$(bash scripts/ci-artifact-name.sh macos-universal)"` written to `GITHUB_OUTPUT`.
   4. `bash scripts/package-macos.sh target/release/Sound-Babound.app "dist/$name.zip"`, which also unpacks and verifies.
   5. Upload `dist/<name>.zip` with `retention-days: 14`.
-- [ ] Job `release-windows` (`windows-2025`, same `needs` and `if`):
+- [x] Job `release-windows` (`windows-2025`, same `needs` and `if`):
   1. Checkout, the toolchain with `x86_64-pc-windows-msvc`, the `release` cache, and the VB-CABLE cache (path and key as in Decisions, no `restore-keys`).
   2. A step with `shell: pwsh` running `pwsh -File scripts/build-windows.ps1`, unchanged. This is the only step that contacts the vendor.
   3. The name step (`shell: bash`).
   4. Upload `target/x86_64-pc-windows-msvc/release/sound-babound.exe`, failing if the file is missing.
-- [ ] Job `release-linux` (`ubuntu-24.04`, same `needs` and `if`):
+- [x] Job `release-linux` (`ubuntu-24.04`, same `needs` and `if`):
   1. The apt step, the toolchain, and the `release` cache.
   2. `cargo build --release -p sound-babound`.
   3. The name step.
   4. `bash scripts/package-linux.sh target/release/sound-babound "dist/$name.tar.gz"`.
   5. Upload with `retention-days: 14`.
-- [ ] Extend `ci_workflow.rs`:
+- [x] Extend `ci_workflow.rs`:
   - every job whose name starts with `release-` has `needs: [macos, linux, windows]` and the release `if`;
   - `cache` keys containing `-release-` appear only in release jobs;
   - the `vbcable-` cache appears only in `release-windows`, keyed on `hashFiles('crates/app/vbcable-release.toml')` alone, without `restore-keys`;
   - `pwsh` names its shell.
-- [ ] Run `actionlint` again; it must be clean.
-- [ ] Run the project's test suite; it must pass before Task 6.
+- [x] Run `actionlint` again; it must be clean.
+- [x] Run the project's test suite; it must pass before Task 6.
 
 ### Task 6: Verify acceptance criteria
 

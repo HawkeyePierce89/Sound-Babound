@@ -1,5 +1,8 @@
 # Sound-Babound CI: the check jobs (macOS, Linux, Windows) run on every pull
-# request, every push to master and every manual dispatch.
+# request, every push to master and every manual dispatch. The release jobs
+# (release-macos, release-windows, release-linux) run only on pushes to master
+# and manual dispatches, after all three check jobs of the same commit have
+# passed, and upload the builds as workflow artifacts kept for 14 days.
 #
 # CLAUDE.md's "No real audio from agents" rules apply to every job here: no
 # job plays audio, opens the microphone, starts the app or opens a window,
@@ -139,3 +142,149 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+
+  release-macos:
+    runs-on: macos-15
+    timeout-minutes: 120
+    needs: [macos, linux, windows]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        shell: bash
+        run: bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTC_VERSION }}-release-${{ hashFiles('Cargo.lock') }}
+      - name: Build the app bundle
+        shell: bash
+        run: bash scripts/bundle-macos.sh
+      - name: Artifact name
+        id: artifact
+        shell: bash
+        run: |
+          name="$(bash scripts/ci-artifact-name.sh macos-universal)"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Package and verify
+        shell: bash
+        env:
+          name: ${{ steps.artifact.outputs.name }}
+        run: bash scripts/package-macos.sh target/release/Sound-Babound.app "dist/$name.zip"
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Uploaded as is (no second zip around it); the artifact is named
+          # after the file.
+          path: dist/${{ steps.artifact.outputs.name }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  release-windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    needs: [macos, linux, windows]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: bash scripts/ci-toolchain.sh x86_64-pc-windows-msvc
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTC_VERSION }}-release-${{ hashFiles('Cargo.lock') }}
+      - name: VB-CABLE cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: crates/app/vendor/vbcable/*.zip
+          key: vbcable-${{ hashFiles('crates/app/vbcable-release.toml') }}
+      # The only step in any job that contacts the vendor: the script fetches
+      # the pinned VB-CABLE pack (verifying a cached one first) and builds
+      # the release with it embedded.
+      - name: Build the Windows release
+        shell: pwsh
+        run: pwsh -File scripts/build-windows.ps1
+      - name: Artifact name
+        id: artifact
+        shell: bash
+        run: |
+          name="$(bash scripts/ci-artifact-name.sh windows-x64)"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: target/x86_64-pc-windows-msvc/release/sound-babound.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  release-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: [macos, linux, windows]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System packages
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libgtk-3-dev libayatana-appindicator3-dev
+      - name: Toolchain
+        shell: bash
+        run: bash scripts/ci-toolchain.sh
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTC_VERSION }}-release-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        shell: bash
+        run: cargo build --release -p sound-babound
+      - name: Artifact name
+        id: artifact
+        shell: bash
+        run: |
+          name="$(bash scripts/ci-artifact-name.sh linux-x64)"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Package
+        shell: bash
+        env:
+          name: ${{ steps.artifact.outputs.name }}
+        run: bash scripts/package-linux.sh target/release/sound-babound "dist/$name.tar.gz"
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Uploaded as is (no zip around the tarball); the artifact is named
+          # after the file.
+          path: dist/${{ steps.artifact.outputs.name }}.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
