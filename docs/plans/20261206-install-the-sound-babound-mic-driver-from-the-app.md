@@ -728,13 +728,13 @@ The Windows install's behaviour and its tests do not change.
 
 ### Task 11: Verify acceptance criteria
 
-- [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets` (zero warnings), `cargo test --workspace` and `cargo check --workspace --target x86_64-pc-windows-msvc`.
-- [ ] Run `cargo test --workspace` once with an empty `CARGO_TARGET_DIR`. Confirm that it runs no packaging build: the bundle test prints its skip note.
-- [ ] Run the loom and no-panic driver gates, and the stub-`PKG_CONFIG` Linux clippy.
-- [ ] Run `bash -n` on every Bash script, and `sh -n` on the transaction.
-- [ ] Run the bundle gate: `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos` (ad hoc). It confirms the driver in `Contents/PlugIns`, `codesign --verify --strict --deep`, the manifest match and no build-machine path.
-- [ ] Review that no test elevates, restarts `coreaudiod`, writes outside temp directories or opens a window, and that the Windows tests are unchanged.
-- [ ] Verify that test coverage of the new modules (`manifest`, `driver`, `driver_flow`, `driver_runner`, `intent`) meets 80%+.
+- [x] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets` (zero warnings), `cargo test --workspace` and `cargo check --workspace --target x86_64-pc-windows-msvc`.
+- [x] Run `cargo test --workspace` once with an empty `CARGO_TARGET_DIR`. Confirm that it runs no packaging build: the bundle test prints its skip note. (the bundle test printed "bundle_macos: skipped; set SOUND_BABOUND_BUNDLE_CHECK=1 …")
+- [x] Run the loom and no-panic driver gates, and the stub-`PKG_CONFIG` Linux clippy.
+- [x] Run `bash -n` on every Bash script, and `sh -n` on the transaction.
+- [x] Run the bundle gate: `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos` (ad hoc). It confirms the driver in `Contents/PlugIns`, `codesign --verify --strict --deep`, the manifest match and no build-machine path.
+- [x] Review that no test elevates, restarts `coreaudiod`, writes outside temp directories or opens a window, and that the Windows tests are unchanged.
+- [x] Verify that test coverage of the new modules (`manifest`, `driver`, `driver_flow`, `driver_runner`, `intent`) meets 80%+. (measured with `-C instrument-coverage` and Xcode's llvm-cov, line coverage: `intent` 100%, `driver_flow` 98.9%, `driver` 98.2%, `manifest` 97.5%, `driver_runner` 94.8%, `driver_embed` 99.0%, `platform/macos_driver.rs` 97.7%)
 
 ### Task 12: Update documentation
 
