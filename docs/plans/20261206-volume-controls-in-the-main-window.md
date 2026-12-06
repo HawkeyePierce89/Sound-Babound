@@ -167,19 +167,19 @@ Design decisions:
 - Modify: `crates/app/src/window/layout.rs`
 - Modify: `crates/app/src/window/view.rs`
 
-- [ ] layout: `VOLUME_LABEL_WIDTH`, `PERCENT_WIDTH` and `volume_columns(width) -> VolumeColumns { label, slider, percent }`, where the slider gets the rest. Test that at `MIN_SIZE` minus margins the three fit and the slider keeps a usable minimum width
-- [ ] view: `Panel::top("volume")` after the header on `Page::List`:
+- [x] layout: `VOLUME_LABEL_WIDTH`, `PERCENT_WIDTH` and `volume_columns(width) -> VolumeColumns { label, slider, percent }`, where the slider gets the rest. Test that at `MIN_SIZE` minus margins the three fit and the slider keeps a usable minimum width
+- [x] view: `Panel::top("volume")` after the header on `Page::List`:
   - the Sounds row, a separator, the weak "Mic to call" caption, then the two call rows
   - labels and readouts weak while the mic is off
   - every slider disabled while the model is not editable
   - fixed-width cells from `volume_columns`
-- [ ] intents and draft:
+- [x] intents and draft:
   - `Intent::VolumeDraft(control, position)` sets the draft, `Intent::VolumeCommit(control, position)` calls `model.set_volume`; the commit rule is unchanged (drag stopped, or changed without a drag)
   - `volume_draft: Option<(VolumeControl, f32)>` replaces `gain_draft` and is dropped on hide, reload and commit
 - note: Task 5 put `#[cfg_attr(not(test), allow(dead_code))]` on `VolumeControl::CallSounds` and `CallMic`; remove both once the panel shows them. Until then the Settings page's interim master slider runs over 0..=`SLIDER_MAX` through `set_volume(Sounds, …)`
-- [ ] remove the Settings page's master slider, `MASTER_VOLUME_LABEL` and the old `GAIN_TOOLTIP`; add the three labels and tooltips as constants and add every new fixed text (labels, tooltips, a "350%" sample) to the font-coverage table
-- [ ] under `#[cfg(test)]`, record the sliders' rects and enabled states, the header, block and note rects, and the readout texts
-- [ ] headless tests driving the rendered sliders with pointer and keyboard events (file values master 0.8, `sound_gain` 0.7, `mic_gain` 1.3):
+- [x] remove the Settings page's master slider, `MASTER_VOLUME_LABEL` and the old `GAIN_TOOLTIP`; add the three labels and tooltips as constants and add every new fixed text (labels, tooltips, a "350%" sample) to the font-coverage table
+- [x] under `#[cfg(test)]`, record the sliders' rects and enabled states, the header, block and note rects, and the readout texts
+- [x] headless tests driving the rendered sliders with pointer and keyboard events (file values master 0.8, `sound_gain` 0.7, `mic_gain` 1.3):
   - each slider makes exactly its edit on release and none during the drag frames
   - ArrowLeft on a focused slider makes one edit to 79%
   - a press and release on the handle without movement makes no edit
@@ -187,12 +187,12 @@ Design decisions:
   - with `master_gain = 3.5` the readout shows "350%", and focus, a press and release at the handle and an edit of `sound_gain` all leave the master untouched (no `SetMasterGain` edit)
   - the call sliders save with the mic off, and with the device absent while the checkbox is disabled
   - the volume labels fit `VOLUME_LABEL_WIDTH` and "400%" fits `PERCENT_WIDTH` with the default fonts
-- [ ] layout tests at `MIN_SIZE`, once without and once with the missing-device block and the post-install note:
+- [x] layout tests at `MIN_SIZE`, once without and once with the missing-device block and the post-install note:
   - all three sliders lie inside the window, with no horizontal overflow
   - they do not intersect the header, block or note rects
   - their rects are unchanged after a mouse-wheel scroll over the list
-- [ ] keep the `DEFAULT_SIZE` built-in label test passing
-- [ ] run `cargo test --workspace`; it must pass before Task 8
+- [x] keep the `DEFAULT_SIZE` built-in label test passing
+- [x] run `cargo test --workspace`; it must pass before Task 8
 
 ### Task 8: Verify acceptance criteria
 

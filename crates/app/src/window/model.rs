@@ -59,12 +59,8 @@ pub enum VolumeControl {
     /// "Sounds": the top-level `master_gain`, every path's sounds.
     Sounds,
     /// "Sounds in call": `[mic] sound_gain`.
-    // Only the volume panel (coming next) shows it.
-    #[cfg_attr(not(test), allow(dead_code))]
     CallSounds,
     /// "My mic in call": `[mic] mic_gain`.
-    // Only the volume panel (coming next) shows it.
-    #[cfg_attr(not(test), allow(dead_code))]
     CallMic,
 }
 
