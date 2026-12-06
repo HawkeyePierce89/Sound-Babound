@@ -129,6 +129,19 @@ impl PresenceTracker {
         self.last_done = None;
     }
 
+    /// Starts a fresh epoch for the same target (the driver install, once
+    /// the audio server was replaced): a new generation, so an answer in
+    /// flight is dropped, the presence unknown until the next answer, and a
+    /// lookup due at once (once nothing is in flight).
+    // Called by the shell for the driver flow's `Effect::FreshPresence`,
+    // which Task 5 wires.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn fresh_epoch(&mut self) {
+        self.generation += 1;
+        self.state = Presence::Unknown;
+        self.last_done = None;
+    }
+
     /// Looks the device up every [`PRESENCE_FAST_INTERVAL`] while `fast`
     /// holds, every [`PRESENCE_INTERVAL`] otherwise.
     pub fn set_fast(&mut self, fast: bool) {
@@ -426,6 +439,37 @@ mod tests {
             later
         ));
         assert_eq!(tracker.state(), Presence::Present);
+    }
+
+    #[test]
+    fn a_fresh_epoch_drops_a_late_answer() {
+        let now = Instant::now();
+        let mut tracker = PresenceTracker::new(true);
+        tracker.set_target(target("Sound-Babound Mic"));
+        let first = tracker.poll(now).unwrap();
+        assert!(answer(&mut tracker, &first, Ok(None), now));
+        assert_eq!(tracker.state(), Presence::Absent);
+
+        let later = now + PRESENCE_INTERVAL;
+        let old = tracker.poll(later).unwrap();
+        tracker.fresh_epoch();
+        assert_eq!(tracker.state(), Presence::Unknown);
+        // The old lookup is still in flight: nothing new until it ends.
+        assert_eq!(tracker.poll(later), None);
+        assert!(!answer(&mut tracker, &old, Ok(Some("x".into())), later));
+        assert_eq!(tracker.state(), Presence::Unknown);
+        // The fresh lookup, for the same target, is due at once.
+        assert_eq!(tracker.next_due(later), Some(later));
+        let fresh = tracker.poll(later).unwrap();
+        assert_eq!(fresh.target, target("Sound-Babound Mic"));
+        assert!(fresh.generation > old.generation);
+        assert!(answer(&mut tracker, &fresh, Ok(Some("x".into())), later));
+        assert_eq!(tracker.state(), Presence::Present);
+
+        // With nothing in flight, the next lookup is due at once too.
+        tracker.fresh_epoch();
+        assert_eq!(tracker.state(), Presence::Unknown);
+        assert_eq!(tracker.next_due(later), Some(later));
     }
 
     #[test]

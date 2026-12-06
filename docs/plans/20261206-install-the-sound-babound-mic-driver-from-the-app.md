@@ -380,13 +380,13 @@ The Windows install's behaviour and its tests do not change.
   - `crates/app/src/install/mod.rs`
   - `crates/app/src/presence.rs`
 
-- [ ] `intent.rs`: `IntentTracker` holds the intent (attempt and target), the committed config, the attempt's target while it is tracked, and the attempt the note was armed for. It has:
+- [x] `intent.rs`: `IntentTracker` holds the intent (attempt and target), the committed config, the attempt's target while it is tracked, and the attempt the note was armed for. It has:
   - `started`;
   - `config_changed`, which returns whether tracking was lost and whether the committed target moved;
   - `take_enable(attempt)`, `arm_note_once(attempt)`, `untracked(attempt)` and `drop_intent`.
 
   `InstallFlow` uses it, and its existing tests pass unchanged.
-- [ ] Shared types:
+- [x] Shared types:
   - `InstallState` gains `Authorizing`, `ConfirmingRestart { until }`, `DetectingDriver { until }` and `DriverNotConfirmed(Unconfirmed::{RestartFailed, ReplacementUnconfirmed, DeviceNotDetected})`.
   - `OfferNote` gains `Denied`, `Unknown(String)`, `NotCommitted(String)`, `NoPrivileges` and `NothingInPlace`.
   - `Effect` gains `FreshPresence`.
@@ -400,7 +400,7 @@ The Windows install's behaviour and its tests do not change.
         ServerReplaced, Finished}
     ```
 
-- [ ] `DriverFlow` (pure, fake clock):
+- [x] `DriverFlow` (pure, fake clock):
   - **`start`:** `start(target, enabled, presence, payload_available) -> Option<Effect::Run>`.
     - It refuses, with nothing changed, unless the target is not explicit, the presence is `Absent`, the payload is available and no attempt runs.
     - Otherwise the state becomes `Authorizing`.
@@ -426,8 +426,8 @@ The Windows install's behaviour and its tests do not change.
     - `attempt_running` is true while the runner has not finished, and while confirming or detecting.
   - **Config changes:** Windows' withdrawal and tracking rules apply through `IntentTracker`. An untracked result goes to the plain offer.
   - **Commit-state guard:** a failure before the commit stays a failure, whatever the presence says.
-- [ ] `PresenceTracker::fresh_epoch(now)`: a new generation (answers in flight are dropped), the presence `Unknown`, and a lookup due at once.
-- [ ] Tests:
+- [x] `PresenceTracker::fresh_epoch()`: a new generation (answers in flight are dropped), the presence `Unknown`, and a lookup due at once. (It takes no `now`: nothing in it needs the clock.)
+- [x] Tests:
   - every `DriverFlow` transition above;
   - a second click while one runs;
   - a presence answer from before the epoch, and one in flight across it, being discarded;
@@ -439,7 +439,7 @@ The Windows install's behaviour and its tests do not change.
   - `NoPrivileges` giving its note, with no note armed;
   - `Committed { cleanup: LeftOver }` arming the note and confirming the restart and the device exactly as `Done` does, through to `Installed` and `EnableMic`;
   - `fresh_epoch` dropping a late answer.
-- [ ] Run the gates.
+- [x] Run the gates.
 
 ### Task 4: The driver's block, texts, note and headless view
 
@@ -513,7 +513,7 @@ The Windows install's behaviour and its tests do not change.
     - it re-checks the committed target, the presence and the payload;
     - it then runs `run_attempt` with `platform::driver_backend()`. That is `None` everywhere until Task 7, which fails the attempt just as a missing `installer_os()` does.
   - Effects:
-    - `FreshPresence` calls `presence.fresh_epoch(now)` and reports the change;
+    - `FreshPresence` calls `presence.fresh_epoch()` and reports the change;
     - `EnableMic` reuses `enable_mic_after_install` and tells the flow that asked;
     - `ArmNote` arms the `NoteStore`.
   - `tick`, `next_due` and `fast_presence` combine both flows.

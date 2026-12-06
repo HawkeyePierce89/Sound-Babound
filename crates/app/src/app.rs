@@ -548,7 +548,8 @@ impl Shell {
         for effect in effects {
             match effect {
                 // Only the install button starts a runner.
-                Effect::Run(_) => {}
+                // The VB-CABLE flow never asks for a fresh epoch.
+                Effect::Run(_) | Effect::FreshPresence => {}
                 Effect::EnableMic => self.enable_mic_after_install(),
                 Effect::ArmNote => {
                     if let Err(err) = self.note.arm() {

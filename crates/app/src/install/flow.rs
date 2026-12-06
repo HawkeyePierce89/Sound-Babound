@@ -43,7 +43,8 @@
 
 use std::time::{Duration, Instant};
 
-use super::runner::{CLEANUP_ATTEMPT, InstallEvent, Step};
+use super::intent::IntentTracker;
+use super::runner::{InstallEvent, Step};
 use crate::config::DeviceTarget;
 use crate::presence::Presence;
 
@@ -69,6 +70,42 @@ pub enum OfferNote {
     /// Another install runs (here or in another session), or an earlier
     /// attempt's setup still runs.
     AlreadyRunning,
+    /// macOS: the administrator authorization was denied.
+    // Constructed by the driver flow, which Task 5 wires into the shell.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Denied,
+    /// macOS: the installer's result is unknown (whether the driver files
+    /// were copied is not known), with a one-line diagnostic.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Unknown(String),
+    /// macOS: the transaction stopped before the commit at this step; an
+    /// installed driver was left as it was.
+    #[cfg_attr(not(test), allow(dead_code))]
+    NotCommitted(String),
+    /// macOS: the transaction did not get administrator rights; nothing was
+    /// installed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    NoPrivileges,
+    /// macOS: a reinstall's rollback failed, and no driver is in place.
+    #[cfg_attr(not(test), allow(dead_code))]
+    NothingInPlace,
+}
+
+/// Which step after a committed driver install could not be confirmed
+/// (macOS).
+// Constructed by the driver flow, which Task 5 wires into the shell.
+#[cfg_attr(not(test), allow(dead_code))]
+// `ReplacementUnconfirmed` is the plan's name, matching its block text.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unconfirmed {
+    /// Both restart commands of the audio server failed.
+    RestartFailed,
+    /// The audio server's replacement was not seen in time (or its pid was
+    /// not known).
+    ReplacementUnconfirmed,
+    /// The server was replaced, but the device did not show up in time.
+    DeviceNotDetected,
 }
 
 /// What the missing-device block shows of the install.
@@ -96,6 +133,24 @@ pub enum InstallState {
     Installed { enable: Option<Result<(), String>> },
     /// The setup exited with 0 but the device did not show up in time.
     RestartNeeded,
+    /// macOS: the authorization prompt is up, or the privileged
+    /// transaction runs.
+    // The variants below are constructed by the driver flow, which Task 5
+    // wires into the shell.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Authorizing,
+    /// macOS: the driver was committed; waiting until `until` for the audio
+    /// server's replacement.
+    #[cfg_attr(not(test), allow(dead_code))]
+    ConfirmingRestart { until: Instant },
+    /// macOS: the audio server was replaced; waiting until `until` for the
+    /// device.
+    #[cfg_attr(not(test), allow(dead_code))]
+    DetectingDriver { until: Instant },
+    /// macOS: the driver files were copied, but this step was not
+    /// confirmed; a restart of the Mac is advised.
+    #[cfg_attr(not(test), allow(dead_code))]
+    DriverNotConfirmed(Unconfirmed),
 }
 
 /// What the window shows of the install.
@@ -129,12 +184,12 @@ pub enum Effect {
     EnableMic,
     /// Persist the post-install note as pending.
     ArmNote,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Intent {
-    attempt: u64,
-    target: DeviceTarget,
+    /// Start a fresh presence epoch: answers in flight are dropped, the
+    /// presence is unknown and a lookup is due at once (the driver flow,
+    /// once the audio server was replaced).
+    // Constructed by the driver flow, which Task 5 wires into the shell.
+    #[cfg_attr(not(test), allow(dead_code))]
+    FreshPresence,
 }
 
 /// The install flow. One per process, owned by the shell, so hiding the
@@ -146,15 +201,8 @@ pub struct InstallFlow {
     attempt: u64,
     /// Whether the last attempt's runner has not sent its final step yet.
     runner_running: bool,
-    intent: Option<Intent>,
-    /// The target the last attempt was started for, while its result is
-    /// tracked: `None` once the committed target moved away from it.
-    attempt_target: Option<DeviceTarget>,
-    /// The attempt the post-install note was armed for, so it is armed at
-    /// most once per attempt.
-    note_armed: Option<u64>,
-    /// The committed `[mic]` target and `enabled`, as last told.
-    config: Option<(DeviceTarget, bool)>,
+    /// The intent, the tracking and the note-once logic.
+    intent: IntentTracker,
     presence: Presence,
 }
 
@@ -172,10 +220,7 @@ impl InstallFlow {
             },
             attempt: 0,
             runner_running: false,
-            intent: None,
-            attempt_target: None,
-            note_armed: None,
-            config: None,
+            intent: IntentTracker::new(),
             presence: Presence::Unknown,
         }
     }
@@ -224,12 +269,7 @@ impl InstallFlow {
         self.attempt += 1;
         self.runner_running = true;
         self.state = InstallState::Preparing;
-        self.intent = Some(Intent {
-            attempt: self.attempt,
-            target: target.clone(),
-        });
-        self.attempt_target = Some(target.clone());
-        self.config = Some((target, mic_enabled));
+        self.intent.started(self.attempt, target, mic_enabled);
         Some(Effect::Run(self.attempt))
     }
 
@@ -361,16 +401,8 @@ impl InstallFlow {
     /// and clears a shown exit code, failure or busy note: the block shown
     /// from then on is another device's.
     pub fn config_changed(&mut self, target: DeviceTarget, enabled: bool) {
-        let was_enabled = self.config.as_ref().is_some_and(|(_, on)| *on);
-        let target_moved = self.intent.as_ref().is_some_and(|i| i.target != target);
-        if target_moved || (was_enabled && !enabled) {
-            self.intent = None;
-        }
-        let committed_moved = self.config.as_ref().is_some_and(|(t, _)| *t != target);
-        let tracking_lost = self.attempt_target.as_ref().is_some_and(|t| *t != target);
-        if tracking_lost {
-            self.attempt_target = None;
-        }
+        let change = self.intent.config_changed(target, enabled);
+        let (tracking_lost, committed_moved) = (change.tracking_lost, change.committed_moved);
         let reset = match &self.state {
             InstallState::WaitingForDevice { .. }
             | InstallState::Exited { .. }
@@ -385,7 +417,6 @@ impl InstallFlow {
                 note: OfferNote::None,
             };
         }
-        self.config = Some((target, enabled));
     }
 
     /// The result of the [`Effect::EnableMic`] edit, shown apart from the
@@ -399,24 +430,19 @@ impl InstallFlow {
     /// Whether the last attempt's result is no longer tracked: an attempt
     /// started, then the committed target moved away from its target.
     fn untracked(&self) -> bool {
-        self.attempt != CLEANUP_ATTEMPT && self.attempt_target.is_none()
+        self.intent.untracked(self.attempt)
     }
 
     fn offer(&mut self, note: OfferNote) {
         self.state = InstallState::Offer { note };
-        self.intent = None;
+        self.intent.drop_intent();
     }
 
     /// [`Effect::ArmNote`] for the tracked attempt, once per attempt.
     fn arm_note(&mut self) -> Option<Effect> {
-        if self.untracked()
-            || self.attempt == CLEANUP_ATTEMPT
-            || self.note_armed == Some(self.attempt)
-        {
-            return None;
-        }
-        self.note_armed = Some(self.attempt);
-        Some(Effect::ArmNote)
+        self.intent
+            .arm_note_once(self.attempt)
+            .then_some(Effect::ArmNote)
     }
 
     /// The installed device is there: turn the mic on if the intent still
@@ -425,12 +451,7 @@ impl InstallFlow {
     fn found(&mut self) -> Vec<Effect> {
         self.state = InstallState::Installed { enable: None };
         let mut effects = Vec::new();
-        if let Some(intent) = self.intent.take()
-            && intent.attempt == self.attempt
-            && let Some((target, enabled)) = &self.config
-            && *target == intent.target
-            && !enabled
-        {
+        if self.intent.take_enable(self.attempt) {
             effects.push(Effect::EnableMic);
         }
         effects.extend(self.arm_note());

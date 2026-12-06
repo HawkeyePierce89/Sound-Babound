@@ -152,6 +152,19 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
         InstallState::SetupSlow => vec![line(SETUP_SLOW)],
         InstallState::WaitingForDevice { .. } => vec![line(FINISHING)],
         InstallState::RestartNeeded => vec![line(RESTART_NEEDED)],
+        // The driver's states and notes get their lines in Task 4.
+        InstallState::Offer {
+            note:
+                OfferNote::Denied
+                | OfferNote::Unknown(_)
+                | OfferNote::NotCommitted(_)
+                | OfferNote::NoPrivileges
+                | OfferNote::NothingInPlace,
+        }
+        | InstallState::Authorizing
+        | InstallState::ConfirmingRestart { .. }
+        | InstallState::DetectingDriver { .. }
+        | InstallState::DriverNotConfirmed(_) => Vec::new(),
     };
     InstallLines {
         lines,
@@ -200,8 +213,13 @@ pub fn activity(state: &InstallState) -> InstallActivity {
         | InstallState::Installing { .. }
         | InstallState::SetupSlow
         | InstallState::WaitingForDevice { .. }
-        | InstallState::Exited { .. } => InstallActivity::Running,
-        InstallState::RestartNeeded => InstallActivity::RestartNeeded,
+        | InstallState::Exited { .. }
+        | InstallState::Authorizing
+        | InstallState::ConfirmingRestart { .. }
+        | InstallState::DetectingDriver { .. } => InstallActivity::Running,
+        InstallState::RestartNeeded | InstallState::DriverNotConfirmed(_) => {
+            InstallActivity::RestartNeeded
+        }
     }
 }
 
