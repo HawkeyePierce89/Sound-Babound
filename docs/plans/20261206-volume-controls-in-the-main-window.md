@@ -206,12 +206,12 @@ Design decisions:
 
 ### Task 9: Update documentation
 
-- [ ] README.md:
+- [x] README.md:
   - the main window section describes the three controls, where they are and their tooltips' meaning, and Play following Sounds
   - remove "at full volume (the master volume does not apply)" and the Settings-page master volume note
   - the `play` section documents that it applies `master_gain` and the `--master-gain`/`--gain` flags
   - the configuration example and defaults become `master_gain = 0.5`
-- [ ] CLAUDE.md:
+- [x] CLAUDE.md:
   - `config.rs`: `DEFAULT_MASTER_GAIN`, the template
   - `config_edit.rs`: the new variants, clamping, numeric equality
   - `window/model.rs`: `VolumeControl`, `set_volume`, the no-op rule, `sound_gain`
