@@ -196,13 +196,13 @@ Design decisions:
 
 ### Task 8: Verify acceptance criteria
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets` with zero warnings
-- [ ] `cargo test --workspace`
-- [ ] `cargo check --workspace --target x86_64-pc-windows-msvc`
-- [ ] `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
-- [ ] the mic driver's loom and no-panic checks from `CLAUDE.md` (unchanged crate; they must stay clean)
-- [ ] check that every requirement has a test (edits, controller retry and carry-over, audition, play, defaults, view, layout)
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy --workspace --all-targets` with zero warnings
+- [x] `cargo test --workspace`
+- [x] `cargo check --workspace --target x86_64-pc-windows-msvc`
+- [x] `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+- [x] the mic driver's loom and no-panic checks from `CLAUDE.md` (unchanged crate; they must stay clean)
+- [x] check that every requirement has a test (edits, controller retry and carry-over, audition, play, defaults, view, layout)
 
 ### Task 9: Update documentation
 
