@@ -999,3 +999,99 @@ mod protocol_tests {
         assert_eq!(TxStep::parse("Copy"), None);
     }
 }
+
+/// The root transaction (`crates/app/macos/driver-install.sh`) and
+/// `scripts/driver-common.sh`, the manual scripts' shared file, agree on
+/// every constant they share. Text only, so it runs on every OS.
+#[cfg(test)]
+mod shared_constants_tests {
+    use super::DRIVER_BUNDLE;
+    use crate::install::manifest::{HEADER, MAX_ENTRIES, MAX_FILE_BYTES};
+
+    const TRANSACTION: &str = include_str!("../../macos/driver-install.sh");
+    const COMMON: &str = include_str!("../../../../scripts/driver-common.sh");
+
+    /// The value of the one top-level `NAME=value` line of `text`, quotes
+    /// removed.
+    fn value(text: &str, name: &str) -> String {
+        let prefix = format!("{name}=");
+        let values: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix.as_str()))
+            .collect();
+        assert_eq!(values.len(), 1, "{name} is defined once: {values:?}");
+        let raw = values[0];
+        for quote in ['"', '\''] {
+            if let Some(inner) = raw.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)) {
+                return inner.to_owned();
+            }
+        }
+        raw.to_owned()
+    }
+
+    #[test]
+    fn the_transaction_and_driver_common_share_their_constants() {
+        for name in [
+            "HAL_PLUGIN_DIR",
+            "DRIVER_BUNDLE",
+            "DRIVER_EXECUTABLE",
+            "COREAUDIOD_SERVICE",
+            "PRIVATE_DIR",
+            "DRIVER_INSTALL_GUARD_PREFIX",
+            "DIR_MODE",
+            "FILE_MODE",
+            "EXEC_MODE",
+            "KILLALL_FIRST_MAJOR",
+            "KILLALL_FIRST_MINOR",
+            "MANIFEST_HEADER",
+            "MANIFEST_MAX_ENTRIES",
+            "MANIFEST_MAX_FILE_BYTES",
+        ] {
+            assert_eq!(value(TRANSACTION, name), value(COMMON, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_shared_constants_have_the_designed_values() {
+        let get = |name| value(TRANSACTION, name);
+        assert_eq!(get("HAL_PLUGIN_DIR"), "/Library/Audio/Plug-Ins/HAL");
+        assert_eq!(get("DRIVER_BUNDLE"), DRIVER_BUNDLE);
+        assert_eq!(get("DRIVER_EXECUTABLE"), "SoundBaboundMic");
+        assert_eq!(
+            get("COREAUDIOD_SERVICE"),
+            "system/com.apple.audio.coreaudiod"
+        );
+        assert_eq!(
+            get("PRIVATE_DIR"),
+            "/Library/Application Support/Sound-Babound"
+        );
+        assert_eq!(get("DRIVER_INSTALL_GUARD_PREFIX"), "driver-install.");
+        assert_eq!(get("DIR_MODE"), "755");
+        assert_eq!(get("FILE_MODE"), "644");
+        assert_eq!(get("EXEC_MODE"), "755");
+        assert_eq!(
+            (get("KILLALL_FIRST_MAJOR"), get("KILLALL_FIRST_MINOR")),
+            ("14".into(), "4".into())
+        );
+        assert_eq!(get("MANIFEST_HEADER"), HEADER);
+        assert_eq!(get("MANIFEST_MAX_ENTRIES"), MAX_ENTRIES.to_string());
+        assert_eq!(get("MANIFEST_MAX_FILE_BYTES"), MAX_FILE_BYTES.to_string());
+    }
+
+    #[test]
+    fn both_name_the_lock_and_apply_the_14_4_rule_through_the_constants() {
+        assert!(TRANSACTION.contains("GUARD=$PRIVATE/$DRIVER_INSTALL_GUARD_PREFIX$BOOT.lock"));
+        assert!(COMMON.contains("lock=\"$private/$DRIVER_INSTALL_GUARD_PREFIX$boot.lock\""));
+        assert!(TRANSACTION.contains("PRIVATE=$ROOT$PRIVATE_DIR"));
+        assert!(COMMON.contains("local private=\"$GUARD_ROOT$PRIVATE_DIR\""));
+        assert!(TRANSACTION.contains("[ \"$major\" -gt \"$KILLALL_FIRST_MAJOR\" ]"));
+        assert!(TRANSACTION.contains("[ \"$minor\" -ge \"$KILLALL_FIRST_MINOR\" ]"));
+        // killall first from 14.4, launchctl first before, in both.
+        assert!(TRANSACTION.contains(
+            "if [ \"$killall_first\" = yes ]; then\n    \"$KILLALL\" coreaudiod >/dev/null 2>&1 ||\n        \"$LAUNCHCTL\" kickstart -k \"$COREAUDIOD_SERVICE\""
+        ));
+        assert!(COMMON.contains(
+            "if macos_at_least \"$KILLALL_FIRST_MAJOR\" \"$KILLALL_FIRST_MINOR\"; then\n        killall coreaudiod || launchctl kickstart -k \"$COREAUDIOD_SERVICE\""
+        ));
+    }
+}

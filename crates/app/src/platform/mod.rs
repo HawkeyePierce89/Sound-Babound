@@ -9,6 +9,8 @@ use crate::install::driver::{DriverPayload, Unavailable};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_driver;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

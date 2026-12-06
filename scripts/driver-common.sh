@@ -14,6 +14,20 @@ PLUGIN_TYPE_UUID="443ABAB8-E7B3-491A-B985-BEB9187030DB"
 LIST_TOOL="sound-babound-mic-list"
 HAL_PLUGIN_DIR="/Library/Audio/Plug-Ins/HAL"
 COREAUDIOD_SERVICE="system/com.apple.audio.coreaudiod"
+# The root-private directory of the install guard and the driver install's
+# staging, and the guard's lock name prefix (the lock is
+# "$PRIVATE_DIR/$DRIVER_INSTALL_GUARD_PREFIX<boot session>.lock"). The app's
+# root transaction (crates/app/macos/driver-install.sh) uses the same ones.
+PRIVATE_DIR="/Library/Application Support/Sound-Babound"
+DRIVER_INSTALL_GUARD_PREFIX="driver-install."
+# The installed driver's modes: directories, files and the executable.
+DIR_MODE=755
+FILE_MODE=644
+EXEC_MODE=755
+# From this macOS version on, `killall coreaudiod` comes before `launchctl
+# kickstart` (see restart_audio_server).
+KILLALL_FIRST_MAJOR=14
+KILLALL_FIRST_MINOR=4
 # How long install and uninstall wait, from the restart request, for a new
 # audio server and the device list to change, in s.
 DEVICE_WAIT_SECONDS=30
@@ -81,7 +95,7 @@ process_alive() {
 # fail.
 restart_audio_server() {
     echo "Restarting the audio server (coreaudiod)…"
-    if macos_at_least 14 4; then
+    if macos_at_least "$KILLALL_FIRST_MAJOR" "$KILLALL_FIRST_MINOR"; then
         killall coreaudiod || launchctl kickstart -k "$COREAUDIOD_SERVICE" || return 1
     else
         launchctl kickstart -k "$COREAUDIOD_SERVICE" || killall coreaudiod || return 1
@@ -190,6 +204,80 @@ restart_and_confirm() {
         (($(now_seconds) < deadline)) || return "$RESTART_UID_UNCONFIRMED"
         sleep 1
     done
+}
+
+# Where take_install_guard works and whom it expects to own the directories:
+# the real root directory and root:wheel. Set here, so the environment of a
+# sudo run cannot move them; tests set them after sourcing, to a temp root and
+# their own uid and the temp root's group.
+GUARD_ROOT=""
+GUARD_UID=0
+GUARD_GID=0
+# The lock take_install_guard holds, empty while it holds none.
+INSTALL_GUARD_LOCK=""
+
+# Succeeds when <dir> and every ancestor up to GUARD_ROOT (or "/") are real
+# directories (not links) owned by GUARD_UID and not writable by group or
+# other: the root transaction's rule.
+guard_chain_ok() {
+    local dir="$1" stop="${GUARD_ROOT:-/}" info
+    while :; do
+        info="$(stat -f '%HT|%u|%03Lp' "$dir" 2>/dev/null)" || return 1
+        [[ "$info" == "Directory|$GUARD_UID|"* ]] || return 1
+        [[ "${info##*|}" != ?[2367]? && "${info##*|}" != ??[2367] ]] || return 1
+        [[ "$dir" != "$stop" ]] || return 0
+        [[ "$dir" != / ]] || return 1
+        dir="${dir%/*}"
+        [[ -n "$dir" ]] || dir=/
+    done
+}
+
+# Takes the machine-wide driver install guard, the one the app's root
+# transaction takes: creates PRIVATE_DIR (mode 700, root:wheel) when absent,
+# never narrows or adopts an existing one, checks it is exactly root:wheel
+# 700 and that it and its ancestors pass guard_chain_ok, then takes shlock on
+# "$PRIVATE_DIR/$DRIVER_INSTALL_GUARD_PREFIX<boot session>.lock" (never
+# waited on), released on exit while the lock still holds our pid. Returns 1
+# for an unsafe directory or an unreadable boot session, 2 when another
+# install holds the guard.
+take_install_guard() {
+    local private="$GUARD_ROOT$PRIVATE_DIR" boot info lock
+    local hex='[0-9A-Fa-f]'
+    guard_chain_ok "${private%/*}" || {
+        echo "$(basename "$0"): ${private%/*} or one of its parents is not a root-owned directory closed to others" >&2
+        return 1
+    }
+    if [[ ! -e "$private" && ! -L "$private" ]]; then
+        mkdir -m 700 "$private" && chown "$GUARD_UID:$GUARD_GID" "$private" || return 1
+    fi
+    info="$(stat -f '%HT|%u|%g|%Mp%03Lp' "$private" 2>/dev/null)" || return 1
+    if [[ "$info" != "Directory|$GUARD_UID|$GUARD_GID|0700" ]] || ! guard_chain_ok "$private"; then
+        echo "$(basename "$0"): $private is not a root:wheel directory with mode 700" >&2
+        return 1
+    fi
+    boot="$(sysctl -n kern.bootsessionuuid 2>/dev/null)" || return 1
+    if [[ ! "$boot" =~ ^$hex{8}-$hex{4}-$hex{4}-$hex{4}-$hex{12}$ ]]; then
+        echo "$(basename "$0"): unreadable boot session: $boot" >&2
+        return 1
+    fi
+    lock="$private/$DRIVER_INSTALL_GUARD_PREFIX$boot.lock"
+    # Within one boot, shlock itself reclaims a lock whose pid is dead (once
+    # the lock is more than a second old).
+    shlock -p "$$" -f "$lock" >/dev/null 2>&1 || return 2
+    INSTALL_GUARD_LOCK="$lock"
+    trap release_install_guard EXIT
+}
+
+# Releases the guard take_install_guard took, but only while the lock still
+# holds our pid.
+release_install_guard() {
+    local held=""
+    [[ -n "$INSTALL_GUARD_LOCK" ]] || return 0
+    { read -r held <"$INSTALL_GUARD_LOCK" || [[ -n "$held" ]]; } 2>/dev/null
+    if [[ "$held" == "$$" ]]; then
+        rm -f "$INSTALL_GUARD_LOCK"
+    fi
+    INSTALL_GUARD_LOCK=""
 }
 
 # Prints the directory holding <name> (a file or a directory): <given> (a

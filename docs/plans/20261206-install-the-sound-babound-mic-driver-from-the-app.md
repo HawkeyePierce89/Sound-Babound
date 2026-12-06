@@ -158,7 +158,7 @@ The Windows install's behaviour and its tests do not change.
   - A live holder gives `busy`. shlock's exit status does not separate contention from other failures. Since the directory was just checked as root-private, every shlock failure is reported as `busy`.
   - The guard is released by an EXIT trap, and only while the lock still holds our pid.
 - **Stale locks:**
-  - Within one boot, shlock itself reclaims a lock whose pid is dead.
+  - Within one boot, shlock itself reclaims a lock whose pid is dead, once the lock is more than a second old (macOS shlock counts a lock changed within the last second as possibly fresh, so a reclaim within that second reports `busy`).
   - A lock from an earlier boot carries another boot session in its name, so it is never consulted, even if its pid now belongs to a live process. Under the guard, the transaction removes the other boots' lock files.
 - The privileged shell outlives a quitting app, so the guard is held through the replacement, the restart request and the cleanup.
 - Why shlock: it is deprecated in favour of `lockf(1)`, but every release the driver supports ships it. Whether macOS 11 has `lockf(1)` is not established.
@@ -547,7 +547,7 @@ The Windows install's behaviour and its tests do not change.
   - `crates/mic-driver/tests/scripts.rs`
   - `crates/app/src/install/driver.rs` (the shared-constants test)
 
-- [ ] `driver-install.sh` implements the transaction from the design decisions. It is POSIX `sh`, with `set -u`, explicit checks and no `set -e`. In order, it:
+- [x] `driver-install.sh` implements the transaction from the design decisions. It is POSIX `sh`, with `set -u`, explicit checks and no `set -e`. In order, it:
   - sets `PATH`, `IFS`, `umask 077` and `LC_ALL`;
   - reads the profile;
   - prints `SBUID1`, then runs the privilege check (effective uid, root-only probe). A failure gives `not-committed privileges`;
@@ -567,7 +567,7 @@ The Windows install's behaviour and its tests do not change.
   - prints exactly one `SBTX1` result line.
 
   Every tool is called through its absolute-path variable. No shell is started inside the transaction.
-- [ ] Tests in `macos_driver.rs`:
+- [x] Tests in `macos_driver.rs`:
   - They run the real text with the `test` profile in a `TempDir`, with stubs for `chown`, `killall`, `launchctl`, `pgrep`, `sw_vers` and `sysctl` (a fixed boot session).
   - Real `shlock`, `shasum`, `xattr`, `find`, `head`, `mv` and ad hoc `codesign` run on a fixture bundle signed in the test.
   - The results go through the shared `parse_outcome`.
@@ -610,12 +610,12 @@ The Windows install's behaviour and its tests do not change.
     - no quarantine when the source has none;
     - modes 755, 644 and 755 (the executable).
   - **Path:** a source path with spaces, quotes, `$`, backticks, a newline and a leading dash.
-- [ ] Manual scripts:
+- [x] Manual scripts:
   - Install and uninstall call `take_install_guard`. It creates and checks `PRIVATE_DIR` with the same rule, then takes shlock on the same per-boot path, released on exit.
   - Install uses the mode constants.
   - `tests/scripts.rs` covers the guard with a fake `shlock` and `sysctl` in a temp root: taken, busy, released, and the same lock path as the transaction's.
-- [ ] Shared-constants test (every OS, text only): the transaction's `NAME=value` lines and `driver-common.sh` agree on the HAL folder, the bundle, the executable, the service, the private directory, the guard's name prefix, the modes and the 14.4 rule.
-- [ ] Run the gates, including `sh -n crates/app/macos/driver-install.sh`.
+- [x] Shared-constants test (every OS, text only): the transaction's `NAME=value` lines and `driver-common.sh` agree on the HAL folder, the bundle, the executable, the service, the private directory, the guard's name prefix, the modes and the 14.4 rule.
+- [x] Run the gates, including `sh -n crates/app/macos/driver-install.sh`.
 
 ### Task 7: The elevation wrapper and the macOS backend
 

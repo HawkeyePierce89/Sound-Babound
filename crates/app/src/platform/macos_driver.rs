@@ -1,0 +1,1152 @@
+//! The macOS side of the Sound-Babound Mic driver install: the root
+//! transaction (`crates/app/macos/driver-install.sh`), embedded in the
+//! executable.
+//!
+//! The transaction is POSIX `sh`. The elevation wrapper runs it with the
+//! `system` profile; the tests here run the real text with the `test`
+//! profile, unprivileged, in a temp dir, with stubs for `chown`, `killall`,
+//! `launchctl`, `pgrep`, `sw_vers` and `sysctl`, and read its result through
+//! the shared [`crate::install::driver::parse_outcome`].
+
+/// The root transaction's text.
+// The elevation wrapper (Task 7) runs it; until then only the tests do.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const TRANSACTION: &str = include_str!("../../macos/driver-install.sh");
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    use sha2::{Digest, Sha256};
+
+    use super::TRANSACTION;
+    use crate::install::driver::{Outcome, RawOutcome, TxResult, TxStep, Uids, parse_outcome};
+    use crate::install::driver_flow::{Cleanup, RestartRequest};
+    use crate::test_support::TempDir;
+
+    const BOOT: &str = "01234567-89AB-CDEF-0123-456789ABCDEF";
+    const OTHER_BOOT: &str = "FEDCBA98-7654-3210-FEDC-BA9876543210";
+    const BUNDLE: &str = "SoundBaboundMic.driver";
+    const PID: u32 = 4242;
+    const QUARANTINE: &str = "com.apple.quarantine";
+    const QUARANTINE_VALUE: &str = "0081;5f5e1000;Sound-Babound test;";
+
+    /// The bundle's executable and its other file, as the manifest names
+    /// them.
+    const EXECUTABLE: &str = "Contents/MacOS/SoundBaboundMic";
+    const PLIST: &str = "Contents/Info.plist";
+    const RESOURCE: &str = "Contents/Resources/readme.txt";
+
+    fn command_text(program: &str, args: &[&str]) -> String {
+        let output = Command::new(program).args(args).output().unwrap();
+        assert!(output.status.success(), "{program} {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn uid(flag: &str) -> u32 {
+        command_text("/usr/bin/id", &[flag]).parse().unwrap()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn executable(path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+        set_mode(path, 0o755);
+    }
+
+    /// One node of a tree snapshot: its kind, mode and content.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Node {
+        Dir(u32),
+        File(u32, Vec<u8>),
+        Link(PathBuf),
+        Other,
+    }
+
+    /// Every entry below `root` (the root itself as ""), by relative path.
+    fn tree(root: &Path) -> BTreeMap<String, Node> {
+        fn walk(root: &Path, rel: &str, out: &mut BTreeMap<String, Node>) {
+            let path = if rel.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(rel)
+            };
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let mode = meta.mode() & 0o7777;
+            let node = if meta.file_type().is_symlink() {
+                Node::Link(fs::read_link(&path).unwrap())
+            } else if meta.is_dir() {
+                let mut names: Vec<String> = fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                for name in names {
+                    let child = if rel.is_empty() {
+                        name
+                    } else {
+                        format!("{rel}/{name}")
+                    };
+                    walk(root, &child, out);
+                }
+                Node::Dir(mode)
+            } else if meta.is_file() {
+                Node::File(mode, fs::read(&path).unwrap())
+            } else {
+                Node::Other
+            };
+            out.insert(rel.to_owned(), node);
+        }
+        let mut out = BTreeMap::new();
+        if fs::symlink_metadata(root).is_ok() {
+            walk(root, "", &mut out);
+        }
+        out
+    }
+
+    /// The contents of a tree without modes, to compare an installed copy
+    /// with its source.
+    fn contents(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+        tree(root)
+            .into_iter()
+            .map(|(rel, node)| match node {
+                Node::File(_, bytes) => (rel, Some(bytes)),
+                _ => (rel, None),
+            })
+            .collect()
+    }
+
+    /// The v1 manifest of the bundle at `bundle`, as `write_driver_manifest`
+    /// makes it.
+    fn manifest_of(bundle: &Path) -> String {
+        let mut text = String::from("sound-babound-mic-manifest 1\narch arm64\n");
+        let entries = tree(bundle);
+        let mut paths: Vec<&String> = entries.keys().filter(|rel| !rel.is_empty()).collect();
+        paths.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        for rel in paths {
+            match &entries[rel] {
+                Node::Dir(_) => text.push_str(&format!("dir {rel}\n")),
+                Node::File(_, bytes) => {
+                    let sum = sha_hex(bytes);
+                    text.push_str(&format!("file {rel} {} {sum}\n", bytes.len()));
+                }
+                other => panic!("{rel}: {other:?} in a fixture bundle"),
+            }
+        }
+        text
+    }
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Writes a small driver-shaped bundle at `bundle` (a Mach-O executable,
+    /// a plist and a resource) and signs it ad hoc.
+    fn make_bundle(bundle: &Path) {
+        fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(bundle.join("Contents/Resources")).unwrap();
+        fs::write(
+            bundle.join(PLIST),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n<dict>\n\
+             \t<key>CFBundleExecutable</key>\n\t<string>SoundBaboundMic</string>\n\
+             \t<key>CFBundleIdentifier</key>\n\t<string>test.sound-babound.transaction</string>\n\
+             </dict>\n</plist>\n",
+        )
+        .unwrap();
+        fs::copy("/usr/bin/true", bundle.join(EXECUTABLE)).unwrap();
+        fs::write(bundle.join(RESOURCE), "a resource\n").unwrap();
+        sign(bundle);
+    }
+
+    fn sign(bundle: &Path) {
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(bundle)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    }
+
+    fn xattr_set(path: &Path, name: &str, value: &str) {
+        let output = Command::new("/usr/bin/xattr")
+            .args(["-w", name, value])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn xattr_get(path: &Path, name: &str) -> Option<String> {
+        let output = Command::new("/usr/bin/xattr")
+            .args(["-p", name])
+            .arg(path)
+            .output()
+            .unwrap();
+        output.status.success().then(|| {
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        })
+    }
+
+    /// A process that lives until it is dropped, for a held lock.
+    struct Live(Child);
+
+    impl Live {
+        fn new() -> Live {
+            Live(Command::new("/bin/sleep").arg("60").spawn().unwrap())
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The pid of a process that has ended.
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// A run of the transaction.
+    #[derive(Debug)]
+    struct Run {
+        outcome: Outcome,
+        uids: Option<Uids>,
+        elapsed: Duration,
+    }
+
+    impl Run {
+        fn result(&self) -> TxResult {
+            match &self.outcome {
+                Outcome::Transaction(result) => result.clone(),
+                other => panic!("expected a transaction result, got {other:?}"),
+            }
+        }
+    }
+
+    fn committed(replaced: bool, cleanup: Cleanup) -> TxResult {
+        TxResult::Committed {
+            replaced,
+            pid: Some(PID),
+            restart: RestartRequest::Requested,
+            cleanup,
+        }
+    }
+
+    fn not_committed(step: TxStep) -> TxResult {
+        TxResult::NotCommitted(step)
+    }
+
+    /// A temp root laid out like the system (`Library/Application Support`,
+    /// the HAL folder, `private/tmp`), the stubs in `bin`, their call log,
+    /// and a signed source bundle with its manifest.
+    struct Txn {
+        _tmp: TempDir,
+        base: PathBuf,
+        root: PathBuf,
+        bin: PathBuf,
+        log: PathBuf,
+        src: PathBuf,
+        manifest: String,
+    }
+
+    impl Txn {
+        fn new(tag: &str) -> Txn {
+            let tmp = TempDir::new(&format!("txn-{tag}"));
+            let base = fs::canonicalize(tmp.path()).unwrap();
+            let root = base.join("root");
+            for dir in [
+                "",
+                "Library",
+                "Library/Application Support",
+                "Library/Audio",
+                "Library/Audio/Plug-Ins",
+                "Library/Audio/Plug-Ins/HAL",
+                "private",
+                "private/tmp",
+            ] {
+                let path = if dir.is_empty() {
+                    root.clone()
+                } else {
+                    root.join(dir)
+                };
+                fs::create_dir_all(&path).unwrap();
+                set_mode(&path, 0o755);
+            }
+            let bin = base.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let src = base.join("src").join(BUNDLE);
+            make_bundle(&src);
+            let manifest = manifest_of(&src);
+            let txn = Txn {
+                base: base.clone(),
+                root,
+                bin,
+                log: base.join("log"),
+                src,
+                manifest,
+                _tmp: tmp,
+            };
+            let flag = |name: &str| txn.base.join(name).display().to_string();
+            txn.stub(
+                "chown",
+                &format!("[ -e '{}' ] && exit 1\nexit 0", flag("chown.fail")),
+            );
+            for name in ["killall", "launchctl"] {
+                txn.stub(
+                    name,
+                    &format!(
+                        "[ -e '{}' ] && exit 1\nexit 0",
+                        flag(&format!("{name}.fail"))
+                    ),
+                );
+            }
+            txn.stub("pgrep", &format!("echo {PID}"));
+            txn.stub("sw_vers", "echo 15.1");
+            txn.stub("sysctl", &format!("echo {BOOT}"));
+            txn
+        }
+
+        /// Writes the stub `name`: it logs its arguments, then runs `body`.
+        fn stub(&self, name: &str, body: &str) {
+            executable(
+                &self.bin.join(name),
+                &format!(
+                    "#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}\n",
+                    self.log.display()
+                ),
+            );
+        }
+
+        fn fail(&self, tool: &str) {
+            fs::write(self.base.join(format!("{tool}.fail")), "").unwrap();
+        }
+
+        fn log(&self) -> Vec<String> {
+            fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The stubs called, by name, in order.
+        fn calls(&self) -> Vec<String> {
+            self.log()
+                .iter()
+                .map(|line| line.split(' ').next().unwrap().to_owned())
+                .collect()
+        }
+
+        fn private(&self) -> PathBuf {
+            self.root.join("Library/Application Support/Sound-Babound")
+        }
+
+        fn staging(&self) -> PathBuf {
+            self.private().join("driver-staging")
+        }
+
+        fn hal(&self) -> PathBuf {
+            self.root.join("Library/Audio/Plug-Ins/HAL")
+        }
+
+        fn dest(&self) -> PathBuf {
+            self.hal().join(BUNDLE)
+        }
+
+        fn lock(&self, boot: &str) -> PathBuf {
+            self.private().join(format!("driver-install.{boot}.lock"))
+        }
+
+        /// The names in the staging parent (none when it is absent).
+        fn staged(&self) -> Vec<String> {
+            fs::read_dir(self.staging())
+                .map(|dir| {
+                    dir.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        /// Creates the private directory and the staging parent as the
+        /// transaction would.
+        fn make_private(&self) {
+            for dir in [self.private(), self.staging()] {
+                fs::create_dir(&dir).unwrap();
+                set_mode(&dir, 0o700);
+            }
+        }
+
+        /// Installs an older driver at the destination.
+        fn old_bundle(&self) {
+            let contents = self.dest().join("Contents");
+            fs::create_dir_all(&contents).unwrap();
+            fs::write(contents.join("old.txt"), "the old driver\n").unwrap();
+        }
+
+        fn euid(&self) -> String {
+            uid("-u").to_string()
+        }
+
+        fn run(&self) -> Run {
+            self.run_as(&self.euid(), &self.src, &self.manifest)
+        }
+
+        fn run_with_manifest(&self, manifest: &str) -> Run {
+            self.run_as(&self.euid(), &self.src, manifest)
+        }
+
+        fn run_as(&self, euid: &str, src: &Path, manifest: &str) -> Run {
+            self.run_in(&["/bin/sh", "-p"], euid, src, manifest)
+        }
+
+        /// Runs the transaction through `shell` as the wrapper's command
+        /// does: a cleared environment, then `<shell> -c <text> <name>
+        /// test <root> <bin> <euid> <source> <manifest>`.
+        fn run_in(&self, shell: &[&str], euid: &str, src: &Path, manifest: &str) -> Run {
+            let started = Instant::now();
+            let output = Command::new("/usr/bin/env")
+                .args(["-i", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"])
+                .args(shell)
+                .arg("-c")
+                .arg(TRANSACTION)
+                .arg("sound-babound-driver-install")
+                .arg("test")
+                .arg(&self.root)
+                .arg(&self.bin)
+                .arg(euid)
+                .arg(src)
+                .arg(manifest)
+                .output()
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let mut stdout = b"SBOSA1 ok\n".to_vec();
+            stdout.extend_from_slice(&output.stdout);
+            let (outcome, uids) = parse_outcome(&RawOutcome::new(Some(0), &stdout));
+            let lines = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                lines.lines().filter(|l| l.starts_with("SBTX1 ")).count(),
+                1,
+                "exactly one result line: {lines}"
+            );
+            Run {
+                outcome,
+                uids,
+                elapsed,
+            }
+        }
+
+        /// Asserts the source bundle was installed as it is.
+        fn assert_installed(&self) {
+            assert_eq!(contents(&self.dest()), contents(&self.src));
+        }
+
+        /// Asserts that the lock is released: the private directory holds
+        /// no lock file.
+        fn assert_released(&self) {
+            let locks: Vec<String> = fs::read_dir(self.private())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.ends_with(".lock"))
+                .collect();
+            assert!(locks.is_empty(), "{locks:?}");
+        }
+    }
+
+    // ---- Privileges ----------------------------------------------------------
+
+    /// Asserts that a refused privilege check created nothing.
+    fn assert_untouched_by_privileges(txn: &Txn, old: &BTreeMap<String, Node>, run: &Run) {
+        assert_eq!(run.result(), not_committed(TxStep::Privileges));
+        assert!(!txn.private().exists(), "no private dir");
+        assert!(
+            fs::read_dir(txn.root.join("private/tmp"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "the probe is removed"
+        );
+        assert_eq!(&tree(&txn.dest()), old, "the old bundle is unchanged");
+    }
+
+    #[test]
+    fn a_wrong_expected_euid_is_no_privileges_and_creates_nothing() {
+        let txn = Txn::new("wrong-euid");
+        txn.old_bundle();
+        let old = tree(&txn.dest());
+        let other = (uid("-u") + 1).to_string();
+        let run = txn.run_as(&other, &txn.src, &txn.manifest);
+        assert_untouched_by_privileges(&txn, &old, &run);
+    }
+
+    #[test]
+    fn a_failing_root_only_probe_is_no_privileges_and_creates_nothing() {
+        let txn = Txn::new("probe");
+        txn.old_bundle();
+        let old = tree(&txn.dest());
+        txn.fail("chown");
+        let run = txn.run();
+        assert_untouched_by_privileges(&txn, &old, &run);
+        assert_eq!(txn.calls(), ["chown"], "only the probe ran");
+        assert!(txn.log()[0].starts_with("chown 1:1 "), "{:?}", txn.log());
+    }
+
+    #[test]
+    fn an_expected_euid_of_zero_is_refused() {
+        let txn = Txn::new("root-euid");
+        txn.old_bundle();
+        let old = tree(&txn.dest());
+        let run = txn.run_as("0", &txn.src, &txn.manifest);
+        assert_untouched_by_privileges(&txn, &old, &run);
+    }
+
+    #[test]
+    fn a_missing_stub_is_refused() {
+        let txn = Txn::new("stubs");
+        fs::remove_file(txn.bin.join("killall")).unwrap();
+        let run = txn.run();
+        assert_eq!(run.result(), not_committed(TxStep::Privileges));
+        assert!(!txn.private().exists());
+    }
+
+    #[test]
+    fn the_uid_line_carries_the_callers_uids() {
+        let txn = Txn::new("uids");
+        let run = txn.run();
+        assert_eq!(
+            run.uids,
+            Some(Uids {
+                ruid: uid("-ru"),
+                euid: uid("-u"),
+            })
+        );
+        let refused = txn.run_as("0", &txn.src, &txn.manifest);
+        assert_eq!(refused.uids, run.uids, "printed before the check");
+    }
+
+    // ---- Installs -------------------------------------------------------------
+
+    #[test]
+    fn a_first_install_commits_the_source_and_leaves_nothing_behind() {
+        let txn = Txn::new("first");
+        fs::remove_dir(txn.hal()).unwrap();
+        let run = txn.run();
+        assert_eq!(run.result(), committed(false, Cleanup::Done));
+        txn.assert_installed();
+        assert!(txn.staged().is_empty(), "{:?}", txn.staged());
+        txn.assert_released();
+        assert_eq!(mode(&txn.hal()), 0o755, "the HAL folder is created");
+    }
+
+    #[test]
+    fn a_reinstall_replaces_the_old_content() {
+        let txn = Txn::new("reinstall");
+        txn.old_bundle();
+        let run = txn.run();
+        assert_eq!(run.result(), committed(true, Cleanup::Done));
+        txn.assert_installed();
+        assert!(!txn.dest().join("Contents/old.txt").exists());
+        assert!(txn.staged().is_empty(), "{:?}", txn.staged());
+        txn.assert_released();
+    }
+
+    #[test]
+    fn the_transaction_runs_under_dash_zsh_and_bash() {
+        for shell in [
+            &["/bin/dash"][..],
+            &["/bin/zsh", "--emulate", "sh", "-p"][..],
+            &["/bin/bash", "-p"][..],
+        ] {
+            let txn = Txn::new("shells");
+            txn.old_bundle();
+            let run = txn.run_in(shell, &txn.euid(), &txn.src, &txn.manifest);
+            assert_eq!(run.result(), committed(true, Cleanup::Done), "{shell:?}");
+            txn.assert_installed();
+            assert!(txn.staged().is_empty(), "{shell:?}");
+        }
+    }
+
+    // ---- Recovery -------------------------------------------------------------
+
+    #[test]
+    fn abandoned_staging_is_removed() {
+        let txn = Txn::new("abandoned");
+        txn.make_private();
+        let leftover = txn.staging().join("stage-abc123");
+        fs::create_dir_all(leftover.join(BUNDLE).join("Contents")).unwrap();
+        fs::write(leftover.join("junk"), "junk").unwrap();
+        let run = txn.run();
+        assert_eq!(run.result(), committed(false, Cleanup::Done));
+        txn.assert_installed();
+        assert!(txn.staged().is_empty(), "{:?}", txn.staged());
+    }
+
+    #[test]
+    fn an_interrupted_reinstall_is_recovered_into_a_clean_install() {
+        let txn = Txn::new("interrupted");
+        txn.make_private();
+        let old = txn.staging().join("stage-xyz789/old/Contents");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("old.txt"), "the old driver\n").unwrap();
+        let run = txn.run();
+        assert_eq!(run.result(), committed(false, Cleanup::Done));
+        txn.assert_installed();
+        assert!(txn.staged().is_empty(), "{:?}", txn.staged());
+    }
+
+    // ---- Cleanup failure --------------------------------------------------------
+
+    #[test]
+    fn a_failed_cleanup_still_commits_and_the_next_run_removes_the_leftover() {
+        let txn = Txn::new("cleanup");
+        txn.old_bundle();
+        txn.stub(
+            "rm",
+            "case \"$*\" in *driver-staging/stage-*) exit 1 ;; esac\nexec /bin/rm \"$@\"",
+        );
+        let run = txn.run();
+        assert_eq!(run.result(), committed(true, Cleanup::LeftOver));
+        txn.assert_installed();
+        assert_eq!(txn.staged().len(), 1, "{:?}", txn.staged());
+        txn.assert_released();
+
+        fs::remove_file(txn.bin.join("rm")).unwrap();
+        let again = txn.run();
+        assert_eq!(again.result(), committed(true, Cleanup::Done));
+        txn.assert_installed();
+        assert!(txn.staged().is_empty(), "{:?}", txn.staged());
+    }
+
+    // ---- The private directory and the guard ------------------------------------
+
+    #[test]
+    fn the_private_directory_is_created_at_mode_700_owned_by_the_caller() {
+        let txn = Txn::new("private");
+        txn.run();
+        let meta = fs::symlink_metadata(txn.private()).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+        assert_eq!(meta.uid(), uid("-u"));
+        assert_eq!(mode(&txn.staging()), 0o700);
+    }
+
+    #[test]
+    fn a_group_writable_private_directory_is_refused_and_left_as_it_was() {
+        let txn = Txn::new("private-wide");
+        txn.old_bundle();
+        let old = tree(&txn.dest());
+        fs::create_dir(txn.private()).unwrap();
+        set_mode(&txn.private(), 0o770);
+        let run = txn.run();
+        assert_eq!(run.result(), not_committed(TxStep::Ancestors));
+        assert_eq!(mode(&txn.private()), 0o770, "never narrowed");
+        assert!(fs::read_dir(txn.private()).unwrap().next().is_none());
+        assert_eq!(tree(&txn.dest()), old);
+    }
+
+    #[test]
+    fn a_private_directory_that_is_a_link_is_refused_and_left_as_it_was() {
+        let txn = Txn::new("private-link");
+        let elsewhere = txn.base.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        set_mode(&elsewhere, 0o700);
+        symlink(&elsewhere, txn.private()).unwrap();
+        let run = txn.run();
+        assert_eq!(run.result(), not_committed(TxStep::Ancestors));
+        assert_eq!(fs::read_link(txn.private()).unwrap(), elsewhere);
+        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+        assert!(!txn.dest().exists());
+    }
+
+    #[test]
+    fn a_lock_held_by_a_live_pid_is_busy_and_changes_nothing() {
+        let txn = Txn::new("busy");
+        txn.old_bundle();
+        txn.make_private();
+        let holder = Live::new();
+        fs::write(txn.lock(BOOT), format!("{}\n", holder.pid())).unwrap();
+        let old = tree(&txn.dest());
+        let private = tree(&txn.private());
+        let run = txn.run();
+        assert_eq!(run.result(), TxResult::Busy);
+        assert_eq!(tree(&txn.dest()), old);
+        assert_eq!(tree(&txn.private()), private, "the lock is kept");
+    }
+
+    #[test]
+    fn a_lock_with_a_dead_pid_is_reclaimed() {
+        let txn = Txn::new("dead-lock");
+        txn.make_private();
+        fs::write(txn.lock(BOOT), format!("{}\n", dead_pid())).unwrap();
+        // shlock takes a lock changed within the last second as possibly
+        // fresh; a crashed holder's lock is older.
+        std::thread::sleep(Duration::from_millis(2100));
+        let run = txn.run();
+        assert_eq!(run.result(), committed(false, Cleanup::Done));
+        txn.assert_installed();
+        txn.assert_released();
+    }
+
+    #[test]
+    fn another_boots_lock_is_ignored_then_removed() {
+        let txn = Txn::new("other-boot");
+        txn.make_private();
+        let holder = Live::new();
+        fs::write(txn.lock(OTHER_BOOT), format!("{}\n", holder.pid())).unwrap();
+        let run = txn.run();
+        assert_eq!(run.result(), committed(false, Cleanup::Done));
+        txn.assert_installed();
+        assert!(!txn.lock(OTHER_BOOT).exists());
+        txn.assert_released();
+    }
+
+    #[test]
+    fn a_malformed_boot_session_is_a_guard_failure() {
+        for boot in ["garbage", "", "01234567-89AB-CDEF-0123-456789ABCDEG"] {
+            let txn = Txn::new("boot");
+            txn.old_bundle();
+            let old = tree(&txn.dest());
+            txn.stub("sysctl", &format!("echo '{boot}'"));
+            let run = txn.run();
+            assert_eq!(run.result(), not_committed(TxStep::Guard), "{boot:?}");
+            assert_eq!(tree(&txn.dest()), old);
+            assert!(txn.staged().is_empty());
+        }
+    }
+
+    // ---- Refusals -----------------------------------------------------------------
+
+    /// Runs `txn` over an installed old bundle and asserts the refusal at
+    /// `step`, with the old bundle byte-identical and no staging behind.
+    fn assert_refused(txn: &Txn, manifest: &str, step: TxStep) -> Run {
+        let old = tree(&txn.dest());
+        let run = txn.run_with_manifest(manifest);
+        assert_eq!(run.result(), not_committed(step));
+        assert_eq!(tree(&txn.dest()), old, "the old bundle is unchanged");
+        assert!(txn.staged().is_empty(), "{:?}", txn.staged());
+        run
+    }
+
+    #[test]
+    fn a_changed_byte_fails_the_check() {
+        let txn = Txn::new("changed");
+        txn.old_bundle();
+        let path = txn.src.join(RESOURCE);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert_refused(&txn, &txn.manifest, TxStep::Verify);
+    }
+
+    #[test]
+    fn an_extra_source_entry_is_refused() {
+        let txn = Txn::new("extra");
+        txn.old_bundle();
+        fs::write(txn.src.join("Contents/extra.txt"), "extra").unwrap();
+        assert_refused(&txn, &txn.manifest, TxStep::ExtraEntry);
+        let txn = Txn::new("extra-link");
+        txn.old_bundle();
+        symlink("/etc/hosts", txn.src.join("Contents/link")).unwrap();
+        assert_refused(&txn, &txn.manifest, TxStep::ExtraEntry);
+    }
+
+    #[test]
+    fn a_missing_entry_is_refused() {
+        let txn = Txn::new("missing");
+        txn.old_bundle();
+        fs::remove_file(txn.src.join(RESOURCE)).unwrap();
+        assert_refused(&txn, &txn.manifest, TxStep::Copy);
+    }
+
+    #[test]
+    fn a_symlink_in_place_of_a_file_is_refused() {
+        let txn = Txn::new("symlink");
+        txn.old_bundle();
+        let path = txn.src.join(RESOURCE);
+        let target = txn.base.join("target.txt");
+        fs::copy(&path, &target).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert_refused(&txn, &txn.manifest, TxStep::Copy);
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_a_file_is_refused_without_hanging() {
+        let txn = Txn::new("fifo");
+        txn.old_bundle();
+        let path = txn.src.join(RESOURCE);
+        fs::remove_file(&path).unwrap();
+        let status = Command::new("/usr/bin/mkfifo").arg(&path).status().unwrap();
+        assert!(status.success());
+        let run = assert_refused(&txn, &txn.manifest, TxStep::Copy);
+        assert!(run.elapsed < Duration::from_secs(10), "{:?}", run.elapsed);
+    }
+
+    #[test]
+    fn a_file_larger_than_its_manifest_length_is_refused() {
+        let txn = Txn::new("oversized");
+        txn.old_bundle();
+        let path = txn.src.join(RESOURCE);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b'!');
+        fs::write(&path, bytes).unwrap();
+        assert_refused(&txn, &txn.manifest, TxStep::Copy);
+    }
+
+    #[test]
+    fn a_manifest_outside_the_grammar_is_refused() {
+        let txn = Txn::new("manifest");
+        txn.old_bundle();
+        let good = txn.manifest.clone();
+        let sum = "0".repeat(64);
+        let mut bad = vec![
+            good.replace("dir Contents\n", "dir Contents/../x\n"),
+            good.replace("dir Contents\n", "dir ./Contents\n"),
+            good.replace("dir Contents\n", "dir .Contents\n"),
+            good.replace("dir Contents\n", "dir -Contents\n"),
+            good.replace("dir Contents\n", "dir /Contents\n"),
+            good.replace("dir Contents\n", "dir Contents/\n"),
+            good.replace("dir Contents\n", "dir Con tents\n"),
+            good.replace("dir Contents\n", "dir Contents*\n"),
+            good.replace("dir Contents\n", "dir  Contents\n"),
+            good.replace("dir Contents\n", "dir Contents \n"),
+            good.replace("dir Contents\n", "folder Contents\n"),
+            good.trim_end_matches('\n').to_owned(),
+            good.replace(
+                "sound-babound-mic-manifest 1",
+                "sound-babound-mic-manifest 2",
+            ),
+            good.replace("arch arm64\n", ""),
+            good.replace("arch arm64\n", "arch arm64\narch arm64\n"),
+            good.replace("arch arm64\n", "arch ppc\n"),
+            format!("{good}arch x86_64\n"),
+            format!("{good}\n"),
+            // Out of order, repeated, and an unlisted parent.
+            format!("{good}dir Contents\n"),
+            format!("{good}dir A\n"),
+            format!("{good}dir Zzz/x\n"),
+            // Lengths and sums.
+            format!("{good}file zz 01 {sum}\n"),
+            format!("{good}file zz -1 {sum}\n"),
+            format!("{good}file zz 33554433 {sum}\n"),
+            format!("{good}file zz 1 {}\n", "A".repeat(64)),
+            format!("{good}file zz 1 {}\n", "0".repeat(63)),
+            format!("{good}file zz 1\n"),
+        ];
+        // More than 64 entries.
+        let mut many = good.clone();
+        for i in 0..64 {
+            many.push_str(&format!("dir z{i:03}\n"));
+        }
+        bad.push(many);
+        for manifest in bad {
+            let old = tree(&txn.dest());
+            let run = txn.run_with_manifest(&manifest);
+            assert_eq!(
+                run.result(),
+                not_committed(TxStep::Manifest),
+                "{manifest:?}"
+            );
+            assert_eq!(tree(&txn.dest()), old);
+            assert!(!txn.private().exists(), "nothing created: {manifest:?}");
+        }
+    }
+
+    #[test]
+    fn the_byte_order_check_accepts_what_the_generator_sorts() {
+        // "a+b" < "a-b" < "a.b" < "a/b" < "a0" < "aA" < "a_" < "aa" in bytes.
+        let txn = Txn::new("order");
+        let sum = sha_hex(b"");
+        let mut manifest = String::from("sound-babound-mic-manifest 1\narch arm64\narch x86_64\n");
+        for path in ["a", "a+b", "a-b", "a.b", "a/b", "a0", "aA", "a_", "aa"] {
+            if path == "a" {
+                manifest.push_str("dir a\n");
+            } else {
+                manifest.push_str(&format!("file {path} 0 {sum}\n"));
+            }
+        }
+        // Valid, so the run gets past the manifest (and stops at the copy:
+        // the source has none of these).
+        let run = txn.run_with_manifest(&manifest);
+        assert_eq!(run.result(), not_committed(TxStep::Copy));
+        // "a9" sorts before "aA", so after it is out of order.
+        let swapped = manifest.replace(
+            &format!("file aA 0 {sum}\n"),
+            &format!("file aA 0 {sum}\nfile a9 0 {sum}\n"),
+        );
+        let run = txn.run_with_manifest(&swapped);
+        assert_eq!(run.result(), not_committed(TxStep::Manifest));
+    }
+
+    #[test]
+    fn an_unsafe_ancestor_is_refused() {
+        let txn = Txn::new("ancestor");
+        txn.old_bundle();
+        set_mode(&txn.root.join("Library/Audio"), 0o775);
+        assert_refused(&txn, &txn.manifest, TxStep::Ancestors);
+        let txn = Txn::new("ancestor-private");
+        txn.old_bundle();
+        set_mode(&txn.root.join("Library/Application Support"), 0o757);
+        assert_refused(&txn, &txn.manifest, TxStep::Ancestors);
+        assert!(!txn.private().exists());
+    }
+
+    #[test]
+    fn a_failed_signature_is_refused() {
+        let txn = Txn::new("signature");
+        txn.old_bundle();
+        let path = txn.src.join(RESOURCE);
+        fs::write(&path, "a changed resource\n").unwrap();
+        let manifest = manifest_of(&txn.src);
+        assert_refused(&txn, &manifest, TxStep::Signature);
+    }
+
+    // ---- Commit failure ------------------------------------------------------------
+
+    /// A stub `mv` that fails the rename into the HAL folder, and the
+    /// rollback too when `rollback` is set.
+    fn failing_mv(txn: &Txn, rollback: bool) {
+        let rollback = if rollback {
+            "exit 1"
+        } else {
+            "exec /bin/mv \"$@\""
+        };
+        txn.stub(
+            "mv",
+            &format!(
+                "case \"$1\" in */old) {rollback} ;; esac\n\
+                 case \"$2\" in */HAL/{BUNDLE}) exit 1 ;; esac\n\
+                 exec /bin/mv \"$@\""
+            ),
+        );
+    }
+
+    #[test]
+    fn a_failed_rename_restores_the_old_bundle() {
+        let txn = Txn::new("commit");
+        txn.old_bundle();
+        failing_mv(&txn, false);
+        assert_refused(&txn, &txn.manifest, TxStep::Commit);
+        txn.assert_released();
+    }
+
+    #[test]
+    fn a_failed_rollback_is_nothing_in_place() {
+        let txn = Txn::new("rollback");
+        txn.old_bundle();
+        let old = tree(&txn.dest());
+        failing_mv(&txn, true);
+        let run = txn.run();
+        assert_eq!(run.result(), TxResult::NothingInPlace);
+        assert!(!txn.dest().exists());
+        let staged = txn.staged();
+        assert_eq!(staged.len(), 1, "{staged:?}");
+        let kept = txn.staging().join(&staged[0]).join("old");
+        assert_eq!(tree(&kept), old, "the old bundle stays at its staging path");
+        txn.assert_released();
+    }
+
+    // ---- Restart ---------------------------------------------------------------------
+
+    fn restart_calls(txn: &Txn) -> Vec<String> {
+        txn.calls()
+            .into_iter()
+            .filter(|name| name == "killall" || name == "launchctl")
+            .collect()
+    }
+
+    #[test]
+    fn from_14_4_killall_comes_first() {
+        let txn = Txn::new("killall");
+        txn.stub("sw_vers", "echo 14.4");
+        assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
+        assert_eq!(restart_calls(&txn), ["killall"]);
+        assert!(txn.log().contains(&"killall coreaudiod".to_owned()));
+
+        let txn = Txn::new("killall-fails");
+        txn.stub("sw_vers", "echo 15.0.1");
+        txn.fail("killall");
+        assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
+        assert_eq!(restart_calls(&txn), ["killall", "launchctl"]);
+        assert!(
+            txn.log()
+                .contains(&"launchctl kickstart -k system/com.apple.audio.coreaudiod".to_owned())
+        );
+    }
+
+    #[test]
+    fn before_14_4_launchctl_comes_first() {
+        let txn = Txn::new("launchctl");
+        txn.stub("sw_vers", "echo 14.3.1");
+        assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
+        assert_eq!(restart_calls(&txn), ["launchctl"]);
+
+        let txn = Txn::new("launchctl-fails");
+        txn.stub("sw_vers", "echo 11.7");
+        txn.fail("launchctl");
+        assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
+        assert_eq!(restart_calls(&txn), ["launchctl", "killall"]);
+    }
+
+    #[test]
+    fn both_restart_commands_failing_is_a_failed_restart() {
+        for version in ["15.1", "13.6"] {
+            let txn = Txn::new("restart-failed");
+            txn.stub("sw_vers", &format!("echo {version}"));
+            txn.fail("killall");
+            txn.fail("launchctl");
+            assert_eq!(
+                txn.run().result(),
+                TxResult::Committed {
+                    replaced: false,
+                    pid: Some(PID),
+                    restart: RestartRequest::BothFailed,
+                    cleanup: Cleanup::Done,
+                }
+            );
+            assert_eq!(restart_calls(&txn).len(), 2);
+            txn.assert_installed();
+        }
+    }
+
+    #[test]
+    fn the_pid_is_sampled_after_the_commit() {
+        let txn = Txn::new("pid-order");
+        txn.old_bundle();
+        txn.stub("mv", "exec /bin/mv \"$@\"");
+        assert_eq!(txn.run().result(), committed(true, Cleanup::Done));
+        let log = txn.log();
+        let rename_in = log
+            .iter()
+            .rposition(|line| line.starts_with("mv ") && line.ends_with(&format!("/HAL/{BUNDLE}")))
+            .unwrap();
+        let pgrep = log
+            .iter()
+            .position(|line| line == "pgrep -x coreaudiod")
+            .unwrap();
+        let restart = log
+            .iter()
+            .position(|line| line.starts_with("killall"))
+            .unwrap();
+        assert!(rename_in < pgrep && pgrep < restart, "{log:?}");
+    }
+
+    #[test]
+    fn no_single_pid_is_none() {
+        for pgrep in ["exit 1", "echo 12\necho 34", "echo abc", "echo"] {
+            let txn = Txn::new("no-pid");
+            txn.stub("pgrep", pgrep);
+            assert_eq!(
+                txn.run().result(),
+                TxResult::Committed {
+                    replaced: false,
+                    pid: None,
+                    restart: RestartRequest::Requested,
+                    cleanup: Cleanup::Done,
+                },
+                "{pgrep:?}"
+            );
+        }
+    }
+
+    // ---- Metadata ----------------------------------------------------------------------
+
+    #[test]
+    fn quarantine_is_carried_with_its_value_and_nothing_else_is() {
+        let txn = Txn::new("quarantine");
+        xattr_set(&txn.src, QUARANTINE, QUARANTINE_VALUE);
+        xattr_set(&txn.src.join(EXECUTABLE), QUARANTINE, QUARANTINE_VALUE);
+        xattr_set(&txn.src.join(RESOURCE), "com.example.other", "other");
+        assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
+        let dest = txn.dest();
+        assert_eq!(
+            xattr_get(&dest, QUARANTINE).as_deref(),
+            Some(QUARANTINE_VALUE)
+        );
+        assert_eq!(
+            xattr_get(&dest.join(EXECUTABLE), QUARANTINE).as_deref(),
+            Some(QUARANTINE_VALUE)
+        );
+        assert_eq!(xattr_get(&dest.join(RESOURCE), QUARANTINE), None);
+        assert_eq!(xattr_get(&dest.join(RESOURCE), "com.example.other"), None);
+        assert_eq!(xattr_get(&dest.join(PLIST), QUARANTINE), None);
+    }
+
+    #[test]
+    fn no_quarantine_is_added_when_the_source_has_none() {
+        let txn = Txn::new("no-quarantine");
+        assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
+        for (rel, _) in tree(&txn.dest()) {
+            assert_eq!(xattr_get(&txn.dest().join(&rel), QUARANTINE), None, "{rel}");
+        }
+    }
+
+    #[test]
+    fn the_installed_modes_are_755_644_and_755_for_the_executable() {
+        let txn = Txn::new("modes");
+        set_mode(&txn.src.join(RESOURCE), 0o600);
+        set_mode(&txn.src.join(EXECUTABLE), 0o700);
+        assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
+        for (rel, node) in tree(&txn.dest()) {
+            match node {
+                Node::Dir(mode) => assert_eq!(mode, 0o755, "{rel}"),
+                Node::File(mode, _) if rel == EXECUTABLE => assert_eq!(mode, 0o755),
+                Node::File(mode, _) => assert_eq!(mode, 0o644, "{rel}"),
+                other => panic!("{rel}: {other:?}"),
+            }
+        }
+        let chowned = txn
+            .log()
+            .iter()
+            .filter(|line| line.starts_with("chown ") && !line.starts_with("chown 1:1 "))
+            .count();
+        // The private dir, the staging parent and every staged entry (the
+        // HAL folder exists already).
+        assert_eq!(chowned, 2 + tree(&txn.src).len());
+    }
+
+    // ---- Paths ---------------------------------------------------------------------------
+
+    #[test]
+    fn a_source_path_with_shell_characters_is_taken_as_it_is() {
+        let txn = Txn::new("path");
+        let odd = txn
+            .base
+            .join("a dir 'q\" $HOME `id` \n-x")
+            .join("-dash.driver");
+        fs::create_dir_all(odd.parent().unwrap()).unwrap();
+        fs::rename(&txn.src, &odd).unwrap();
+        let run = txn.run_as(&txn.euid(), &odd, &txn.manifest);
+        assert_eq!(run.result(), committed(false, Cleanup::Done));
+        assert_eq!(contents(&txn.dest()), contents(&odd));
+    }
+}

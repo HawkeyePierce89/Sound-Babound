@@ -30,6 +30,16 @@ if is_ad_hoc "$bundle"; then
     echo "warning: $bundle is signed ad hoc (a local build); macOS may refuse to load it" >&2
 fi
 
+# The guard the app's install takes too, so no two installs or removals run
+# at once.
+guard=0
+take_install_guard || guard=$?
+case "$guard" in
+0) ;;
+2) die "another Sound-Babound Mic install or removal is running; try again once it has finished" ;;
+*) die "cannot take the driver install guard in $PRIVATE_DIR" ;;
+esac
+
 echo "Installing $bundle"
 echo "warning: all audio on this Mac stops for a moment while the audio server restarts" >&2
 
@@ -39,9 +49,9 @@ rm -rf "$dest"
 # ditto keeps the extended attributes, the quarantine attribute included.
 ditto "$bundle" "$dest"
 chown -R root:wheel "$dest"
-find "$dest" -type d -exec chmod 755 {} +
-find "$dest" -type f -exec chmod 644 {} +
-chmod 755 "$dest/Contents/MacOS/$DRIVER_EXECUTABLE"
+find "$dest" -type d -exec chmod "$DIR_MODE" {} +
+find "$dest" -type f -exec chmod "$FILE_MODE" {} +
+chmod "$EXEC_MODE" "$dest/Contents/MacOS/$DRIVER_EXECUTABLE"
 
 status=0
 echo "Waiting up to ${DEVICE_WAIT_SECONDS} s for the audio server to restart and \"Sound-Babound Mic\" to appear…"

@@ -7,7 +7,11 @@
 //! and fake restart commands), `macos_at_least` (with `sw_vers` stubbed) and
 //! the signature checks `is_ad_hoc` and `has_developer_id` (with `codesign`
 //! faked), the manifest generator `write_driver_manifest` (against the
-//! app's fixture bundle and its checked-in manifest), plus one run of `scripts/build-driver-macos.sh` (ad hoc) whose artifacts are
+//! app's fixture bundle and its checked-in manifest), the install guard
+//! `take_install_guard` (with a fake `shlock` and `sysctl` in a temp root:
+//! taken, busy, released, refused, and the same lock path as the app's root
+//! transaction, run with its test profile), plus one run of
+//! `scripts/build-driver-macos.sh` (ad hoc) whose artifacts are
 //! checked for the install name, build machine paths and signatures. Nothing
 //! here restarts the audio server or runs the real listing tool or
 //! `system_profiler`.
@@ -810,4 +814,192 @@ fn the_manifest_generator_refuses_links_fifos_and_bad_names() {
     }
     // Everything removed again: the copy is accepted.
     assert_eq!(run(WRITE_MANIFEST, &[text(&bundle)]).0, 0);
+}
+
+// ---- The install guard ---------------------------------------------------------
+
+const BOOT: &str = "01234567-89AB-CDEF-0123-456789ABCDEF";
+
+/// A temp root laid out like the system for the guard: `Library/Application
+/// Support` and `private/tmp`, every directory 755.
+fn guard_root(tmp: &TempDir) -> PathBuf {
+    let root = fs::canonicalize(&tmp.0).unwrap().join("root");
+    for dir in [
+        "",
+        "Library",
+        "Library/Application Support",
+        "private",
+        "private/tmp",
+    ] {
+        let path = if dir.is_empty() {
+            root.clone()
+        } else {
+            root.join(dir)
+        };
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    root
+}
+
+fn private_dir(root: &Path) -> PathBuf {
+    root.join("Library/Application Support/Sound-Babound")
+}
+
+fn guard_lock(root: &Path) -> PathBuf {
+    private_dir(root).join(format!("driver-install.{BOOT}.lock"))
+}
+
+/// Points take_install_guard at the temp root `$1` (owned by the caller and
+/// the root's group), with a no-op `chown`, a fixed boot session and a fake
+/// `shlock` that records its lock path in `$1/shlock.calls` and fails while
+/// the lock exists.
+const GUARD_FAKES: &str = r#"
+GUARD_ROOT="$1"
+GUARD_UID="$(id -u)"
+GUARD_GID="$(stat -f %g "$1")"
+chown() { :; }
+sysctl() { echo 01234567-89AB-CDEF-0123-456789ABCDEF; }
+shlock() {
+    echo "$4" >> "$GUARD_ROOT/shlock.calls"
+    [[ ! -e "$4" ]] || return 1
+    echo "$2" > "$4"
+}
+"#;
+
+fn guard_run(root: &Path, script: &str) -> (i32, String) {
+    run(&format!("{GUARD_FAKES}\n{script}"), &[text(root)])
+}
+
+#[test]
+fn the_guard_is_taken_and_released_on_exit() {
+    let tmp = TempDir::new();
+    let root = guard_root(&tmp);
+    let (status, out) = guard_run(
+        &root,
+        r#"take_install_guard; echo "status=$?"; echo "held=$(cat "$INSTALL_GUARD_LOCK")"; echo "pid=$$""#,
+    );
+    assert_eq!(status, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "status=0", "{out}");
+    assert_eq!(
+        lines[1].strip_prefix("held="),
+        lines[2].strip_prefix("pid="),
+        "{out}"
+    );
+    assert!(!guard_lock(&root).exists(), "released on exit");
+    let private = private_dir(&root);
+    let meta = fs::symlink_metadata(&private).unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+}
+
+#[test]
+fn a_held_guard_is_busy_and_kept() {
+    let tmp = TempDir::new();
+    let root = guard_root(&tmp);
+    let private = private_dir(&root);
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(guard_lock(&root), "1\n").unwrap();
+    let (_, out) = guard_run(&root, r#"take_install_guard; echo "status=$?""#);
+    assert_eq!(out.trim(), "status=2");
+    assert_eq!(fs::read_to_string(guard_lock(&root)).unwrap(), "1\n");
+}
+
+#[test]
+fn the_guard_is_not_released_once_the_lock_holds_another_pid() {
+    let tmp = TempDir::new();
+    let root = guard_root(&tmp);
+    let (status, out) = guard_run(
+        &root,
+        r#"take_install_guard || exit 9; echo 999999 > "$INSTALL_GUARD_LOCK""#,
+    );
+    assert_eq!(status, 0, "{out}");
+    assert_eq!(fs::read_to_string(guard_lock(&root)).unwrap(), "999999\n");
+}
+
+#[test]
+fn an_unsafe_private_dir_or_boot_session_refuses_the_guard() {
+    let tmp = TempDir::new();
+    let root = guard_root(&tmp);
+    let private = private_dir(&root);
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o770)).unwrap();
+    let (_, out) = guard_run(&root, r#"take_install_guard; echo "status=$?""#);
+    assert_eq!(out.trim(), "status=1");
+    assert!(!root.join("shlock.calls").exists(), "no lock tried");
+    assert_eq!(
+        fs::symlink_metadata(&private).unwrap().permissions().mode() & 0o7777,
+        0o770,
+        "never narrowed"
+    );
+
+    let tmp = TempDir::new();
+    let root = guard_root(&tmp);
+    fs::set_permissions(
+        root.join("Library/Application Support"),
+        fs::Permissions::from_mode(0o775),
+    )
+    .unwrap();
+    let (_, out) = guard_run(&root, r#"take_install_guard; echo "status=$?""#);
+    assert_eq!(out.trim(), "status=1");
+    assert!(!private_dir(&root).exists());
+
+    let tmp = TempDir::new();
+    let root = guard_root(&tmp);
+    let (_, out) = guard_run(
+        &root,
+        r#"sysctl() { echo garbage; }; take_install_guard; echo "status=$?""#,
+    );
+    assert_eq!(out.trim(), "status=1");
+    assert!(!root.join("shlock.calls").exists(), "no lock tried");
+}
+
+/// Writes an executable stub `name` into `bin`.
+fn stub(bin: &Path, name: &str, body: &str) {
+    let path = bin.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn the_guard_uses_the_same_lock_path_as_the_apps_root_transaction() {
+    const TRANSACTION: &str = include_str!("../../app/macos/driver-install.sh");
+    let tmp = TempDir::new();
+    let root = guard_root(&tmp);
+    let bin = fs::canonicalize(&tmp.0).unwrap().join("bin");
+    fs::create_dir(&bin).unwrap();
+    for name in ["chown", "killall", "launchctl", "pgrep", "sw_vers"] {
+        stub(&bin, name, "exit 0");
+    }
+    stub(&bin, "sysctl", &format!("echo {BOOT}"));
+    let calls = root.join("transaction-shlock.calls");
+    stub(
+        &bin,
+        "shlock",
+        &format!("echo \"$4\" >> '{}'\nexit 1", calls.display()),
+    );
+    let euid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    let output = Command::new("/usr/bin/env")
+        .args(["-i", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"])
+        .args(["/bin/sh", "-p", "-c", TRANSACTION])
+        .arg("sound-babound-driver-install")
+        .arg("test")
+        .arg(&root)
+        .arg(&bin)
+        .arg(euid.trim())
+        .arg(tmp.0.join("source"))
+        .arg("sound-babound-mic-manifest 1\narch arm64\n")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.lines().any(|l| l == "SBTX1 busy"), "{stdout}");
+    let transaction_lock = fs::read_to_string(&calls).unwrap();
+
+    let (_, out) = guard_run(&root, r#"take_install_guard; echo "status=$?""#);
+    assert_eq!(out.trim(), "status=0");
+    let guard_lock_path = fs::read_to_string(root.join("shlock.calls")).unwrap();
+    assert_eq!(transaction_lock, guard_lock_path);
+    assert_eq!(transaction_lock.trim(), text(&guard_lock(&root)));
 }
