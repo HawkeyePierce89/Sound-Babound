@@ -154,12 +154,12 @@ Design decisions:
 - Modify: `crates/app/src/window/audition.rs`
 - Modify: `crates/app/src/window/view.rs` (the audition intent only)
 
-- [ ] add `AuditionVolume { master: f32, gain: f32 }`. `AuditionSpawner::spawn`, `Auditions::play` and `Auditions::toggle` take it. `ProcessAudition`'s command becomes `play --output-only --master-gain <m> --gain <g> -- <target>`, with the floats in their shortest round-trip text
-- [ ] the view's `Intent::Audition` builds the volume from `model.volume(Sounds).gain` and `model.sound_gain(id)`
+- [x] add `AuditionVolume { master: f32, gain: f32 }`. `AuditionSpawner::spawn`, `Auditions::play` and `Auditions::toggle` take it. `ProcessAudition`'s command becomes `play --output-only --master-gain <m> --gain <g> -- <target>`, with the floats in their shortest round-trip text
+- [x] the view's `Intent::Audition` builds the volume from `model.volume(Sounds).gain` and `model.sound_gain(id)`
 - note: Task 5 put `#[cfg_attr(not(test), allow(dead_code))]` on `WindowModel::sound_gain`; remove it once the audition intent calls it
-- [ ] tests (fake spawner, no process): toggle spawns with the master and the row gain; the command function's argument list holds both flags before `--`. Update the existing tests to the new signature
-- [ ] update the Play tooltip so it no longer claims full volume
-- [ ] run `cargo test --workspace`; it must pass before Task 7
+- [x] tests (fake spawner, no process): toggle spawns with the master and the row gain; the command function's argument list holds both flags before `--`. Update the existing tests to the new signature
+- [x] update the Play tooltip so it no longer claims full volume
+- [x] run `cargo test --workspace`; it must pass before Task 7
 
 ### Task 7: The volume panel in the view
 

@@ -268,7 +268,7 @@ mod tests {
     use super::*;
     use crate::hotkey_capture::{CaptureEnd, CaptureTarget, HotkeyCapture};
     use crate::sound_list::SoundId;
-    use crate::window::audition::{AuditionSpawner, Auditions, RunningAudition};
+    use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, RunningAudition};
 
     #[test]
     fn closing_hides_with_minimize_to_tray_and_quits_without() {
@@ -416,7 +416,12 @@ mod tests {
     }
 
     impl AuditionSpawner for FakeSpawner {
-        fn spawn(&mut self, id: u64, _target: &OsStr) -> anyhow::Result<Box<dyn RunningAudition>> {
+        fn spawn(
+            &mut self,
+            id: u64,
+            _target: &OsStr,
+            _volume: AuditionVolume,
+        ) -> anyhow::Result<Box<dyn RunningAudition>> {
             Ok(Box::new(FakeChild {
                 id,
                 killed: Rc::clone(&self.killed),
@@ -487,7 +492,14 @@ mod tests {
         let mut window = FakeWindow::new(&killed);
         window
             .auditions
-            .play(SoundId(3), OsStr::new("builtin:rimshot"))
+            .play(
+                SoundId(3),
+                OsStr::new("builtin:rimshot"),
+                AuditionVolume {
+                    master: 1.0,
+                    gain: 1.0,
+                },
+            )
             .unwrap();
         let _ = window.capture.request(CaptureTarget::StopAll);
         let ops = HideOps::new(OpenPlatform::MacOs);

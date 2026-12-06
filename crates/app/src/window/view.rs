@@ -44,7 +44,7 @@ use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
 use crate::tray::{Indicator, IndicatorState, mic_indicator};
-use crate::window::audition::{AuditionSpawner, Auditions, ExitReport};
+use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, ExitReport};
 use crate::window::device_block::{
     self, BlockView, DOWNLOAD_LINK_TEXT, Line, MIC_ACCESS_DENIED_NOTE, Offer, PostInstallNote,
     VB_CABLE_URL,
@@ -66,9 +66,9 @@ pub const TITLE: &str = "Sound-Babound";
 pub const WAYLAND_NOTICE: &str = "Global hotkeys are not available in this Wayland session. \
      Play sounds from the tray menu or with the Play buttons.";
 
-/// The master volume slider's tooltip: auditions do not follow it.
+/// The master volume slider's tooltip.
 pub const GAIN_TOOLTIP: &str = "The volume of the sounds sent to the call and played \
-     on this computer. The window's Play buttons always play at full volume (1.0).";
+     on this computer, the window's Play buttons included.";
 
 /// The hotkey field's tooltip.
 const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
@@ -79,7 +79,7 @@ const RELOAD_WIDTH: f32 = 72.0;
 
 /// The Play button's tooltip.
 const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
-     never into the call.";
+     never into the call, at the Sounds volume.";
 
 /// The "Mic to call" box.
 const MIC_BOX_LABEL: &str = "Mic to call";
@@ -591,7 +591,11 @@ impl<S: AuditionSpawner> WindowView<S> {
                 let Some(source) = self.model.source(id) else {
                     return;
                 };
-                match self.auditions.toggle(id, &name, source) {
+                let volume = AuditionVolume {
+                    master: self.model.volume(VolumeControl::Sounds).gain,
+                    gain: self.model.sound_gain(id).unwrap_or(1.0),
+                };
+                match self.auditions.toggle(id, &name, source, volume) {
                     Ok(()) if self.auditions.playing().is_some() => self.message = None,
                     Ok(()) => {}
                     Err(message) => self.message = Some(message),
@@ -1383,12 +1387,20 @@ mod tests {
     #[derive(Default)]
     struct FakeSpawner {
         spawned: Vec<(u64, String)>,
+        /// The volume of every spawn, in order.
+        volumes: Vec<AuditionVolume>,
     }
 
     impl AuditionSpawner for FakeSpawner {
-        fn spawn(&mut self, id: u64, target: &OsStr) -> Result<Box<dyn RunningAudition>> {
+        fn spawn(
+            &mut self,
+            id: u64,
+            target: &OsStr,
+            volume: AuditionVolume,
+        ) -> Result<Box<dyn RunningAudition>> {
             self.spawned
                 .push((id, target.to_string_lossy().into_owned()));
+            self.volumes.push(volume);
             Ok(Box::new(Killed))
         }
     }
@@ -1929,6 +1941,34 @@ mod tests {
         assert_eq!(view.auditions.playing(), Some(rimshot));
         view.stop_all();
         assert_eq!(view.auditions.playing(), None);
+    }
+
+    #[test]
+    fn an_audition_plays_at_the_master_gain_and_the_row_gain() {
+        let text = format!(
+            "master_gain = 0.8\n{}",
+            "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\ngain = 0.7\n"
+        );
+        let mut host = FakeHost::of(&text);
+        let mut view = view(&host);
+        let rimshot = view.model.rows()[0].id;
+        let mine = view.model.rows().last().unwrap().id;
+        view.carry_out(Intent::Audition(mine), &mut host);
+        view.carry_out(Intent::Audition(rimshot), &mut host);
+        assert_eq!(
+            view.auditions.spawner().volumes,
+            [
+                AuditionVolume {
+                    master: 0.8,
+                    gain: 0.7,
+                },
+                // A built-in without an entry plays at its own gain of 1.0.
+                AuditionVolume {
+                    master: 0.8,
+                    gain: 1.0,
+                },
+            ]
+        );
     }
 
     /// The default list plus one user entry, "Mine" (entry 0).

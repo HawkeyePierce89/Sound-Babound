@@ -322,8 +322,6 @@ impl WindowModel {
 
     /// The row's own gain (the entry's `gain`, 1.0 for a built-in without
     /// one), for the audition.
-    // Only the audition (coming next) asks for it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sound_gain(&self, id: SoundId) -> Option<f32> {
         self.find(id).map(|row| row.gain)
     }
@@ -733,7 +731,7 @@ mod tests {
     use crate::hotkey_capture::{CaptureEffect, CaptureEnd, HotkeyCapture};
     use crate::platform::MicrophoneAccess;
     use crate::test_support::TempDir;
-    use crate::window::audition::{AuditionSpawner, Auditions, RunningAudition};
+    use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, RunningAudition};
     use crate::window::keys::{KeyCapture, Mods, hotkey_text};
     use std::ffi::OsStr;
 
@@ -1519,6 +1517,12 @@ path = "sounds/mine.wav"
         assert_eq!(model.row(chime).unwrap().name, "Kept");
     }
 
+    /// The volume the auditions of these tests play at.
+    const VOLUME: AuditionVolume = AuditionVolume {
+        master: 1.0,
+        gain: 1.0,
+    };
+
     /// A spawner whose children only count their kills.
     #[derive(Default, Clone)]
     struct CountingSpawner {
@@ -1534,7 +1538,12 @@ path = "sounds/mine.wav"
     }
 
     impl AuditionSpawner for CountingSpawner {
-        fn spawn(&mut self, _id: u64, _target: &OsStr) -> Result<Box<dyn RunningAudition>> {
+        fn spawn(
+            &mut self,
+            _id: u64,
+            _target: &OsStr,
+            _volume: AuditionVolume,
+        ) -> Result<Box<dyn RunningAudition>> {
             Ok(Box::new(CountingChild(std::rc::Rc::clone(&self.kills))))
         }
     }
@@ -1561,7 +1570,7 @@ path = "sounds/mine.wav"
         // The removed row's audition stops and its capture ends (once).
         let source = model.source(mine).unwrap().clone();
         let source = source.or_else(|_| SoundSource::resolve("builtin:ding", Path::new("/")));
-        auditions.toggle(mine, "Mine", &source).unwrap();
+        auditions.toggle(mine, "Mine", &source, VOLUME).unwrap();
         armed(&mut capture, CaptureTarget::Sound(mine));
         let text = TWO_SOUNDS.replace(
             "[[sound]]\nname = \"Mine\"\npath = \"sounds/mine.wav\"\n",
@@ -1581,7 +1590,9 @@ path = "sounds/mine.wav"
         assert_eq!(capture.target(), None);
         // A later edit of a row that stays leaves another audition alone.
         let chime_source = model.source(chime).unwrap().clone();
-        auditions.toggle(chime, "Chime", &chime_source).unwrap();
+        auditions
+            .toggle(chime, "Chime", &chime_source, VOLUME)
+            .unwrap();
         armed(&mut capture, CaptureTarget::Sound(chime));
         assert_eq!(model.refresh(state.snapshot()), []);
         assert_eq!(auditions.playing(), Some(chime));
