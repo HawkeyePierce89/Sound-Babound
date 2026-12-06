@@ -152,7 +152,9 @@ pub fn list_change(edit: &ConfigEdit) -> ListChange {
         | ConfigEdit::SetStopAllHotkey(_)
         | ConfigEdit::SetMasterGain(_)
         | ConfigEdit::SetMinimizeToTray(_)
-        | ConfigEdit::SetMicEnabled(_) => ListChange::Metadata,
+        | ConfigEdit::SetMicEnabled(_)
+        | ConfigEdit::SetMicSoundGain(_)
+        | ConfigEdit::SetMicInputGain(_) => ListChange::Metadata,
     }
 }
 
@@ -1051,6 +1053,8 @@ mod tests {
             ConfigEdit::SetMasterGain(0.5),
             ConfigEdit::SetMinimizeToTray(false),
             ConfigEdit::SetMicEnabled(true),
+            ConfigEdit::SetMicSoundGain(0.7),
+            ConfigEdit::SetMicInputGain(1.3),
         ] {
             assert_eq!(list_change(&edit), ListChange::Metadata, "{edit:?}");
         }

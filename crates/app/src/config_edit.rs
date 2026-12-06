@@ -17,6 +17,7 @@ use toml_edit::{
 };
 
 use crate::config::{self, BuiltinSound, RawConfig, RawSound, SoundSource};
+use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
 
 /// The config key of the sounds' array of tables.
 const SOUND_KEY: &str = "sound";
@@ -37,10 +38,22 @@ pub enum ConfigEdit {
     },
     /// Sets `stop_all_hotkey`; `None` removes the key.
     SetStopAllHotkey(Option<String>),
+    /// Sets `master_gain`, clamped to [`MIN_GAIN`, `MAX_GAIN`]; a
+    /// non-finite gain is refused.
     SetMasterGain(f32),
     SetMinimizeToTray(bool),
     /// Sets `[mic] enabled`, creating the table if it is missing.
     SetMicEnabled(bool),
+    /// Sets `[mic] sound_gain` (the sounds in the call), clamped like
+    /// [`ConfigEdit::SetMasterGain`], creating the table if it is missing.
+    // Only the window model makes it (the volume panel, coming next).
+    #[cfg_attr(not(test), allow(dead_code))]
+    SetMicSoundGain(f32),
+    /// Sets `[mic] mic_gain` (the microphone in the call), clamped like
+    /// [`ConfigEdit::SetMasterGain`], creating the table if it is missing.
+    // Only the window model makes it (the volume panel, coming next).
+    #[cfg_attr(not(test), allow(dead_code))]
+    SetMicInputGain(f32),
     /// Appends a `[[sound]]` entry.
     AddSound {
         name: String,
@@ -173,7 +186,9 @@ pub fn apply_edit(
                 Value::from(*minimize),
             );
         }
-        ConfigEdit::SetMicEnabled(enabled) => set_mic_enabled(doc, *enabled)?,
+        ConfigEdit::SetMicEnabled(enabled) => set_mic_key(doc, "enabled", Value::from(*enabled))?,
+        ConfigEdit::SetMicSoundGain(gain) => set_mic_key(doc, "sound_gain", gain_value(*gain)?)?,
+        ConfigEdit::SetMicInputGain(gain) => set_mic_key(doc, "mic_gain", gain_value(*gain)?)?,
         ConfigEdit::AddSound { name, path } => {
             append_entry(doc, name, path)?;
         }
@@ -231,14 +246,16 @@ fn same_sound(a: &RawSound, b: &RawSound) -> bool {
         && a.gain.to_bits() == b.gain.to_bits()
 }
 
-/// The TOML float for `gain`, written with the shortest text that reads
-/// back as the same `f32` (so 0.8 stays `0.8`). Refuses NaN and infinity.
+/// The TOML float for `gain`, clamped to [`MIN_GAIN`, `MAX_GAIN`] and
+/// written with the shortest text that reads back as the same `f32` (so 0.8
+/// stays `0.8`). Refuses NaN and infinity.
 fn gain_value(gain: f32) -> Result<Value, EditError> {
     if !gain.is_finite() {
         return Err(EditError::Invalid(format!(
             "the gain {gain} is not a number"
         )));
     }
+    let gain = gain.clamp(MIN_GAIN, MAX_GAIN);
     let wide = gain.to_string().parse::<f64>().unwrap_or(f64::from(gain));
     Ok(Value::from(wide))
 }
@@ -256,18 +273,32 @@ fn set_value(table: &mut dyn TableLike, key: &str, new: Value) {
     }
 }
 
-/// Whether `a` and `b` hold the same string, boolean or float.
+/// Whether `a` and `b` hold the same string, boolean or number. An integer
+/// and a float holding the same number are the same value (`1` and `1.0`).
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::String(a), Value::String(b)) => a.value() == b.value(),
         (Value::Boolean(a), Value::Boolean(b)) => a.value() == b.value(),
         (Value::Float(a), Value::Float(b)) => a.value().to_bits() == b.value().to_bits(),
+        (Value::Integer(a), Value::Float(b)) | (Value::Float(b), Value::Integer(a)) => {
+            same_number(*a.value(), *b.value())
+        }
+        (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
         _ => false,
     }
 }
 
-/// Sets `[mic] enabled`, creating the table if it is missing.
-fn set_mic_enabled(doc: &mut DocumentMut, enabled: bool) -> Result<(), EditError> {
+/// Whether the integer `int` and the float `float` are the same number.
+fn same_number(int: i64, float: f64) -> bool {
+    // Both directions: `as` rounds a large integer to the nearest float, and
+    // i128 holds every whole float in (and just past) i64's range exactly.
+    int as f64 == float && float as i128 == i128::from(int)
+}
+
+/// Sets `key` of the `[mic]` table to `value`, creating the table if it is
+/// missing and making a table only implied by `[mic.x]` headers explicit.
+/// An inline `mic = { … }` is edited in place.
+fn set_mic_key(doc: &mut DocumentMut, key: &str, value: Value) -> Result<(), EditError> {
     let mic = doc.entry("mic").or_insert_with(toml_edit::table);
     if let Some(table) = mic.as_table_mut() {
         // A table only implied by `[mic.x]` headers would not print its keys.
@@ -276,7 +307,7 @@ fn set_mic_enabled(doc: &mut DocumentMut, enabled: bool) -> Result<(), EditError
     let Some(mic) = mic.as_table_like_mut() else {
         return Err(EditError::Invalid("`mic` is not a table".to_string()));
     };
-    set_value(mic, "enabled", Value::from(enabled));
+    set_value(mic, key, value);
     Ok(())
 }
 
@@ -939,6 +970,189 @@ mod tests {
         set_mic_enabled(&path, true).unwrap();
         let raw = parse(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(raw.mic.enabled);
+    }
+
+    #[test]
+    fn the_master_edit_clamps_and_refuses_non_finite_gains() {
+        let dir = TempDir::new("edit-master-clamp");
+        let path = write_config(&dir, "master_gain = 1.0 # loud\n");
+        let committed = edit_config(&path, ConfigEdit::SetMasterGain(9.0)).unwrap();
+        assert_eq!(committed.text, "master_gain = 4.0 # loud\n");
+        assert_eq!(committed.raw.master_gain, 4.0);
+        let committed = edit_config(&path, ConfigEdit::SetMasterGain(-1.0)).unwrap();
+        assert_eq!(committed.text, "master_gain = 0.0 # loud\n");
+        assert_eq!(committed.raw.master_gain, 0.0);
+        for gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = edit_config(&path, ConfigEdit::SetMasterGain(gain)).unwrap_err();
+            assert!(
+                matches!(edit_error(&err), Some(EditError::Invalid(_))),
+                "{gain}: {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "master_gain = 0.0 # loud\n"
+            );
+        }
+    }
+
+    /// The two `[mic]` gain edits: the key each writes, a constructor and
+    /// how to read it back.
+    type MicGainEdit = (&'static str, fn(f32) -> ConfigEdit, fn(&RawConfig) -> f32);
+
+    const MIC_GAIN_EDITS: [MicGainEdit; 2] = [
+        ("sound_gain", ConfigEdit::SetMicSoundGain, |raw| {
+            raw.mic.sound_gain
+        }),
+        ("mic_gain", ConfigEdit::SetMicInputGain, |raw| {
+            raw.mic.mic_gain
+        }),
+    ];
+
+    #[test]
+    fn mic_gain_edits_change_their_key_in_place() {
+        let dir = TempDir::new("edit-mic-gain-in-place");
+        for (key, edit, read) in MIC_GAIN_EDITS {
+            let text = "master_gain = 0.5\n\n# The call.\n[mic]\nenabled = true # on\n\
+                        virtual_device = \"BlackHole\"\nsound_gain = 1.0 # sounds\n\
+                        mic_gain = 1.0 # voice\nunknown = 3\n";
+            let path = write_config(&dir, text);
+            let committed = edit_config(&path, edit(0.7)).unwrap();
+            let old = format!("{key} = 1.0");
+            assert_eq!(
+                committed.text,
+                text.replace(&old, &format!("{key} = 0.7")),
+                "{key}"
+            );
+            assert_eq!(read(&committed.raw), 0.7, "{key}");
+            assert!(committed.raw.mic.enabled, "{key}");
+            assert_eq!(
+                committed.raw.mic.virtual_device.as_deref(),
+                Some("BlackHole")
+            );
+        }
+    }
+
+    #[test]
+    fn mic_gain_edits_add_a_missing_key_or_table() {
+        let dir = TempDir::new("edit-mic-gain-add");
+        for (key, edit, read) in MIC_GAIN_EDITS {
+            // A [mic] table without the key gets it; enabled and the device stay.
+            let text = "[mic]\nenabled = true\nvirtual_device = \"BlackHole\"\n";
+            let path = write_config(&dir, text);
+            let committed = edit_config(&path, edit(0.25)).unwrap();
+            assert!(
+                committed.text.starts_with(text),
+                "{key}: {}",
+                committed.text
+            );
+            assert_eq!(read(&committed.raw), 0.25, "{key}");
+            assert!(committed.raw.mic.enabled, "{key}");
+            assert_eq!(
+                committed.raw.mic.virtual_device.as_deref(),
+                Some("BlackHole")
+            );
+
+            // A file without a [mic] table gets one.
+            let text = "# Mine.\nmaster_gain = 0.5 # quiet\n";
+            let path = write_config(&dir, text);
+            let committed = edit_config(&path, edit(1.5)).unwrap();
+            assert!(
+                committed.text.starts_with(text),
+                "{key}: {}",
+                committed.text
+            );
+            assert_eq!(read(&committed.raw), 1.5, "{key}");
+            assert!(!committed.raw.mic.enabled, "{key}");
+            assert_eq!(committed.raw.master_gain, 0.5);
+        }
+    }
+
+    #[test]
+    fn mic_gain_edits_clamp_and_refuse_non_finite_gains() {
+        let dir = TempDir::new("edit-mic-gain-clamp");
+        for (key, edit, read) in MIC_GAIN_EDITS {
+            let path = write_config(&dir, "[mic]\nenabled = false\n");
+            let committed = edit_config(&path, edit(9.0)).unwrap();
+            assert_eq!(read(&committed.raw), 4.0, "{key}");
+            assert!(committed.text.contains(&format!("{key} = 4.0\n")), "{key}");
+            let committed = edit_config(&path, edit(-1.0)).unwrap();
+            assert_eq!(read(&committed.raw), 0.0, "{key}");
+            let before = fs::read_to_string(&path).unwrap();
+            for gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let err = edit_config(&path, edit(gain)).unwrap_err();
+                assert!(
+                    matches!(edit_error(&err), Some(EditError::Invalid(_))),
+                    "{key} {gain}: {err}"
+                );
+                assert_eq!(fs::read_to_string(&path).unwrap(), before, "{key} {gain}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_integer_gain_equal_to_the_edit_keeps_its_exact_text() {
+        let dir = TempDir::new("edit-mic-gain-integer");
+        for (key, edit, read) in MIC_GAIN_EDITS {
+            let text = format!("[mic]\n{key} = 1 # quiet\n");
+            let path = write_config(&dir, &text);
+            let committed = edit_config(&path, edit(1.0)).unwrap();
+            assert_eq!(committed.text, text, "{key}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{key}");
+
+            let committed = edit_config(&path, edit(0.5)).unwrap();
+            assert_eq!(committed.text, format!("[mic]\n{key} = 0.5 # quiet\n"));
+            assert_eq!(read(&committed.raw), 0.5, "{key}");
+        }
+        let path = write_config(&dir, "master_gain = 2 # loud\n");
+        let committed = edit_config(&path, ConfigEdit::SetMasterGain(2.0)).unwrap();
+        assert_eq!(committed.text, "master_gain = 2 # loud\n");
+    }
+
+    #[test]
+    fn integers_and_floats_compare_as_numbers() {
+        let int = |n: i64| Value::from(n);
+        let float = |f: f64| Value::from(f);
+        assert!(same_value(&int(1), &float(1.0)));
+        assert!(same_value(&float(1.0), &int(1)));
+        assert!(same_value(&int(0), &float(0.0)));
+        assert!(same_value(&int(2), &int(2)));
+        assert!(!same_value(&int(1), &float(1.5)));
+        assert!(!same_value(&int(1), &int(2)));
+        assert!(!same_value(&int(i64::MAX), &float(i64::MAX as f64)));
+        assert!(!same_value(&int(1), &Value::from("1")));
+    }
+
+    #[test]
+    fn mic_gain_edits_handle_inline_and_implicit_tables() {
+        let dir = TempDir::new("edit-mic-gain-tables");
+        for (key, edit, read) in MIC_GAIN_EDITS {
+            let path = write_config(&dir, "mic = { enabled = true }\n");
+            let committed = edit_config(&path, edit(0.7)).unwrap();
+            // Still one inline table, with the new key in it.
+            assert_eq!(committed.text.lines().count(), 1, "{}", committed.text);
+            assert!(committed.text.starts_with("mic = { enabled = true"));
+            assert!(committed.text.contains(&format!("{key} = 0.7 }}")));
+            assert_eq!(read(&committed.raw), 0.7, "{key}");
+            assert!(committed.raw.mic.enabled, "{key}");
+
+            for text in [
+                "[mic.extra]\nx = 1\n",
+                "[mic]\nenabled = true\n\n[mic.extra]\nx = 1\n",
+            ] {
+                let path = write_config(&dir, text);
+                let committed = edit_config(&path, edit(1.3)).unwrap();
+                let raw = parse(&fs::read_to_string(&path).unwrap()).unwrap();
+                assert_eq!(read(&raw), 1.3, "{key} in {text:?}");
+                assert_eq!(raw, committed.raw);
+                let doc: DocumentMut = committed.text.parse().unwrap();
+                assert_eq!(
+                    doc["mic"]["extra"]["x"].as_integer(),
+                    Some(1),
+                    "{key} in {text:?}: {}",
+                    committed.text
+                );
+            }
+        }
     }
 
     #[test]

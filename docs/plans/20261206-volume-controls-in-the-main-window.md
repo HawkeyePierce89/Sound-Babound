@@ -73,12 +73,12 @@ Design decisions:
 - Modify: `crates/app/src/config_edit.rs`
 - Modify: `crates/app/src/controller.rs` (`list_change`)
 
-- [ ] `gain_value`: refuse a non-finite gain, clamp a finite one to [`MIN_GAIN`, `MAX_GAIN`], then write the shortest text as today. This applies to the master edit and to the new edits
-- [ ] `same_value`: an `Integer` and a `Float` holding the same number are the same value (e.g. `1` and `1.0`), so a no-op keeps `sound_gain = 1 # quiet` byte for byte
-- [ ] add `ConfigEdit::SetMicSoundGain(f32)` (`[mic] sound_gain`) and `ConfigEdit::SetMicInputGain(f32)` (`[mic] mic_gain`). Generalize `set_mic_enabled` into `set_mic_key(doc, key, value)`, which creates a missing table, makes an implicit one explicit and handles an inline table. `SetMicEnabled` uses it too
-- [ ] `list_change` maps both new edits to `ListChange::Metadata`
-- [ ] tests: master edit clamps 9.0 to 4.0 and -1.0 to 0.0 and refuses NaN and infinity
-- [ ] tests, for each `[mic]` edit:
+- [x] `gain_value`: refuse a non-finite gain, clamp a finite one to [`MIN_GAIN`, `MAX_GAIN`], then write the shortest text as today. This applies to the master edit and to the new edits
+- [x] `same_value`: an `Integer` and a `Float` holding the same number are the same value (e.g. `1` and `1.0`), so a no-op keeps `sound_gain = 1 # quiet` byte for byte
+- [x] add `ConfigEdit::SetMicSoundGain(f32)` (`[mic] sound_gain`) and `ConfigEdit::SetMicInputGain(f32)` (`[mic] mic_gain`). Generalize `set_mic_enabled` into `set_mic_key(doc, key, value)`, which creates a missing table, makes an implicit one explicit and handles an inline table. `SetMicEnabled` uses it too
+- [x] `list_change` maps both new edits to `ListChange::Metadata`
+- [x] tests: master edit clamps 9.0 to 4.0 and -1.0 to 0.0 and refuses NaN and infinity
+- [x] tests, for each `[mic]` edit:
   - the key changes in place, with comments and other keys kept
   - a missing key is added
   - a missing `[mic]` table is added
@@ -87,7 +87,7 @@ Design decisions:
   - `sound_gain = 1 # quiet` is unchanged byte for byte by a 1.0 edit, and keeps its comment after a 0.5 edit
   - `mic = { enabled = true }` inline is edited in place
   - a file with only `[mic.extra]` and one with `[mic]` plus `[mic.extra]` both parse back with the new value and the sub-table intact
-- [ ] run `cargo test --workspace`; it must pass before Task 3
+- [x] run `cargo test --workspace`; it must pass before Task 3
 
 ### Task 3: Apply and retry `[mic]` gains without a restart
 
@@ -136,6 +136,7 @@ Design decisions:
 - [ ] `volume(control) -> VolumeView { gain, position, text, above_range }`, read from the committed `master_gain` and the map's resolved `mic().sound_gain`/`mic_gain`
 - [ ] `set_volume(control, position) -> Option<ConfigEdit>`: nothing while not editable, for a NaN position, or for a position that rounds to the same whole percent as the displayed position. Otherwise the matching edit (`SetMasterGain`, `SetMicSoundGain`, `SetMicInputGain`) with the rounded value. This replaces `set_master_gain`
 - [ ] `sound_gain(id) -> Option<f32>`: a row's own gain, for the audition
+- note: Task 2 put `#[cfg_attr(not(test), allow(dead_code))]` on `ConfigEdit::SetMicSoundGain` and `SetMicInputGain`; remove both once `set_volume` constructs them
 - [ ] tests:
   - percent mapping (0, 1.0 → 100%, 3.5 → 350%, 4.0)
   - position clamping
