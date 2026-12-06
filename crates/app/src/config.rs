@@ -156,7 +156,10 @@ stop_all_hotkey = "CmdOrCtrl+Shift+0"
 #                    on Linux, where the app creates the device itself. Another
 #                    cable works too, for example "BlackHole" on macOS. A
 #                    pattern set here has no preference: the first matching
-#                    output is used.
+#                    output is used. On macOS, leaving it unset finds the
+#                    app's driver by its exact device ID; any value set here,
+#                    even "Sound-Babound Mic", matches by name instead and
+#                    turns off the window's driver install button.
 #   sound_gain     - volume of the sounds in the call, 0.0 to 4.0 (default 1.0)
 #   mic_gain       - volume of your microphone in the call, 0.0 to 4.0
 #                    (default 1.0)

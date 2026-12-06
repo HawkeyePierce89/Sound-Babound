@@ -132,14 +132,12 @@ struct CoreAudioGuard {
 }
 
 impl CoreAudioGuard {
-    /// Add the listener for every selector not registered yet. Stops at the
-    /// first failure and returns it; the selectors added so far stay
-    /// registered (and are removed by `remove_all`).
+    /// Add the listener for every selector; called with none registered (a
+    /// new guard, or right after `remove_all`). Stops at the first failure
+    /// and returns it; the selectors added so far stay registered (and are
+    /// removed by `remove_all`).
     fn add_all(&mut self) -> Result<(), WatcherError> {
         for selector in SELECTORS {
-            if self.registered.contains(&selector) {
-                continue;
-            }
             let address = address(selector);
             // SAFETY: the address is valid for the call; the client data is
             // leaked, so it stays valid for every callback.

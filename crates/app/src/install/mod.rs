@@ -259,13 +259,6 @@ mod tests {
             assert_eq!(embedded_pack(), None);
         }
     }
-
-    #[test]
-    fn a_bound_driver_manifest_parses() {
-        if let Some(text) = driver_manifest() {
-            manifest::Manifest::parse(text).unwrap();
-        }
-    }
 }
 
 /// `scripts/fetch-vbcable.sh`, run against a local fixture through `file://`

@@ -121,6 +121,7 @@ mod tests {
                     device_prefer: None,
                     ..MicConfig::default()
                 },
+                device_uid: None,
                 access: MicrophoneAccess::Granted,
                 probe: MicProbe {
                     sink: Err(BuildError::DeviceNotFound(device.into())),

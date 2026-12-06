@@ -326,6 +326,12 @@ trait EffectSteps {
     fn arm_note(&mut self);
 }
 
+/// The steps a driver runner that could not start sends for it, `reason`
+/// being why: its result, then its end, so the flow offers the button again.
+fn unstarted_runner(reason: String) -> [DriverStep; 2] {
+    [DriverStep::Failed(reason), DriverStep::Finished]
+}
+
 /// Carries out the effects of the flow of `kind`, in order. `Run` is not
 /// one: only the install button starts a runner. Pure.
 fn carry_out(kind: InstallKind, effects: Vec<Effect>, steps: &mut impl EffectSteps) {
@@ -619,8 +625,7 @@ impl Shell {
             .context("cannot start the install thread")
         })();
         if let Err(err) = started {
-            // No runner: its result and its end, as a runner would send.
-            for step in [DriverStep::Failed(format!("{err:#}")), DriverStep::Finished] {
+            for step in unstarted_runner(format!("{err:#}")) {
                 self.on_driver_install(DriverEvent { attempt, step });
             }
         }
@@ -1845,6 +1850,7 @@ mod tests {
     #[test]
     fn a_driver_runner_that_cannot_start_ends_the_attempt() {
         use crate::config::MicConfig;
+        use crate::install::flow::{InstallState, OfferNote};
 
         // What `start_driver_install` sends when the runner cannot start:
         // the button is offered again, with the reason.
@@ -1856,12 +1862,15 @@ mod tests {
             panic!("the click starts an attempt");
         };
         let now = Instant::now();
-        for step in [
-            DriverStep::Failed("no backend".into()),
-            DriverStep::Finished,
-        ] {
+        for step in unstarted_runner("no backend".into()) {
             assert!(driver.event(DriverEvent { attempt, step }, now).is_empty());
         }
+        assert_eq!(
+            driver.view().state,
+            InstallState::Offer {
+                note: OfferNote::Failed("no backend".into())
+            }
+        );
         assert!(!driver.attempt_running());
         assert!(
             driver

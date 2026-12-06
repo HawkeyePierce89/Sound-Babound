@@ -129,7 +129,7 @@ sound-babound mic-check
 
 - the config file it read (a missing or malformed file means the defaults, with a note; it never creates the file);
 - whether "Mic to call" is on;
-- the virtual device pattern, and the output device it matches with its sample rate, channel count and sample format;
+- the virtual device pattern, and the output device it matches with its sample rate, channel count and sample format. On macOS, while `virtual_device` is not set, it shows the device ID the Sound-Babound Mic driver is found by (`SoundBaboundMic_Device_UID`) instead of the pattern: the app then matches that exact ID, not the name;
 - the input the microphone passthrough would use and its format, including when the default input is the virtual device itself and the app would refuse it;
 - the microphone permission (on macOS). This is the permission of the terminal you run `mic-check` from, not of `Sound-Babound.app`; the app's own tray status line and window show the app's own. Before macOS 14 the permission cannot be read and is reported as unknown;
 - a final verdict, "available", "sounds only" (the call would hear the sounds but not your voice) or "unavailable", with the reasons and what to do about them.
@@ -270,7 +270,7 @@ The button is offered only if all of these hold:
 - the bundled driver has a slice for this Mac's architecture and matches the built-in list exactly;
 - `virtual_device` is not set in the config.
 
-Otherwise the block shows how to install the driver with the scripts. The app runs nothing with administrator rights until you click the button, and it never touches `/Library` at startup. While installing, it keeps its working files in `/Library/Application Support/Sound-Babound`, a folder only root can read, and removes them when it is done; a leftover is removed by the next install.
+Otherwise the block shows how to install the driver with the scripts. The app checks the bundled driver once, at startup: if the button is missing, the log says why at info level (see [Logging](#logging)), and after rebuilding the bundle, quit and restart the app. While the window still says to restart the Mac after an install, the button is disabled until the app sees that the device is missing. The app runs nothing with administrator rights until you click the button, and it never touches `/Library` at startup. While installing, it keeps its working files in `/Library/Application Support/Sound-Babound`, a folder only root can read, and removes them when it is done; a leftover is removed by the next install.
 
 #### Installing the driver with the scripts
 
@@ -354,7 +354,7 @@ The greyed-out status line in the tray menu shows the state of the virtual micro
 | Virtual mic: Sound-Babound Mic (active) | The call mix is going to that device (the name of the matched output). |
 | Virtual mic: … (active, microphone access denied) | The call hears the sounds only. On macOS, allow the microphone as described above. |
 | Virtual mic: … (active, microphone unavailable: *reason*) | The microphone cannot be opened, and the call hears the sounds only. The reason is "default input is the virtual mic device" (choose a real microphone as the default input), "no input device", "input device not found", or "error, see log" (the log has the full error). |
-| Virtual mic: not found, install the Sound-Babound Mic driver / install VB-CABLE from the Sound-Babound window | No output device matches `virtual_device`. The app keeps looking, so installing or plugging in the device is enough (on macOS, an app that was running before the driver was installed may need a restart to see it). |
+| Virtual mic: not found, install the Sound-Babound Mic driver / install VB-CABLE from the Sound-Babound window | No output device matches `virtual_device` (on macOS, while it is not set, no output has the Sound-Babound Mic driver's device ID). The app keeps looking, so installing or plugging in the device is enough (on macOS, an app that was running before the driver was installed may need a restart to see it). |
 | Virtual mic: could not create it, see log | Linux only: `pactl` failed or is missing, or no output matches a custom `virtual_device`. |
 | Virtual mic: error, see log | The virtual device was found but could not be opened. The app keeps retrying. |
 

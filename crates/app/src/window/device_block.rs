@@ -181,6 +181,18 @@ pub fn install_button_text(setup: DeviceSetup) -> &'static str {
     }
 }
 
+/// Whether the install button for `setup` can start an install while the
+/// device is in `presence`: the driver install starts only for an absent
+/// device (`DriverFlow::start`), so its button is disabled otherwise (a
+/// block shown for an unconfirmed install while the presence is unknown);
+/// VB-CABLE's does not depend on the presence.
+pub fn startable(setup: DeviceSetup, presence: Presence) -> bool {
+    match setup {
+        DeviceSetup::Driver { .. } => presence == Presence::Absent,
+        DeviceSetup::VbCable | DeviceSetup::Hint(_) => true,
+    }
+}
+
 /// The post-install note's text for `setup`.
 pub fn note_text(setup: DeviceSetup) -> &'static str {
     match setup {
@@ -900,6 +912,16 @@ mod tests {
     const DRIVER: DeviceSetup = DeviceSetup::Driver {
         hint: "install the Sound-Babound Mic driver",
     };
+
+    #[test]
+    fn only_an_absent_device_lets_the_driver_install_start() {
+        assert!(startable(DRIVER, Presence::Absent));
+        assert!(!startable(DRIVER, Presence::Unknown));
+        assert!(!startable(DRIVER, Presence::Present));
+        for presence in [Presence::Absent, Presence::Unknown, Presence::Present] {
+            assert!(startable(DeviceSetup::VbCable, presence), "{presence:?}");
+        }
+    }
 
     fn mac_target() -> DeviceTarget {
         DeviceTarget {

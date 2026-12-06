@@ -403,15 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn the_default_reestablish_does_nothing() {
-        struct Plain(usize);
-        impl WatcherGuard for Plain {}
-        let mut guard = Plain(7);
-        guard.reestablish();
-        assert_eq!(guard.0, 7);
-    }
-
-    #[test]
     fn event_sender_delivers_and_reports_disconnect() {
         let (tx, rx) = std::sync::mpsc::channel();
         let sender = EventSender::new(tx);

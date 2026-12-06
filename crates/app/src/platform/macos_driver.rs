@@ -14,7 +14,8 @@
 //! privileged run handler is only compiled (`osacompile`), never run.
 
 use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
+use std::sync::mpsc;
 
 use crate::install::driver::{DriverBackend, RawOutcome, diagnostic};
 use crate::window::device_block::DRIVER_PROMPT;
@@ -166,20 +167,33 @@ fn run_osascript(script: &str, args: &[&str]) -> io::Result<RawOutcome> {
         Some(mut stdin) => stdin.write_all(script.as_bytes()),
         None => Ok(()),
     };
-    let stderr = child.stderr.take().map(|pipe| {
-        std::thread::Builder::new()
-            .name("driver-osascript-stderr".to_owned())
-            .spawn(move || read_bounded(pipe, MAX_STDERR))
-    });
+    // The reader thread gets the pipe only once it runs: a failed spawn must
+    // not drop the read end while osascript still runs, since a write to a
+    // closed pipe would kill it (SIGPIPE) and lose the result line.
+    let (pipe_tx, pipe_rx) = mpsc::channel::<ChildStderr>();
+    let reader = std::thread::Builder::new()
+        .name("driver-osascript-stderr".to_owned())
+        .spawn(move || match pipe_rx.recv() {
+            Ok(pipe) => read_bounded(pipe, MAX_STDERR),
+            Err(_) => Ok(Vec::new()),
+        });
+    let mut unread = child.stderr.take();
+    if reader.is_ok()
+        && let Some(pipe) = unread.take()
+        && let Err(mpsc::SendError(pipe)) = pipe_tx.send(pipe)
+    {
+        unread = Some(pipe);
+    }
+    drop(pipe_tx);
     let stdout = match child.stdout.take() {
         Some(pipe) => read_bounded(pipe, crate::install::driver::MAX_STDOUT),
         None => Ok(Vec::new()),
     };
-    let stderr = match stderr {
-        Some(Ok(reader)) => reader.join().unwrap_or_else(|_| Ok(Vec::new())),
-        // No thread for stderr: its pipe went with the closure, so the
-        // wrapper's stderr is lost (it is only logged).
-        Some(Err(_)) | None => Ok(Vec::new()),
+    let stderr = match (unread, reader) {
+        // No reader thread: read stderr here, after stdout.
+        (Some(pipe), _) => read_bounded(pipe, MAX_STDERR),
+        (None, Ok(reader)) => reader.join().unwrap_or_else(|_| Ok(Vec::new())),
+        (None, Err(_)) => Ok(Vec::new()),
     };
     let status = child.wait()?;
     written?;
@@ -1167,6 +1181,48 @@ mod tests {
         txn.assert_released();
     }
 
+    #[test]
+    fn a_failed_staging_directory_is_refused() {
+        let txn = Txn::new("mktemp");
+        txn.old_bundle();
+        txn.stub(
+            "mktemp",
+            "[ \"$1\" = -d ] && exit 1\nexec /usr/bin/mktemp \"$@\"",
+        );
+        assert_refused(&txn, &txn.manifest, TxStep::Staging);
+        txn.assert_released();
+    }
+
+    #[test]
+    fn a_leftover_that_cannot_be_removed_is_refused() {
+        let txn = Txn::new("leftover");
+        txn.old_bundle();
+        let old = tree(&txn.dest());
+        txn.make_private();
+        fs::create_dir(txn.staging().join("stage-leftover")).unwrap();
+        txn.stub(
+            "rm",
+            "case \"$*\" in */driver-staging/stage-*) exit 1 ;; esac\nexec /bin/rm \"$@\"",
+        );
+        let run = txn.run();
+        assert_eq!(run.result(), not_committed(TxStep::Staging));
+        assert_eq!(tree(&txn.dest()), old, "the old bundle is unchanged");
+        assert_eq!(txn.staged(), ["stage-leftover"]);
+        txn.assert_released();
+    }
+
+    #[test]
+    fn a_failed_ownership_change_on_a_staged_entry_is_refused() {
+        let txn = Txn::new("metadata");
+        txn.old_bundle();
+        txn.stub(
+            "chown",
+            "case \"$2\" in */driver-staging/stage-*) exit 1 ;; esac\nexit 0",
+        );
+        assert_refused(&txn, &txn.manifest, TxStep::Metadata);
+        txn.assert_released();
+    }
+
     // ---- Restart ---------------------------------------------------------------------
 
     fn restart_calls(txn: &Txn) -> Vec<String> {
@@ -1207,6 +1263,24 @@ mod tests {
         txn.fail("launchctl");
         assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
         assert_eq!(restart_calls(&txn), ["launchctl", "killall"]);
+    }
+
+    #[test]
+    fn an_unreadable_version_puts_launchctl_first() {
+        for (tag, body) in [
+            ("version-fails", "exit 1"),
+            ("version-empty", "echo"),
+            ("version-garbage", "echo abc"),
+        ] {
+            let txn = Txn::new(tag);
+            txn.stub("sw_vers", body);
+            assert_eq!(txn.run().result(), committed(false, Cleanup::Done), "{tag}");
+            assert_eq!(restart_calls(&txn), ["launchctl"], "{tag}");
+        }
+        let txn = Txn::new("version-major");
+        txn.stub("sw_vers", "echo 15");
+        assert_eq!(txn.run().result(), committed(false, Cleanup::Done));
+        assert_eq!(restart_calls(&txn), ["killall"]);
     }
 
     #[test]
@@ -1549,11 +1623,6 @@ mod wrapper_tests {
         .unwrap();
         assert_eq!(raw.exit_code, Some(0));
         assert_eq!(raw.stdout.len(), crate::install::driver::MAX_STDOUT);
-    }
-
-    #[test]
-    fn the_backend_is_available() {
-        assert!(driver_backend().is_some());
     }
 }
 

@@ -751,24 +751,34 @@ mod tests {
     #[test]
     fn the_test_binary_carries_no_driver() {
         // The test build binds no manifest (and is no app bundle).
-        assert!(bundled(Arch::Arm64).is_err());
+        assert_eq!(bundled(Arch::Arm64), Err(Unavailable::NoManifest));
     }
 
     #[test]
     fn every_reason_reads_as_a_sentence() {
-        for reason in [
-            Unavailable::NoManifest,
-            Unavailable::BadManifest("x".into()),
-            Unavailable::NoExecutable("x".into()),
-            Unavailable::NotInBundle("/x".into()),
-            Unavailable::NoNativeSlice(Arch::Arm64),
-            Unavailable::Missing("/x".into()),
-            Unavailable::Mismatch(Mismatch {
-                path: "a".into(),
-                kind: MismatchKind::Extra,
-            }),
+        for (reason, detail) in [
+            (Unavailable::NoManifest, "no driver manifest"),
+            (Unavailable::BadManifest("bad header".into()), "bad header"),
+            (
+                Unavailable::NoExecutable("no such file".into()),
+                "no such file",
+            ),
+            (Unavailable::NotInBundle("/opt/sb".into()), "/opt/sb"),
+            (Unavailable::NoNativeSlice(Arch::Arm64), "arm64"),
+            (
+                Unavailable::Missing("/A.app/x.driver".into()),
+                "/A.app/x.driver",
+            ),
+            (
+                Unavailable::Mismatch(Mismatch {
+                    path: "Contents/extra".into(),
+                    kind: MismatchKind::Extra,
+                }),
+                "Contents/extra",
+            ),
         ] {
-            assert!(!reason.to_string().is_empty());
+            let text = reason.to_string();
+            assert!(text.contains(detail), "{reason:?}: {text}");
         }
     }
 }

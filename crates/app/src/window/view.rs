@@ -543,7 +543,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| {
                 self.banner(ui, &mut intents);
-                self.device_block(ui, block, &install, &mut intents);
+                self.device_block(ui, block, &install, presence, &mut intents);
                 self.install_note(ui, note, &mut intents);
                 match self.page {
                     Page::List => self.list(ui, &mut intents),
@@ -849,6 +849,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         ui: &mut Ui,
         block: Option<BlockView>,
         install: &InstallView,
+        presence: Presence,
         intents: &mut Vec<Intent>,
     ) {
         #[cfg(test)]
@@ -905,10 +906,12 @@ impl<S: AuditionSpawner> WindowView<S> {
             match block.offer() {
                 Some(Offer::Button) => {
                     let text = device_block::install_button_text(self.platform.setup);
-                    let response = ui.add_enabled(lines.button_enabled, Button::new(text));
+                    let enabled = lines.button_enabled
+                        && device_block::startable(self.platform.setup, presence);
+                    let response = ui.add_enabled(enabled, Button::new(text));
                     #[cfg(test)]
                     {
-                        self.last_install_button = Some((response.rect, lines.button_enabled));
+                        self.last_install_button = Some((response.rect, enabled));
                         self.last_install_button_text = Some(text);
                     }
                     if response.clicked() {
@@ -3091,6 +3094,23 @@ mod tests {
             click_at(&ctx, &mut view, &mut host, rect.center());
             assert_eq!(host.installs, 1, "{note:?}");
         }
+    }
+
+    #[test]
+    fn an_unconfirmed_driver_install_disables_the_button_unless_the_device_is_absent() {
+        let install = InstallView {
+            state: InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+            running: false,
+        };
+        let (ctx, mut view, mut host) = driver_view(install.clone(), Presence::Unknown);
+        assert!(view.last_block.is_some());
+        let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+        assert!(!enabled);
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.installs, 0);
+
+        let (_ctx, view, _host) = driver_view(install, Presence::Absent);
+        assert_eq!(button_enabled(&view), Some(true));
     }
 
     /// A fake-clock driver flow through one attempt, drawn at each step:
