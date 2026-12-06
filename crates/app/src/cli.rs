@@ -13,15 +13,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use babound_engine::{Engine, MicSettings, Sound, probe_mic};
+use babound_engine::{Engine, MicSettings, MicStatus, Sound, StartError, probe_mic};
 use clap::{Parser, Subcommand};
 
 use crate::actions::mic_settings;
 use crate::config::{MicConfig, SoundSource};
-use crate::mic_report::{check_with, format_mic_check, mic_config_at};
+use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
+use crate::mic_report::{PlayConfig, check_with, format_mic_check, mic_config_at, play_config_at};
 use crate::platform;
 
-#[derive(Debug, Parser, PartialEq, Eq)]
+#[derive(Debug, Parser, PartialEq)]
 #[command(name = "sound-babound", version, about)]
 pub struct Cli {
     /// Subcommand to run. Omit it to start the soundboard (its window and tray).
@@ -29,7 +30,7 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-#[derive(Debug, Subcommand, PartialEq, Eq)]
+#[derive(Debug, Subcommand, PartialEq)]
 pub enum Command {
     /// Play a sound through the default output device and exit. With
     /// `[mic] enabled = true` in the config it also plays on the virtual mic.
@@ -43,6 +44,15 @@ pub enum Command {
         /// whatever `[mic] enabled` says.
         #[arg(long)]
         output_only: bool,
+        /// The master volume, from 0 to 4 (1 is the file's own level);
+        /// overrides the config's `master_gain`.
+        #[arg(long, value_name = "G", value_parser = parse_gain, allow_negative_numbers = true)]
+        master_gain: Option<f32>,
+        /// The sound's own volume, from 0 to 4, applied on top of the master
+        /// volume.
+        #[arg(long, value_name = "G", value_parser = parse_gain, default_value_t = 1.0,
+              allow_negative_numbers = true)]
+        gain: f32,
     },
     /// Check the virtual mic setup: the virtual device, the microphone input
     /// and the microphone permission. Opens no stream and plays nothing;
@@ -76,17 +86,40 @@ const MAX_OUTPUT_LATENCY: Duration = Duration::from_secs(5);
 /// so without a limit `play` would wait forever.
 const FINISH_MARGIN: Duration = Duration::from_secs(10);
 
+/// Parses a `--master-gain` or `--gain` value: a finite number, clamped to
+/// [`MIN_GAIN`, `MAX_GAIN`].
+fn parse_gain(text: &str) -> Result<f32, String> {
+    let gain: f32 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("{text:?} is not a number"))?;
+    if !gain.is_finite() {
+        return Err(format!("{text:?} is not a finite number"));
+    }
+    Ok(gain.clamp(MIN_GAIN, MAX_GAIN))
+}
+
+/// The volumes of a headless play.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayGains {
+    /// `--master-gain`, overriding the config's `master_gain`.
+    pub master: Option<f32>,
+    /// `--gain`, the sound's own gain.
+    pub sound: f32,
+}
+
 /// Plays `file` (or the built-in Rimshot) through the default output device and
 /// returns once it has finished. With the mic enabled in the config, it also
-/// plays on the virtual mic, unless `output_only` is set.
+/// plays on the virtual mic, unless `output_only` is set. It plays at the
+/// config's `master_gain` (or `gains.master`) times `gains.sound`.
 ///
 /// The sound is decoded before any audio starts, so a bad file fails fast
 /// with an error that names it. Ctrl+C terminates the process the default
 /// way.
-pub fn run_play(file: Option<PathBuf>, output_only: bool) -> Result<()> {
+pub fn run_play(file: Option<PathBuf>, output_only: bool, gains: PlayGains) -> Result<()> {
     let sound = load_play_sound(file.as_deref())?;
-    let (_, mic, notes) = cli_mic_config();
-    let mic = play_mic_config(mic, output_only);
+    let (config, notes) = cli_play_config();
+    let config = play_config(config, output_only, gains);
     for note in &notes {
         tracing::info!("{note}");
     }
@@ -95,32 +128,112 @@ pub fn run_play(file: Option<PathBuf>, output_only: bool) -> Result<()> {
         frames = sound.frames(),
         sample_rate = sound.sample_rate(),
         channels = sound.channels(),
-        mic = mic.enabled,
+        mic = config.mic.enabled,
+        master_gain = config.master_gain,
+        gain = gains.sound,
         "playing"
     );
 
     let mut engine = Engine::start().context("failed to start the audio engine")?;
-    let outcome = play_to_end(&mut engine, &sound, &mic);
+    let outcome = play_to_end(&mut engine, &sound, &config, gains.sound);
     engine.shutdown();
     outcome
 }
 
-/// Starts the mic path if `mic` is enabled, waits for the output streams,
-/// plays `sound` and waits until it has finished and the outputs have had
-/// time to drain.
+/// The play config a `play` runs with: the mic off with `output_only` (see
+/// [`play_mic_config`]) and the master gain overridden by `gains.master`.
+fn play_config(config: PlayConfig, output_only: bool, gains: PlayGains) -> PlayConfig {
+    PlayConfig {
+        master_gain: gains.master.unwrap_or(config.master_gain),
+        mic: play_mic_config(config.mic, output_only),
+    }
+}
+
+/// The [`Engine`] methods a headless play uses, so [`play_to_end`] can be
+/// tested with a fake engine.
+trait PlayEngine {
+    fn set_master_gain(&self, gain: f32) -> bool;
+    fn set_mic(&mut self, settings: Option<MicSettings>) -> Result<(), StartError>;
+    fn has_output(&self) -> bool;
+    fn has_mic_output(&self) -> bool;
+    fn mic_status(&self) -> MicStatus;
+    fn commands_applied(&self) -> u64;
+    fn play(&self, sound: &Sound, gain: f32) -> bool;
+    fn active_voices(&self) -> usize;
+    fn output_latency(&self) -> Duration;
+}
+
+impl PlayEngine for Engine {
+    fn set_master_gain(&self, gain: f32) -> bool {
+        Engine::set_master_gain(self, gain)
+    }
+    fn set_mic(&mut self, settings: Option<MicSettings>) -> Result<(), StartError> {
+        Engine::set_mic(self, settings)
+    }
+    fn has_output(&self) -> bool {
+        Engine::has_output(self)
+    }
+    fn has_mic_output(&self) -> bool {
+        Engine::has_mic_output(self)
+    }
+    fn mic_status(&self) -> MicStatus {
+        Engine::mic_status(self)
+    }
+    fn commands_applied(&self) -> u64 {
+        Engine::commands_applied(self)
+    }
+    fn play(&self, sound: &Sound, gain: f32) -> bool {
+        Engine::play(self, sound, gain)
+    }
+    fn active_voices(&self) -> usize {
+        Engine::active_voices(self)
+    }
+    fn output_latency(&self) -> Duration {
+        Engine::output_latency(self)
+    }
+}
+
+/// Sets the master gain, waits for the monitor, starts the mic path if
+/// `config.mic` is enabled, plays `sound` at `sound_gain` and waits until it
+/// has finished and the outputs have had time to drain.
 ///
-/// The mic path runs without the capture: a headless play only puts the
-/// sound on the virtual mic, so it never opens the microphone (or asks for
-/// its permission). It does not create the Linux virtual device either; that
-/// is the tray's job.
-fn play_to_end(engine: &mut Engine, sound: &Sound, mic: &MicConfig) -> Result<()> {
+/// The master gain is set before the mic path starts, so both paths play at
+/// it (a mic path starts at the engine's current master gain). The mic path
+/// runs without the capture: a headless play only puts the sound on the
+/// virtual mic, so it never opens the microphone (or asks for its
+/// permission). It does not create the Linux virtual device either; that is
+/// the tray's job.
+fn play_to_end(
+    engine: &mut impl PlayEngine,
+    sound: &Sound,
+    config: &PlayConfig,
+    sound_gain: f32,
+) -> Result<()> {
+    let mic = &config.mic;
+    // Counted before the gain is queued: once the count has moved past it,
+    // the monitor has applied the gain, so it cannot be mistaken for the
+    // play's own command below.
+    let before_gain = engine.commands_applied();
+    let gain_queued = engine.set_master_gain(config.master_gain);
+    if !gain_queued {
+        tracing::warn!("the engine rejected the master gain; playing at full volume");
+    }
+    // A play queued while no stream runs is dropped, so wait for one first.
+    wait_for_output(|| engine.has_output(), POLL_INTERVAL, START_TIMEOUT)?;
+    if gain_queued
+        && !poll_until(
+            || engine.commands_applied() > before_gain,
+            POLL_INTERVAL,
+            START_TIMEOUT,
+        )
+    {
+        tracing::warn!("the output did not apply the master gain in time");
+    }
     if let Some(settings) = headless_mic_settings(mic)
         && let Err(err) = engine.set_mic(Some(settings))
     {
         tracing::warn!(error = %err, "cannot start the virtual mic; playing on the monitor only");
     }
-    // A play queued while no stream runs is dropped, so wait for one first.
-    wait_for_output(|| engine.has_output(), POLL_INTERVAL, START_TIMEOUT)?;
     if mic.enabled && !poll_until(|| engine.has_mic_output(), POLL_INTERVAL, MIC_START_TIMEOUT) {
         tracing::warn!(
             status = ?engine.mic_status(),
@@ -135,7 +248,7 @@ fn play_to_end(engine: &mut Engine, sound: &Sound, mic: &MicConfig) -> Result<()
     // Each running path applies the play once.
     let expected = 1 + u64::from(engine.has_mic_output());
     let baseline = engine.commands_applied();
-    if !engine.play(sound, 1.0) {
+    if !engine.play(sound, sound_gain) {
         bail!("the engine rejected the play command: the output stream went away");
     }
     wait_for_playback(
@@ -191,6 +304,20 @@ pub fn run_mic_check() -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// The play config the CLI uses, from the config file at its usual path,
+/// with notes on anything that made it fall back. The file is never created.
+fn cli_play_config() -> (PlayConfig, Vec<String>) {
+    match crate::paths::config_file() {
+        Ok(path) => play_config_at(&path),
+        Err(err) => (
+            PlayConfig::default(),
+            vec![format!(
+                "cannot locate the config file ({err:#}); using the defaults (mic off)"
+            )],
+        ),
+    }
 }
 
 /// The `[mic]` table the CLI uses, from the config file at its usual path,
@@ -321,9 +448,15 @@ fn wait_for_playback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use crate::test_support::TempDir;
+
+    /// The gains of a `play` without the gain flags.
+    const DEFAULT_GAINS: PlayGains = PlayGains {
+        master: None,
+        sound: 1.0,
+    };
 
     /// A finish timeout no test reaches.
     const LONG: Duration = Duration::from_secs(60);
@@ -341,7 +474,9 @@ mod tests {
             cli.command,
             Some(Command::Play {
                 file: None,
-                output_only: false
+                output_only: false,
+                master_gain: None,
+                gain: 1.0
             })
         );
     }
@@ -353,7 +488,9 @@ mod tests {
             cli.command,
             Some(Command::Play {
                 file: None,
-                output_only: true
+                output_only: true,
+                master_gain: None,
+                gain: 1.0
             })
         );
     }
@@ -367,7 +504,9 @@ mod tests {
             cli.command,
             Some(Command::Play {
                 file: Some(PathBuf::from("builtin:airhorn")),
-                output_only: true
+                output_only: true,
+                master_gain: None,
+                gain: 1.0
             })
         );
     }
@@ -379,7 +518,9 @@ mod tests {
             cli.command,
             Some(Command::Play {
                 file: Some(PathBuf::from("-odd.wav")),
-                output_only: false
+                output_only: false,
+                master_gain: None,
+                gain: 1.0
             })
         );
     }
@@ -391,7 +532,9 @@ mod tests {
             cli.command,
             Some(Command::Play {
                 file: Some(PathBuf::from("path.wav")),
-                output_only: false
+                output_only: false,
+                master_gain: None,
+                gain: 1.0
             })
         );
     }
@@ -412,7 +555,7 @@ mod tests {
         let path = dir.path().join("not-audio.wav");
         std::fs::write(&path, b"this is definitely not a wav file").unwrap();
         // Decoding fails before the engine starts, so no audio is touched.
-        let err = run_play(Some(path.clone()), false).unwrap_err();
+        let err = run_play(Some(path.clone()), false, DEFAULT_GAINS).unwrap_err();
         let message = format!("{err:#}");
         assert!(
             message.contains(&path.display().to_string()),
@@ -424,7 +567,10 @@ mod tests {
     fn run_play_on_missing_file_names_the_file() {
         let dir = TempDir::new("play-missing");
         let path = dir.path().join("missing.flac");
-        let message = format!("{:#}", run_play(Some(path.clone()), false).unwrap_err());
+        let message = format!(
+            "{:#}",
+            run_play(Some(path.clone()), false, DEFAULT_GAINS).unwrap_err()
+        );
         assert!(message.contains(&path.display().to_string()), "{message}");
     }
 
@@ -732,5 +878,229 @@ mod tests {
         let expected = sound.frames() as f64 / f64::from(sound.sample_rate());
         assert!((sound_duration(&sound).as_secs_f64() - expected).abs() < 1e-9);
         assert!(sound_duration(&sound) > Duration::ZERO);
+    }
+
+    #[test]
+    fn play_gain_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "sound-babound",
+            "play",
+            "--master-gain",
+            "0.8",
+            "--gain",
+            "1.5",
+            "builtin:airhorn",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.command,
+            Some(Command::Play {
+                file: Some(PathBuf::from("builtin:airhorn")),
+                output_only: false,
+                master_gain: Some(0.8),
+                gain: 1.5
+            })
+        );
+    }
+
+    #[test]
+    fn play_gain_flags_are_clamped() {
+        let cli = Cli::try_parse_from([
+            "sound-babound",
+            "play",
+            "--master-gain",
+            "9",
+            "--gain",
+            "-1",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.command,
+            Some(Command::Play {
+                file: None,
+                output_only: false,
+                master_gain: Some(MAX_GAIN),
+                gain: MIN_GAIN
+            })
+        );
+        let cli = Cli::try_parse_from(["sound-babound", "play", "--gain=-0.5"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Play { gain, .. }) if gain == MIN_GAIN));
+    }
+
+    #[test]
+    fn play_gain_flags_refuse_a_non_finite_value() {
+        for flag in ["--master-gain", "--gain"] {
+            for value in ["NaN", "nan", "inf", "-inf", "loud", ""] {
+                let arg = format!("{flag}={value}");
+                let err = Cli::try_parse_from(["sound-babound", "play", &arg]).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{arg}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gain_parser_clamps_and_refuses() {
+        assert_eq!(parse_gain("0.25"), Ok(0.25));
+        assert_eq!(parse_gain(" 2 "), Ok(2.0));
+        assert_eq!(parse_gain("4.5"), Ok(MAX_GAIN));
+        assert_eq!(parse_gain("-3"), Ok(MIN_GAIN));
+        assert!(parse_gain("NaN").is_err());
+        assert!(parse_gain("infinity").is_err());
+        assert!(parse_gain("1e40").is_err());
+    }
+
+    #[test]
+    fn the_flags_override_the_config() {
+        let config = PlayConfig {
+            master_gain: 0.8,
+            mic: MicConfig {
+                enabled: true,
+                ..MicConfig::default()
+            },
+        };
+        let kept = play_config(config.clone(), false, DEFAULT_GAINS);
+        assert_eq!(kept, config);
+        let gains = PlayGains {
+            master: Some(0.3),
+            sound: 2.0,
+        };
+        let overridden = play_config(config.clone(), true, gains);
+        assert_eq!(overridden.master_gain, 0.3);
+        assert!(!overridden.mic.enabled);
+    }
+
+    /// What the fake engine was asked, in order.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Call {
+        MasterGain(f32),
+        Mic(Option<MicSettings>),
+        Play(f32),
+    }
+
+    /// An engine whose outputs are always up and apply every command at
+    /// once; a play finishes as soon as it is applied.
+    #[derive(Default)]
+    struct FakeEngine {
+        calls: RefCell<Vec<Call>>,
+        mic: bool,
+        applied: Cell<u64>,
+    }
+
+    impl FakeEngine {
+        fn paths(&self) -> u64 {
+            1 + u64::from(self.mic)
+        }
+    }
+
+    impl PlayEngine for FakeEngine {
+        fn set_master_gain(&self, gain: f32) -> bool {
+            self.calls.borrow_mut().push(Call::MasterGain(gain));
+            self.applied.set(self.applied.get() + self.paths());
+            true
+        }
+        fn set_mic(&mut self, settings: Option<MicSettings>) -> Result<(), StartError> {
+            self.mic = settings.is_some();
+            self.calls.borrow_mut().push(Call::Mic(settings));
+            Ok(())
+        }
+        fn has_output(&self) -> bool {
+            true
+        }
+        fn has_mic_output(&self) -> bool {
+            self.mic
+        }
+        fn mic_status(&self) -> MicStatus {
+            MicStatus::Off
+        }
+        fn commands_applied(&self) -> u64 {
+            self.applied.get()
+        }
+        fn play(&self, _sound: &Sound, gain: f32) -> bool {
+            self.calls.borrow_mut().push(Call::Play(gain));
+            self.applied.set(self.applied.get() + self.paths());
+            true
+        }
+        fn active_voices(&self) -> usize {
+            0
+        }
+        fn output_latency(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    /// Plays Rimshot on a fake engine and returns its calls.
+    fn fake_play(config: &PlayConfig, sound_gain: f32) -> Vec<Call> {
+        let sound = load_play_sound(None).unwrap();
+        let mut engine = FakeEngine::default();
+        play_to_end(&mut engine, &sound, config, sound_gain).unwrap();
+        engine.calls.into_inner()
+    }
+
+    #[test]
+    fn a_monitor_only_play_sets_the_master_gain_first() {
+        let config = PlayConfig {
+            master_gain: 0.8,
+            mic: MicConfig::default(),
+        };
+        assert_eq!(
+            fake_play(&config, 1.0),
+            vec![Call::MasterGain(0.8), Call::Play(1.0)]
+        );
+    }
+
+    #[test]
+    fn a_mic_play_sets_the_master_gain_before_the_mic_path() {
+        let mic = MicConfig {
+            enabled: true,
+            sound_gain: 0.7,
+            mic_gain: 1.3,
+            ..MicConfig::default()
+        };
+        let config = PlayConfig {
+            master_gain: 0.8,
+            mic: mic.clone(),
+        };
+        let calls = fake_play(&config, 1.0);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[0], Call::MasterGain(0.8));
+        let Call::Mic(Some(settings)) = &calls[1] else {
+            panic!("no mic start: {calls:?}");
+        };
+        assert!(!settings.capture);
+        assert_eq!(settings.sound_gain, 0.7);
+        assert_eq!(settings.device_match, mic.virtual_device);
+        assert_eq!(calls[2], Call::Play(1.0));
+    }
+
+    #[test]
+    fn the_gain_flags_reach_the_engine() {
+        let config = PlayConfig {
+            master_gain: 0.8,
+            mic: MicConfig {
+                enabled: true,
+                ..MicConfig::default()
+            },
+        };
+        let gains = PlayGains {
+            master: Some(0.25),
+            sound: 1.5,
+        };
+        let config = play_config(config, false, gains);
+        let calls = fake_play(&config, gains.sound);
+        assert_eq!(calls.first(), Some(&Call::MasterGain(0.25)));
+        assert_eq!(calls.last(), Some(&Call::Play(1.5)));
+        // With --output-only the mic path never starts.
+        let config = PlayConfig {
+            master_gain: 0.8,
+            mic: MicConfig {
+                enabled: true,
+                ..MicConfig::default()
+            },
+        };
+        let config = play_config(config, true, gains);
+        assert_eq!(
+            fake_play(&config, gains.sound),
+            vec![Call::MasterGain(0.25), Call::Play(1.5)]
+        );
     }
 }

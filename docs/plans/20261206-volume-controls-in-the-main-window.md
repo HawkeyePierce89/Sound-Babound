@@ -116,16 +116,16 @@ Design decisions:
 - Modify: `crates/app/src/main.rs`
 - Modify: `crates/app/src/mic_report.rs`
 
-- [ ] read the play config, `PlayConfig { master_gain, mic }` with notes, through the same no-create read as `mic_config_at` (share the file read and parse). A missing or malformed file, or no path, gives `DEFAULT_MASTER_GAIN` and the default mic
-- [ ] `Command::Play` gains `--master-gain <G>` (overrides the config's master gain) and `--gain <G>` (the sound's own gain, default 1.0). Both are parsed by one value parser that refuses a non-finite value and clamps to 0..4. Drop `Eq` from the `Cli`/`Command` derives (f32), and update `main.rs`
-- [ ] `play_to_end` goes through a small `PlayEngine` trait (the `Engine` methods it uses, plus `set_master_gain`), implemented for `Engine`. It sets the master gain before `set_mic`, so both paths use it, and plays at the sound gain. The mic path still never captures and still honours `sound_gain`
-- [ ] tests with a fake `PlayEngine`:
+- [x] read the play config, `PlayConfig { master_gain, mic }` with notes, through the same no-create read as `mic_config_at` (share the file read and parse). A missing or malformed file, or no path, gives `DEFAULT_MASTER_GAIN` and the default mic
+- [x] `Command::Play` gains `--master-gain <G>` (overrides the config's master gain) and `--gain <G>` (the sound's own gain, default 1.0). Both are parsed by one value parser that refuses a non-finite value and clamps to 0..4. Drop `Eq` from the `Cli`/`Command` derives (f32), and update `main.rs`
+- [x] `play_to_end` goes through a small `PlayEngine` trait (the `Engine` methods it uses, plus `set_master_gain`), implemented for `Engine`. It sets the master gain before `set_mic`, so both paths use it, and plays at the sound gain. The mic path still never captures and still honours `sound_gain`
+- [x] tests with a fake `PlayEngine`:
   - the config's master gain is set before the play, on the monitor-only path and on the mic path
   - the mic path's settings have `capture: false` and the config's `sound_gain`
   - `--master-gain` and `--gain` override and reach the engine
   - the config read without a file and with a malformed file gives 0.5 and creates no file
   - CLI parse tests for the new flags (clamped value, refused NaN)
-- [ ] run `cargo test --workspace`; it must pass before Task 5
+- [x] run `cargo test --workspace`; it must pass before Task 5
 
 ### Task 5: Window model: volume mapping and the audition gain
 
