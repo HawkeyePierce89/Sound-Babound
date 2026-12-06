@@ -190,8 +190,8 @@ pub struct RawOutcome {
 impl RawOutcome {
     /// The outcome of a wrapper that exited with `exit_code` and printed
     /// `stdout`: cut to [`MAX_STDOUT`] bytes, invalid UTF-8 replaced.
-    // Built by the macOS backend (Task 7); until then only the tests do.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // Only the macOS backend builds one (and the tests).
+    #[allow(dead_code)]
     pub fn new(exit_code: Option<i32>, stdout: &[u8]) -> RawOutcome {
         let kept = stdout.get(..MAX_STDOUT).unwrap_or(stdout);
         RawOutcome {

@@ -983,7 +983,7 @@ fn the_guard_uses_the_same_lock_path_as_the_apps_root_transaction() {
     let euid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
     let output = Command::new("/usr/bin/env")
         .args(["-i", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"])
-        .args(["/bin/sh", "-p", "-c", TRANSACTION])
+        .args(["/bin/bash", "-p", "-c", TRANSACTION])
         .arg("sound-babound-driver-install")
         .arg("test")
         .arg(&root)

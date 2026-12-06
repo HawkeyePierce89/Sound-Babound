@@ -40,6 +40,8 @@ pub use macos::{
     virtual_device_missing_hint, virtual_device_setup, virtual_input_exclusions, virtual_mic_hint,
     virtual_mic_not_found, with_tray_icon,
 };
+#[cfg(target_os = "macos")]
+pub use macos_driver::driver_backend;
 #[cfg(target_os = "windows")]
 pub use windows::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "windows")]
@@ -63,9 +65,10 @@ pub fn driver_payload() -> Option<Result<DriverPayload, Unavailable>> {
 }
 
 /// What installs the bundled Sound-Babound Mic driver: the elevated
-/// transaction and the audio server's processes. `None` until the macOS
-/// backend lands (Task 7), which fails a driver install attempt just as a
-/// missing [`installer_os`] fails a VB-CABLE one.
+/// transaction and the audio server's processes. Only macOS has one; `None`
+/// fails a driver install attempt just as a missing [`installer_os`] fails a
+/// VB-CABLE one.
+#[cfg(not(target_os = "macos"))]
 pub fn driver_backend() -> Option<Box<dyn crate::install::driver::DriverBackend>> {
     None
 }

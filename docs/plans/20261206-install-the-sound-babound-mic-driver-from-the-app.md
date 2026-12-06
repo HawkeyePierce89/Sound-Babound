@@ -103,11 +103,11 @@ The Windows install's behaviour and its tests do not change.
 - `build_command` builds this command:
 
   ```
-  /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C /bin/sh -p -c <quoted form of txn> sound-babound-driver-install system <quoted form of source> <quoted form of manifest>
+  /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C /bin/bash -p -c <quoted form of txn> sound-babound-driver-install system <quoted form of source> <quoted form of manifest>
   ```
 
 - **How the command keeps root.** The plan does not assume which uids `do shell script … with administrator privileges` sets. Apple documents an effective uid of root, and the real uid may stay the user's. Two rules follow:
-  - `env -i` does not change uids. The nested `/bin/sh` runs with `-p`, so whichever shell `/bin/sh` selects (bash, dash or zsh) does not reset the effective uid to the real one when the two differ.
+  - `env -i` does not change uids. The nested shell is `/bin/bash` by its own path, run with `-p`, so it does not reset the effective uid to the real one when the two differ. It is never `/bin/sh`: that shim may select dash, whose macOS build rejects `-p` (found while testing Task 6), so the command would fail there.
   - Inside the transaction no further shell is ever started. The bounded copy jobs are subshells, which are forks and not new shell invocations. Every other program it runs is a plain, non-setuid system tool, which inherits both uids.
 
   The transaction checks the result itself, as its first step: see the privilege check below.
@@ -620,30 +620,30 @@ The Windows install's behaviour and its tests do not change.
 ### Task 7: The elevation wrapper and the macOS backend
 
 **Files:**
-- Create: `crates/app/macos/driver-install.applescript` (the shared handlers and the privileged `run` handler, as separate embedded constants)
+- Create: `crates/app/macos/driver-install.applescript` (the shared handlers) and `crates/app/macos/driver-install-run.applescript` (the privileged `run` handler), as separate embedded constants
 - Modify:
   - `crates/app/src/platform/macos_driver.rs`
   - `crates/app/src/platform/macos.rs`
   - `crates/app/src/platform/mod.rs`
 
-- [ ] The wrapper text, as designed:
-  - `build_command(argv)` uses `quoted form of` for every value and the fixed `env -i … /bin/sh -p -c` prefix;
+- [x] The wrapper text, as designed:
+  - `build_command(argv)` uses `quoted form of` for every value and the fixed `env -i … /bin/bash -p -c` prefix;
   - the error classification returns the header lines;
   - the privileged `run` handler passes `system`, `DRIVER_PROMPT` and `without altering line endings`.
-- [ ] `MacDriverBackend::run_elevated`:
+- [x] `MacDriverBackend::run_elevated`:
   - spawns `/usr/bin/osascript -` with a cleared environment;
   - writes the script to stdin;
   - passes the transaction text, the source path and the manifest as arguments;
   - waits on the runner thread, reads stdout and stderr with bounds, and never kills the child.
 
   `platform::driver_backend()` returns it on macOS.
-- [ ] Serialization test (macOS):
+- [x] Serialization test (macOS):
   - It runs real `osascript` with the production handlers plus a test-only, non-privileged `run` handler.
   - The transaction text is replaced by a harmless receiver that prints `$#` and each argument in hex.
   - A source path with spaces, quotes, `$`, backticks, newlines and a leading dash must arrive as exactly one unchanged argument. Every other argument, and the fixed prefix with `-p`, must be unchanged.
   - A second test checks the classification lines with a receiver that exits non-zero.
-- [ ] A text test checks that the privileged handler names `system`, `with administrator privileges` and `DRIVER_PROMPT`, and that `build_command`'s prefix runs `/bin/sh -p -c`. It is never run.
-- [ ] Run the gates.
+- [x] A text test checks that the privileged handler names `system`, `with administrator privileges` and `DRIVER_PROMPT`, and that `build_command`'s prefix runs `/bin/bash -p -c` (see Elevation for why not `/bin/sh`). It is never run; it is only compiled with `osacompile`.
+- [x] Run the gates.
 
 ### Task 8: Confirm the audio server's replacement
 

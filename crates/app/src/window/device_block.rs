@@ -98,8 +98,8 @@ pub const DRIVER_ENABLES: &str = "Installing it turns \"Mic to call\" on when it
 pub const DRIVER_INSTALL_BUTTON: &str = "Install Sound-Babound Mic";
 
 /// The text of the administrator authorization dialog.
-// The elevation wrapper (Task 7) passes it to the dialog.
-#[cfg_attr(not(test), allow(dead_code))]
+// Only the macOS elevation wrapper shows it (and the tests check it).
+#[allow(dead_code)]
 pub const DRIVER_PROMPT: &str = "Sound-Babound wants to install its audio driver, Sound-Babound \
                                  Mic, so that call apps can use it as a microphone.";
 

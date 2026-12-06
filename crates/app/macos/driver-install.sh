@@ -1,8 +1,9 @@
 # The Sound-Babound Mic driver install's root transaction. POSIX sh, run as
 #
-#   /bin/sh -p -c <this text> sound-babound-driver-install <profile…> <source> <manifest>
+#   /bin/bash -p -c <this text> sound-babound-driver-install <profile…> <source> <manifest>
 #
-# by the elevation wrapper (`do shell script … with administrator
+# (bash by its own path, since /bin/sh may select dash, which has no -p) by
+# the elevation wrapper (`do shell script … with administrator
 # privileges`), with the profile `system`, or by the app's tests with the
 # profile `test <root> <bin> <expected-euid>`, unprivileged, in a temp dir.
 # <source> is the absolute path of the bundled SoundBaboundMic.driver and
