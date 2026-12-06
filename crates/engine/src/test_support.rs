@@ -39,6 +39,8 @@ struct WatcherState {
     senders: Vec<EventSender>,
     started: usize,
     guards_dropped: usize,
+    /// Calls of `WatcherGuard::reestablish`, over every guard.
+    reestablished: usize,
     fail: bool,
 }
 
@@ -69,11 +71,20 @@ impl FakeWatcher {
     pub(crate) fn guards_dropped(&self) -> usize {
         lock(&self.0).guards_dropped
     }
+
+    /// How often a guard of this watcher was asked to re-establish.
+    pub(crate) fn reestablished(&self) -> usize {
+        lock(&self.0).reestablished
+    }
 }
 
 struct FakeGuard(Arc<Mutex<WatcherState>>);
 
-impl WatcherGuard for FakeGuard {}
+impl WatcherGuard for FakeGuard {
+    fn reestablish(&mut self) {
+        lock(&self.0).reestablished += 1;
+    }
+}
 
 impl Drop for FakeGuard {
     fn drop(&mut self) {

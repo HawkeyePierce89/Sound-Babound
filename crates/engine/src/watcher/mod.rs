@@ -53,16 +53,22 @@ pub enum DeviceEvent {
     DeviceRemoved,
     /// A device changed state (enabled, disabled, unplugged, ...).
     DeviceStateChanged,
+    /// The audio server restarted (macOS `coreaudiod`, for example after a
+    /// driver install). Every stream is rebuilt, and the supervisor asks its
+    /// watcher to re-establish its registrations first
+    /// ([`WatcherGuard::reestablish`]), since the old server's are gone.
+    ServiceRestarted,
 }
 
 impl DeviceEvent {
     /// Every variant, for exhaustive tests.
-    pub const ALL: [DeviceEvent; 5] = [
+    pub const ALL: [DeviceEvent; 6] = [
         DeviceEvent::DefaultOutputChanged,
         DeviceEvent::DefaultInputChanged,
         DeviceEvent::DeviceListChanged,
         DeviceEvent::DeviceRemoved,
         DeviceEvent::DeviceStateChanged,
+        DeviceEvent::ServiceRestarted,
     ];
 
     /// How a supervisor of `role` reacts to this event.
@@ -74,10 +80,12 @@ impl DeviceEvent {
     /// - Capture: a default-input change always rebuilds, a default-output
     ///   change is ignored.
     ///
-    /// For every role, list, state and removal events are identity-checked.
+    /// For every role, list, state and removal events are identity-checked,
+    /// and an audio server restart always rebuilds.
     pub fn rebuild_policy(self, role: StreamRole) -> RebuildPolicy {
         use RebuildPolicy::{Always, IfIdentityChanged, Ignore};
         match (self, role) {
+            (DeviceEvent::ServiceRestarted, _) => Always,
             (
                 DeviceEvent::DeviceListChanged
                 | DeviceEvent::DeviceStateChanged
@@ -128,7 +136,13 @@ impl EventSender {
 }
 
 /// Keeps a watcher registered. Dropping it unregisters.
-pub trait WatcherGuard {}
+pub trait WatcherGuard {
+    /// Register again after the audio server restarted
+    /// ([`DeviceEvent::ServiceRestarted`]), whose registrations died with the
+    /// old server. Called on the supervisor thread. The default does
+    /// nothing, for watchers whose registrations survive a restart.
+    fn reestablish(&mut self) {}
+}
 
 /// A source of device-change notifications.
 ///
@@ -184,12 +198,13 @@ mod tests {
     const OUTPUT_DEFAULT: RolePolicies = [Always, Ignore, Ignore];
     const INPUT_DEFAULT: RolePolicies = [Ignore, Ignore, Always];
     const IDENTITY: RolePolicies = [IfIdentityChanged, IfIdentityChanged, IfIdentityChanged];
+    const RESTART: RolePolicies = [Always, Always, Always];
 
     /// Every OS notification the platform watchers translate, the event it
     /// becomes and the policy that event must have for each role. (Windows'
     /// `OnPropertyValueChanged` is ignored and so emits nothing.) Platform
     /// test modules check their own mapping against this table.
-    pub(crate) const PLATFORM_EVENT_TABLE: [(&str, DeviceEvent, RolePolicies); 11] = [
+    pub(crate) const PLATFORM_EVENT_TABLE: [(&str, DeviceEvent, RolePolicies); 12] = [
         (
             "macos:DefaultOutputDevice",
             DeviceEvent::DefaultOutputChanged,
@@ -201,6 +216,11 @@ mod tests {
             INPUT_DEFAULT,
         ),
         ("macos:Devices", DeviceEvent::DeviceListChanged, IDENTITY),
+        (
+            "macos:ServiceRestarted",
+            DeviceEvent::ServiceRestarted,
+            RESTART,
+        ),
         (
             "windows:OnDefaultDeviceChanged(eRender)",
             DeviceEvent::DefaultOutputChanged,
@@ -297,6 +317,7 @@ mod tests {
                 DeviceEvent::DeviceListChanged => IfIdentityChanged,
                 DeviceEvent::DeviceRemoved => IfIdentityChanged,
                 DeviceEvent::DeviceStateChanged => IfIdentityChanged,
+                DeviceEvent::ServiceRestarted => Always,
             };
             assert_eq!(
                 event.rebuild_policy(StreamRole::Monitor),
@@ -314,6 +335,7 @@ mod tests {
                 DeviceEvent::DeviceListChanged
                 | DeviceEvent::DeviceRemoved
                 | DeviceEvent::DeviceStateChanged => IfIdentityChanged,
+                DeviceEvent::ServiceRestarted => Always,
             };
             assert_eq!(
                 event.rebuild_policy(StreamRole::MicSink),
@@ -327,7 +349,7 @@ mod tests {
     fn capture_follows_the_default_input() {
         for event in DeviceEvent::ALL {
             let expected = match event {
-                DeviceEvent::DefaultInputChanged => Always,
+                DeviceEvent::DefaultInputChanged | DeviceEvent::ServiceRestarted => Always,
                 DeviceEvent::DefaultOutputChanged => Ignore,
                 DeviceEvent::DeviceListChanged
                 | DeviceEvent::DeviceRemoved
@@ -342,7 +364,18 @@ mod tests {
     }
 
     #[test]
-    fn each_role_always_rebuilds_on_at_most_its_own_default() {
+    fn a_service_restart_always_rebuilds_every_role() {
+        for role in StreamRole::ALL {
+            assert_eq!(
+                DeviceEvent::ServiceRestarted.rebuild_policy(role),
+                Always,
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_role_always_rebuilds_on_at_most_its_own_default_and_a_restart() {
         let always = |role| -> Vec<_> {
             DeviceEvent::ALL
                 .into_iter()
@@ -351,13 +384,31 @@ mod tests {
         };
         assert_eq!(
             always(StreamRole::Monitor),
-            vec![DeviceEvent::DefaultOutputChanged]
+            vec![
+                DeviceEvent::DefaultOutputChanged,
+                DeviceEvent::ServiceRestarted
+            ]
         );
-        assert_eq!(always(StreamRole::MicSink), vec![]);
+        assert_eq!(
+            always(StreamRole::MicSink),
+            vec![DeviceEvent::ServiceRestarted]
+        );
         assert_eq!(
             always(StreamRole::Capture),
-            vec![DeviceEvent::DefaultInputChanged]
+            vec![
+                DeviceEvent::DefaultInputChanged,
+                DeviceEvent::ServiceRestarted
+            ]
         );
+    }
+
+    #[test]
+    fn the_default_reestablish_does_nothing() {
+        struct Plain(usize);
+        impl WatcherGuard for Plain {}
+        let mut guard = Plain(7);
+        guard.reestablish();
+        assert_eq!(guard.0, 7);
     }
 
     #[test]

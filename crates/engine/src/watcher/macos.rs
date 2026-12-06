@@ -1,9 +1,16 @@
 //! macOS device watcher built on CoreAudio property listeners.
 //!
 //! Listeners are registered on `kAudioObjectSystemObject` for the default
-//! output device, the default input device and the device list. CoreAudio
-//! calls them on one of its own threads; the listener only maps the changed
-//! selectors to [`DeviceEvent`]s and sends them, which never blocks.
+//! output device, the default input device, the device list and the audio
+//! server's restart. CoreAudio calls them on one of its own threads; the
+//! listener only maps the changed selectors to [`DeviceEvent`]s and sends
+//! them, which never blocks.
+//!
+//! Listeners do not survive a restart of `coreaudiod` (CoreAudio requires
+//! them to be re-established after a service reset), so on
+//! [`DeviceEvent::ServiceRestarted`] the supervisor calls
+//! [`WatcherGuard::reestablish`], which removes every listener and adds them
+//! again.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -13,19 +20,20 @@ use objc2_core_audio::{
     AudioObjectAddPropertyListener, AudioObjectID, AudioObjectPropertyAddress,
     AudioObjectPropertySelector, AudioObjectRemovePropertyListener,
     kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    kAudioHardwarePropertyDevices, kAudioHardwarePropertyServiceRestarted,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
 };
-use tracing::warn;
+use tracing::{Level, debug, warn};
 
 use super::{DeviceEvent, DeviceWatcher, EventSender, WatcherGuard};
 use crate::error::WatcherError;
 
 /// The properties of the system object the watcher listens to.
-const SELECTORS: [AudioObjectPropertySelector; 3] = [
+const SELECTORS: [AudioObjectPropertySelector; 4] = [
     kAudioHardwarePropertyDefaultOutputDevice,
     kAudioHardwarePropertyDefaultInputDevice,
     kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyServiceRestarted,
 ];
 
 const SYSTEM_OBJECT: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
@@ -34,7 +42,9 @@ const SYSTEM_OBJECT: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
 ///
 /// `Devices` covers both plugging and unplugging; it maps to
 /// [`DeviceEvent::DeviceListChanged`], which the supervisor only acts on when
-/// the default output's identity changed.
+/// the default output's identity changed. `ServiceRestarted` maps to
+/// [`DeviceEvent::ServiceRestarted`], which rebuilds every role and
+/// re-establishes the listeners.
 // The CoreAudio constant names are matched as-is.
 #[allow(non_upper_case_globals)]
 pub(crate) fn event_for_selector(selector: AudioObjectPropertySelector) -> Option<DeviceEvent> {
@@ -42,6 +52,7 @@ pub(crate) fn event_for_selector(selector: AudioObjectPropertySelector) -> Optio
         kAudioHardwarePropertyDefaultOutputDevice => Some(DeviceEvent::DefaultOutputChanged),
         kAudioHardwarePropertyDefaultInputDevice => Some(DeviceEvent::DefaultInputChanged),
         kAudioHardwarePropertyDevices => Some(DeviceEvent::DeviceListChanged),
+        kAudioHardwarePropertyServiceRestarted => Some(DeviceEvent::ServiceRestarted),
         _ => None,
     }
 }
@@ -121,8 +132,38 @@ struct CoreAudioGuard {
 }
 
 impl CoreAudioGuard {
-    /// Remove every registered listener, logging any removal that fails.
-    fn remove_all(&mut self) {
+    /// Add the listener for every selector not registered yet. Stops at the
+    /// first failure and returns it; the selectors added so far stay
+    /// registered (and are removed by `remove_all`).
+    fn add_all(&mut self) -> Result<(), WatcherError> {
+        for selector in SELECTORS {
+            if self.registered.contains(&selector) {
+                continue;
+            }
+            let address = address(selector);
+            // SAFETY: the address is valid for the call; the client data is
+            // leaked, so it stays valid for every callback.
+            let status = unsafe {
+                AudioObjectAddPropertyListener(
+                    SYSTEM_OBJECT,
+                    NonNull::from(&address),
+                    Some(listener),
+                    self.context.as_client_data(),
+                )
+            };
+            if status != 0 {
+                return Err(WatcherError(format!(
+                    "AudioObjectAddPropertyListener({selector:#x}) failed with status {status}"
+                )));
+            }
+            self.registered.push(selector);
+        }
+        Ok(())
+    }
+
+    /// Remove every registered listener, logging any removal that fails at
+    /// `level`.
+    fn remove_all(&mut self, level: Level) {
         for selector in self.registered.drain(..) {
             let address = address(selector);
             // SAFETY: the address is valid for the call, and the listener and
@@ -136,17 +177,38 @@ impl CoreAudioGuard {
                 )
             };
             if status != 0 {
-                warn!(selector, status, "removing CoreAudio listener failed");
+                if level == Level::DEBUG {
+                    debug!(selector, status, "removing CoreAudio listener failed");
+                } else {
+                    warn!(selector, status, "removing CoreAudio listener failed");
+                }
             }
         }
     }
 }
 
-impl WatcherGuard for CoreAudioGuard {}
+impl WatcherGuard for CoreAudioGuard {
+    /// Remove every listener and add them again. After a restart the old
+    /// server's registrations may already be gone, so a failed removal is
+    /// expected and only logged at debug. A failed addition is logged; the
+    /// stall heartbeat and stream errors still rebuild a dead stream, and the
+    /// next restart event (if its listener was added) tries again.
+    fn reestablish(&mut self) {
+        self.remove_all(Level::DEBUG);
+        match self.add_all() {
+            Ok(()) => debug!("CoreAudio listeners re-established"),
+            Err(err) => warn!(
+                error = %err,
+                registered = self.registered.len(),
+                "re-establishing CoreAudio listeners failed"
+            ),
+        }
+    }
+}
 
 impl Drop for CoreAudioGuard {
     fn drop(&mut self) {
-        self.remove_all();
+        self.remove_all(Level::WARN);
         // The context itself stays leaked: a callback may still be running,
         // or, after a failed removal, may still be called.
         self.context.close();
@@ -161,26 +223,8 @@ impl DeviceWatcher for CoreAudioWatcher {
             context,
             registered: Vec::with_capacity(SELECTORS.len()),
         };
-        for selector in SELECTORS {
-            let address = address(selector);
-            // SAFETY: the address is valid for the call; the client data is
-            // leaked, so it stays valid for every callback.
-            let status = unsafe {
-                AudioObjectAddPropertyListener(
-                    SYSTEM_OBJECT,
-                    NonNull::from(&address),
-                    Some(listener),
-                    context.as_client_data(),
-                )
-            };
-            if status != 0 {
-                // Dropping the guard removes the listeners added so far.
-                return Err(WatcherError(format!(
-                    "AudioObjectAddPropertyListener({selector:#x}) failed with status {status}"
-                )));
-            }
-            guard.registered.push(selector);
-        }
+        // On a failure, dropping the guard removes the listeners added so far.
+        guard.add_all()?;
         Ok(Box::new(guard))
     }
 }
@@ -206,6 +250,10 @@ mod tests {
             event_for_selector(kAudioHardwarePropertyDevices),
             Some(DeviceEvent::DeviceListChanged)
         );
+        assert_eq!(
+            event_for_selector(kAudioHardwarePropertyServiceRestarted),
+            Some(DeviceEvent::ServiceRestarted)
+        );
         assert_eq!(event_for_selector(0), None);
     }
 
@@ -221,6 +269,10 @@ mod tests {
                 "macos:DefaultInputDevice",
             ),
             (kAudioHardwarePropertyDevices, "macos:Devices"),
+            (
+                kAudioHardwarePropertyServiceRestarted,
+                "macos:ServiceRestarted",
+            ),
         ];
         assert_eq!(named.len(), SELECTORS.len());
         for (selector, source) in named {
@@ -232,6 +284,14 @@ mod tests {
                 .map(|e| e.rebuild_policy(StreamRole::Monitor)),
             Some(RebuildPolicy::IfIdentityChanged)
         );
+        for role in StreamRole::ALL {
+            assert_eq!(
+                event_for_selector(kAudioHardwarePropertyServiceRestarted)
+                    .map(|e| e.rebuild_policy(role)),
+                Some(RebuildPolicy::Always),
+                "{role}"
+            );
+        }
     }
 
     #[test]
@@ -317,5 +377,39 @@ mod tests {
         let second = watcher.start(EventSender::new(tx)).unwrap();
         drop(first);
         drop(second);
+    }
+
+    #[test]
+    fn reestablish_registers_every_listener_again() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let context: &'static ListenerContext = Box::leak(Box::new(ListenerContext(Mutex::new(
+            Some(EventSender::new(tx)),
+        ))));
+        let mut guard = CoreAudioGuard {
+            context,
+            registered: Vec::new(),
+        };
+        guard.add_all().unwrap();
+        assert_eq!(guard.registered, SELECTORS);
+        guard.reestablish();
+        guard.reestablish();
+        assert_eq!(guard.registered, SELECTORS);
+        // The context keeps its sender across re-registrations.
+        context.send(DeviceEvent::ServiceRestarted);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::supervisor::SupervisorMsg::Device(
+                DeviceEvent::ServiceRestarted
+            ))
+        ));
+        drop(guard);
+        assert!(guard_closed(&rx));
+    }
+
+    fn guard_closed(rx: &std::sync::mpsc::Receiver<crate::supervisor::SupervisorMsg>) -> bool {
+        matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        )
     }
 }

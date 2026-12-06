@@ -714,17 +714,17 @@ The Windows install's behaviour and its tests do not change.
   - `crates/engine/src/supervisor.rs`
   - `crates/engine/src/test_support.rs`
 
-- [ ] The review found that a dead stream is rebuilt today through the stall heartbeat, but the system-object listeners are registered once. CoreAudio requires listeners to be re-established after a service reset, so default-device and device-list changes would be lost after the install's restart. The fix:
+- [x] The review found that a dead stream is rebuilt today through the stall heartbeat, but the system-object listeners are registered once. CoreAudio requires listeners to be re-established after a service reset, so default-device and device-list changes would be lost after the install's restart. The fix:
   - `kAudioHardwarePropertyServiceRestarted` joins `SELECTORS` and maps to the new `DeviceEvent::ServiceRestarted`, with the policy `Always` for all three roles.
   - `WatcherGuard::reestablish(&mut self)`, with a no-op default.
   - On that event the supervisor calls it at once, then rebuilds.
   - The macOS guard removes its listeners (failures logged at debug) and adds them again.
-- [ ] Tests:
+- [x] Tests:
   - `event_for_selector` for the new selector;
   - the policy table and `DeviceEvent::ALL`;
   - with `FakeWatcher`'s guard counting `reestablish`: each role re-establishes once per event and rebuilds, and other events never re-establish;
   - the existing macOS watcher tests, unchanged.
-- [ ] Run the gates.
+- [x] Run the gates.
 
 ### Task 11: Verify acceptance criteria
 
