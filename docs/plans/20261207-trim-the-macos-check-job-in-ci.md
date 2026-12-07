@@ -131,22 +131,22 @@ The bundle gate test (`crates/app/tests/bundle_macos.rs`) gains a second mode th
 - Modify: `CLAUDE.md`
 - Check: `README.md`
 
-- [ ] "Verification" prose. Keep both local gates with their meaning: the Windows `cargo check` after every change, and the bundle gate after a change to the bundle, the driver, the manifest or their scripts. Add the existing-bundle mode command (`SOUND_BABOUND_BUNDLE_CHECK_APP=target/release/Sound-Babound.app cargo test -p sound-babound --test bundle_macos`, after `bash scripts/bundle-macos.sh`) in prose, not in a fenced `sh` block.
-- [ ] Rewrite the last paragraph of "Verification". It says:
+- [x] "Verification" prose. Keep both local gates with their meaning: the Windows `cargo check` after every change, and the bundle gate after a change to the bundle, the driver, the manifest or their scripts. Add the existing-bundle mode command (`SOUND_BABOUND_BUNDLE_CHECK_APP=target/release/Sound-Babound.app cargo test -p sound-babound --test bundle_macos`, after `bash scripts/bundle-macos.sh`) in prose, not in a fenced `sh` block.
+- [x] Rewrite the last paragraph of "Verification". It says:
   - the `macos` job runs every CI command of the `sh` blocks (clippy with `-- -D warnings`) and the two syntax checks;
   - the check jobs run neither local-only gate;
   - `release-macos` runs the bundle gate on the bundle it built, before it packages;
   - the Windows cross-check runs only locally, because the native `windows` job already runs clippy and the tests, and on the macOS runner the step cost an extra target and a second whole-workspace compile; only the macOS-to-MSVC cross path, where `build.rs` separates host and target, is left to it;
   - what is no longer caught before a merge: a universal (Intel slice included) compile or link failure of the app and everything the gate checks (the bundle, and the archive scripts' failure cases) now surface in `release-macos` on a `master` push or a manual dispatch, where the job fails and uploads nothing, instead of on the pull request; the macOS-to-MSVC cross build is exercised only locally;
   - `ci_workflow.rs` ties the `macos` job to the CI commands, pins the local-only set through the `# local only` marker, and checks the absence of both gates outside the one `release-macos` step.
-- [ ] The crate layout:
+- [x] The crate layout:
   - `bundle_macos.rs` (the `macos/Info.plist` bullet): add the existing-bundle mode (the variable, the manifest beside the app, a relative path from the repo root, a missing path fails, the named bundle is never modified, and `release-macos` runs this mode);
   - the CI bullet: `release-macos` runs the gate on its bundle before packaging;
   - the `ci_workflow.rs` entry: replace "the `macos` job runs every command of the `sh` blocks" with the CI or local-only rule, the pinned local-only set and the whole-file absence and placement checks;
   - the sentence "The macOS archive scripts are exercised by the bundle gate": add "which `release-macos` runs on its bundle, and locally".
-- [ ] Search `CLAUDE.md` for "Windows check", `x86_64-pc-windows-msvc`, "bundle gate" and `BUNDLE_CHECK` and confirm that no text claims that a check job runs the bundle gate or that any job runs the Windows cross-check.
-- [ ] Check `README.md` for the same claims and change it only if it carries one. Expected: no change.
-- [ ] Run `cargo test --workspace`. `ci_workflow.rs` reads `CLAUDE.md`, so the test confirms that the marked set and the prose sentences still hold.
+- [x] Search `CLAUDE.md` for "Windows check", `x86_64-pc-windows-msvc`, "bundle gate" and `BUNDLE_CHECK` and confirm that no text claims that a check job runs the bundle gate or that any job runs the Windows cross-check.
+- [x] Check `README.md` for the same claims and change it only if it carries one. Expected: no change.
+- [x] Run `cargo test --workspace`. `ci_workflow.rs` reads `CLAUDE.md`, so the test confirms that the marked set and the prose sentences still hold.
 
 ### Task 4: Verify acceptance criteria
 
