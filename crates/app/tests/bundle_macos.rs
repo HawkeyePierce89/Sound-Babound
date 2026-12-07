@@ -1,7 +1,8 @@
-//! The bundle gate: builds `Sound-Babound.app` with `scripts/bundle-macos.sh`
-//! and checks that it carries exactly the signed driver its executable was
-//! built against, and that the app executable has the driver's slices
-//! (universal, arm64 and x86_64, when both Darwin targets are installed).
+//! The bundle gate: checks a `Sound-Babound.app` (built here with
+//! `scripts/bundle-macos.sh`, or one a finished run of it built): that it
+//! carries exactly the signed driver its executable was built against, and
+//! that the app executable has the driver's slices (universal, arm64 and
+//! x86_64, when both Darwin targets are installed).
 //! A universal app is also zipped with `scripts/package-macos.sh`, which
 //! must pass its own archive check, and `scripts/check-macos-archive.sh`
 //! must refuse a copy thinned to one slice (and `package-macos.sh` must
@@ -9,25 +10,191 @@
 //! only entry has another name and a copy whose signature no longer
 //! verifies. A host-only app skips the archive checks with a note.
 //!
-//! It does nothing (but print a one-line note) unless
-//! `SOUND_BABOUND_BUNDLE_CHECK=1` is set, so a plain `cargo test --workspace`
-//! runs no packaging build:
+//! It has two modes, and does nothing (but print a one-line note) unless one
+//! is selected, so a plain `cargo test --workspace` runs no packaging build:
 //!
-//! ```sh
-//! SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos
-//! ```
+//! - `SOUND_BABOUND_BUNDLE_CHECK=1` builds the bundle and checks it:
 //!
-//! The script runs in a target directory of its own under Cargo's test temp
-//! dir, kept between runs, with no signing identity and no manifest given,
-//! so it signs ad hoc. It only builds, signs and zips: nothing is installed
-//! or launched and no audio server is touched.
+//!   ```sh
+//!   SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos
+//!   ```
+//!
+//!   The script runs in a target directory of its own under Cargo's test
+//!   temp dir, kept between runs, with no signing identity and no manifest
+//!   given, so it signs ad hoc.
+//! - `SOUND_BABOUND_BUNDLE_CHECK_APP=<app>` checks a bundle a finished
+//!   `scripts/bundle-macos.sh` run built, without building anything (no
+//!   script run, no cargo build):
+//!
+//!   ```sh
+//!   bash scripts/bundle-macos.sh
+//!   SOUND_BABOUND_BUNDLE_CHECK_APP=target/release/Sound-Babound.app cargo test -p sound-babound --test bundle_macos
+//!   ```
+//!
+//!   A relative path resolves against the repository root (Cargo runs the
+//!   test from `crates/app`). The bound manifest is the
+//!   `driver-manifest.txt` beside the app, where the script writes it. A
+//!   missing app or manifest fails the test, naming the path; it never
+//!   skips. The named bundle and manifest are never modified: the test
+//!   snapshots the app tree (paths, types, permission bits, contents and
+//!   link targets) and the manifest's bytes before its checks and fails if
+//!   either differs afterwards. `release-macos` in CI runs this mode on the
+//!   bundle it built, before it packages anything.
+//!
+//! Setting both variables, or `SOUND_BABOUND_BUNDLE_CHECK_APP` to an empty
+//! value, fails: the modes are exclusive and an empty value names no bundle.
+//!
+//! The gate only builds, signs and zips (the archive cases work on copies
+//! under Cargo's test temp dir): nothing is installed or launched and no
+//! audio server is touched.
 #![cfg(target_os = "macos")]
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// Selects the build mode with `1`.
 const GATE: &str = "SOUND_BABOUND_BUNDLE_CHECK";
+/// Selects the existing-bundle mode and names the app bundle.
+const APP: &str = "SOUND_BABOUND_BUNDLE_CHECK_APP";
+
+/// What the gate does in this run.
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    /// Print the one-line note and check nothing.
+    Skip,
+    /// Build the bundle with `bundle-macos.sh`, then check it.
+    Build,
+    /// Check the built `app` and its bound `manifest`, building nothing.
+    Existing { app: PathBuf, manifest: PathBuf },
+}
+
+/// The mode from the gate's and the app's variables (`None` when unset). A
+/// relative app path resolves against `repo`; the manifest is the
+/// `driver-manifest.txt` beside the app.
+fn mode(gate: Option<&OsStr>, app: Option<&OsStr>, repo: &Path) -> Result<Mode, String> {
+    match (gate, app) {
+        (Some(_), Some(_)) => Err(format!(
+            "{GATE} and {APP} are both set; the modes are exclusive, set one"
+        )),
+        (None, Some(app)) if app.is_empty() => Err(format!(
+            "{APP} is set but empty; it must name the app bundle"
+        )),
+        (None, Some(app)) => {
+            let app = repo.join(app);
+            let manifest = app
+                .parent()
+                .ok_or_else(|| format!("{APP}={} has no parent directory", app.display()))?
+                .join("driver-manifest.txt");
+            Ok(Mode::Existing { app, manifest })
+        }
+        (Some(gate), None) if gate == "1" => Ok(Mode::Build),
+        (_, None) => Ok(Mode::Skip),
+    }
+}
+
+/// What a snapshot records of one entry.
+#[derive(PartialEq, Eq)]
+enum Kind {
+    Dir,
+    File(Vec<u8>),
+    Link(PathBuf),
+    Other,
+}
+
+impl std::fmt::Debug for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Kind::Dir => write!(f, "directory"),
+            Kind::File(bytes) => write!(f, "file of {} bytes", bytes.len()),
+            Kind::Link(target) => write!(f, "link to {}", target.display()),
+            Kind::Other => write!(f, "special file"),
+        }
+    }
+}
+
+/// One entry of a tree: its path relative to the root (empty for the root),
+/// what it is and its permission bits.
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    path: PathBuf,
+    kind: Kind,
+    mode: u32,
+}
+
+/// Every entry under `root`, the root included, sorted by relative path.
+/// It walks with `symlink_metadata` and never follows a link.
+fn tree_snapshot(root: &Path) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let path = root.join(&relative);
+        let metadata = fs::symlink_metadata(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let file_type = metadata.file_type();
+        let kind = if file_type.is_symlink() {
+            Kind::Link(fs::read_link(&path).unwrap())
+        } else if file_type.is_dir() {
+            for item in fs::read_dir(&path).unwrap() {
+                pending.push(relative.join(item.unwrap().file_name()));
+            }
+            Kind::Dir
+        } else if file_type.is_file() {
+            Kind::File(fs::read(&path).unwrap())
+        } else {
+            Kind::Other
+        };
+        entries.push(Entry {
+            path: relative,
+            kind,
+            mode: metadata.permissions().mode() & 0o7777,
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
+}
+
+/// The first difference between two snapshots, naming the entry, or `None`
+/// when they are equal.
+fn first_difference(before: &[Entry], after: &[Entry]) -> Option<String> {
+    let mut before = before.iter().peekable();
+    let mut after = after.iter().peekable();
+    loop {
+        match (before.peek(), after.peek()) {
+            (None, None) => return None,
+            (Some(old), None) => return Some(format!("{} was removed", old.path.display())),
+            (None, Some(new)) => return Some(format!("{} was added", new.path.display())),
+            (Some(old), Some(new)) if old.path < new.path => {
+                return Some(format!("{} was removed", old.path.display()));
+            }
+            (Some(old), Some(new)) if old.path > new.path => {
+                return Some(format!("{} was added", new.path.display()));
+            }
+            (Some(old), Some(new)) => {
+                if old.kind != new.kind {
+                    return Some(format!(
+                        "{} changed from {:?} to {:?}",
+                        old.path.display(),
+                        old.kind,
+                        new.kind
+                    ));
+                }
+                if old.mode != new.mode {
+                    return Some(format!(
+                        "{} changed mode from {:o} to {:o}",
+                        old.path.display(),
+                        old.mode,
+                        new.mode
+                    ));
+                }
+            }
+        }
+        before.next();
+        after.next();
+    }
+}
 
 fn repo() -> PathBuf {
     fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
@@ -106,7 +273,7 @@ fn run_script(repo: &Path, name: &str, args: &[&Path]) -> Output {
 }
 
 /// Runs `program` and requires success.
-fn run_ok(program: &str, args: &[&std::ffi::OsStr]) {
+fn run_ok(program: &str, args: &[&OsStr]) {
     let output = Command::new(program).args(args).output().unwrap();
     assert!(
         output.status.success(),
@@ -269,17 +436,14 @@ fn zip_keep_parent(app: &Path, zip: &Path) {
     );
 }
 
-#[test]
-fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
-    if std::env::var(GATE).as_deref() != Ok("1") {
-        eprintln!("bundle_macos: skipped; set {GATE}=1 to build and check the app bundle");
-        return;
-    }
-    let repo = repo();
+/// Builds the bundle with `scripts/bundle-macos.sh` in a target directory
+/// of its own under Cargo's test temp dir (kept between runs), ad hoc, and
+/// returns the app and the bound manifest it wrote beside it.
+fn build_bundle(repo: &Path) -> (PathBuf, PathBuf) {
     let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bundle-check");
     let output = Command::new("bash")
         .arg(repo.join("scripts/bundle-macos.sh"))
-        .current_dir(&repo)
+        .current_dir(repo)
         .env("CARGO_TARGET_DIR", &target_dir)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -293,9 +457,17 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
         "bundle-macos.sh failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-
     let release = target_dir.join("release");
-    let app = release.join("Sound-Babound.app");
+    (
+        release.join("Sound-Babound.app"),
+        release.join("driver-manifest.txt"),
+    )
+}
+
+/// Every check of the gate on a built `app` and its bound `manifest`. It
+/// only reads them: the archive cases work on copies under Cargo's test
+/// temp dir.
+fn check_bundle(repo: &Path, app: &Path, manifest: &Path) {
     let plugins = app.join("Contents/PlugIns");
     let driver = plugins.join("SoundBaboundMic.driver");
     let driver_exe = driver.join("Contents/MacOS/SoundBaboundMic");
@@ -315,7 +487,7 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
 
     let verified = Command::new("codesign")
         .args(["--verify", "--strict", "--deep"])
-        .arg(&app)
+        .arg(app)
         .output()
         .unwrap();
     assert!(
@@ -332,8 +504,8 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
         .unwrap();
     assert!(archs.status.success());
     let archs = String::from_utf8(archs.stdout).unwrap();
-    let bound = fs::read_to_string(release.join("driver-manifest.txt")).unwrap();
-    assert_eq!(manifest_of(&repo, &driver, archs.trim()), bound);
+    let bound = fs::read_to_string(manifest).unwrap();
+    assert_eq!(manifest_of(repo, &driver, archs.trim()), bound);
     assert!(
         bound.contains("file Contents/_CodeSignature/CodeResources "),
         "{bound}"
@@ -388,7 +560,7 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
 
     // A universal app passes the CI packaging and its archive check.
     if app_slices == ["arm64", "x86_64"] {
-        check_the_archive_scripts(&repo, &app);
+        check_the_archive_scripts(repo, app);
     } else {
         eprintln!(
             "bundle_macos: the app is not universal ({app_slices:?}); the archive \
@@ -411,4 +583,272 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
             driver_exe.display()
         );
     }
+}
+
+#[test]
+fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
+    let repo = repo();
+    let selected = mode(
+        std::env::var_os(GATE).as_deref(),
+        std::env::var_os(APP).as_deref(),
+        &repo,
+    );
+    match selected {
+        Err(message) => panic!("bundle_macos: {message}"),
+        Ok(Mode::Skip) => {
+            eprintln!(
+                "bundle_macos: skipped; set {GATE}=1 to build and check the app bundle, \
+                 or {APP}=<app> to check a built one"
+            );
+        }
+        Ok(Mode::Build) => {
+            let (app, manifest) = build_bundle(&repo);
+            check_bundle(&repo, &app, &manifest);
+        }
+        Ok(Mode::Existing { app, manifest }) => {
+            if let Err(message) = check_existing(&app, &manifest, |app, manifest| {
+                check_bundle(&repo, app, manifest)
+            }) {
+                panic!("bundle_macos: {message}");
+            }
+        }
+    }
+}
+
+/// The existing-bundle mode around `check`: the app must be a directory and
+/// the manifest a file (both resolved through any link, so the snapshot
+/// covers the real tree), and neither may differ after `check` ran on them.
+fn check_existing(
+    app: &Path,
+    manifest: &Path,
+    check: impl FnOnce(&Path, &Path),
+) -> Result<(), String> {
+    let app = fs::canonicalize(app)
+        .ok()
+        .filter(|app| app.is_dir())
+        .ok_or_else(|| format!("no app bundle at {}", app.display()))?;
+    let manifest = fs::canonicalize(manifest)
+        .ok()
+        .filter(|manifest| manifest.is_file())
+        .ok_or_else(|| format!("no bound manifest at {}", manifest.display()))?;
+    let app_before = tree_snapshot(&app);
+    let manifest_before = fs::read(&manifest).unwrap();
+    check(&app, &manifest);
+    if let Some(change) = first_difference(&app_before, &tree_snapshot(&app)) {
+        return Err(format!("the check modified {}: {change}", app.display()));
+    }
+    if fs::read(&manifest).unwrap() != manifest_before {
+        return Err(format!("the check modified {}", manifest.display()));
+    }
+    Ok(())
+}
+
+/// A fresh directory under Cargo's test temp dir, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("bundle-{name}-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Scratch(root)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_existing_mode_refuses_a_missing_path_and_sees_a_modification() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = Scratch::new("existing");
+    let app = scratch.0.join("release/Sound-Babound.app");
+    let manifest = scratch.0.join("release/driver-manifest.txt");
+
+    let missing = check_existing(&app, &manifest, |_, _| panic!("checked")).unwrap_err();
+    assert!(
+        missing.contains("no app bundle") && missing.contains("Sound-Babound.app"),
+        "{missing}"
+    );
+    fs::create_dir_all(app.join("Contents")).unwrap();
+    fs::write(app.join("Contents/Info.plist"), b"plist").unwrap();
+    let missing = check_existing(&app, &manifest, |_, _| panic!("checked")).unwrap_err();
+    assert!(
+        missing.contains("no bound manifest") && missing.contains("driver-manifest.txt"),
+        "{missing}"
+    );
+    fs::write(&manifest, b"manifest").unwrap();
+
+    let mut seen = None;
+    check_existing(&app, &manifest, |app, manifest| {
+        seen = Some((app.to_owned(), manifest.to_owned()));
+    })
+    .unwrap();
+    let (seen_app, seen_manifest) = seen.unwrap();
+    assert_eq!(seen_app, fs::canonicalize(&app).unwrap());
+    assert_eq!(seen_manifest, fs::canonicalize(&manifest).unwrap());
+
+    let changed = check_existing(&app, &manifest, |app, _| {
+        fs::write(app.join("Contents/Info.plist"), b"plisT").unwrap();
+    })
+    .unwrap_err();
+    assert!(changed.contains("Contents/Info.plist"), "{changed}");
+
+    let changed = check_existing(&app, &manifest, |_, manifest| {
+        fs::write(manifest, b"manifesT").unwrap();
+    })
+    .unwrap_err();
+    assert!(changed.contains("driver-manifest.txt"), "{changed}");
+
+    // A linked app is checked, and snapshotted, as the tree it points to.
+    let linked = scratch.0.join("Linked.app");
+    symlink(&app, &linked).unwrap();
+    let changed = check_existing(&linked, &manifest, |app, _| {
+        fs::write(app.join("Contents/Info.plist"), b"PlisT").unwrap();
+    })
+    .unwrap_err();
+    assert!(changed.contains("Contents/Info.plist"), "{changed}");
+}
+
+#[test]
+fn nothing_set_or_another_gate_value_skips() {
+    let repo = Path::new("/repo");
+    assert_eq!(mode(None, None, repo), Ok(Mode::Skip));
+    assert_eq!(mode(Some("0".as_ref()), None, repo), Ok(Mode::Skip));
+    assert_eq!(mode(Some("".as_ref()), None, repo), Ok(Mode::Skip));
+    assert_eq!(mode(Some("yes".as_ref()), None, repo), Ok(Mode::Skip));
+}
+
+#[test]
+fn the_gate_set_to_one_builds() {
+    assert_eq!(
+        mode(Some("1".as_ref()), None, Path::new("/repo")),
+        Ok(Mode::Build)
+    );
+}
+
+#[test]
+fn an_app_path_checks_that_bundle_and_the_manifest_beside_it() {
+    let repo = Path::new("/repo");
+    assert_eq!(
+        mode(
+            None,
+            Some("/built/release/Sound-Babound.app".as_ref()),
+            repo
+        ),
+        Ok(Mode::Existing {
+            app: PathBuf::from("/built/release/Sound-Babound.app"),
+            manifest: PathBuf::from("/built/release/driver-manifest.txt"),
+        })
+    );
+    assert_eq!(
+        mode(
+            None,
+            Some("target/release/Sound-Babound.app".as_ref()),
+            repo
+        ),
+        Ok(Mode::Existing {
+            app: PathBuf::from("/repo/target/release/Sound-Babound.app"),
+            manifest: PathBuf::from("/repo/target/release/driver-manifest.txt"),
+        })
+    );
+    assert_eq!(
+        mode(
+            None,
+            Some("target/release/Sound-Babound.app/".as_ref()),
+            repo
+        ),
+        Ok(Mode::Existing {
+            app: PathBuf::from("/repo/target/release/Sound-Babound.app/"),
+            manifest: PathBuf::from("/repo/target/release/driver-manifest.txt"),
+        })
+    );
+}
+
+#[test]
+fn an_empty_app_value_or_both_variables_fail() {
+    let repo = Path::new("/repo");
+    let empty = mode(None, Some("".as_ref()), repo).unwrap_err();
+    assert!(empty.contains(APP) && empty.contains("empty"), "{empty}");
+    for gate in ["1", "0", ""] {
+        let both = mode(Some(gate.as_ref()), Some("x.app".as_ref()), repo).unwrap_err();
+        assert!(both.contains(GATE) && both.contains(APP), "{both}");
+    }
+    let root = mode(None, Some("/".as_ref()), repo).unwrap_err();
+    assert!(root.contains("no parent"), "{root}");
+}
+
+#[test]
+fn the_snapshot_sees_every_kind_of_change() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = Scratch::new("snapshot");
+    let root = &scratch.0;
+    fs::create_dir_all(root.join("dir")).unwrap();
+    fs::write(root.join("dir/file"), b"abc").unwrap();
+    symlink("dir/file", root.join("link")).unwrap();
+
+    let before = tree_snapshot(root);
+    let paths: Vec<&Path> = before.iter().map(|e| e.path.as_path()).collect();
+    assert_eq!(
+        paths,
+        [
+            Path::new(""),
+            Path::new("dir"),
+            Path::new("dir/file"),
+            Path::new("link")
+        ]
+    );
+    assert_eq!(before[3].kind, Kind::Link(PathBuf::from("dir/file")));
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
+
+    fs::write(root.join("dir/file"), b"abd").unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert!(changed.contains("dir/file"), "{changed}");
+    fs::write(root.join("dir/file"), b"abc").unwrap();
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
+
+    let file = root.join("dir/file");
+    let mut permissions = fs::metadata(&file).unwrap().permissions();
+    permissions.set_mode(permissions.mode() ^ 0o100);
+    fs::set_permissions(&file, permissions.clone()).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert!(
+        changed.contains("dir/file") && changed.contains("mode"),
+        "{changed}"
+    );
+
+    permissions.set_mode(permissions.mode() ^ 0o100);
+    fs::set_permissions(&file, permissions).unwrap();
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
+
+    fs::write(root.join("extra"), b"").unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert_eq!(changed, "extra was added");
+    fs::remove_file(root.join("extra")).unwrap();
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
+
+    fs::remove_file(root.join("link")).unwrap();
+    symlink("dir", root.join("link")).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert_eq!(changed, "link changed from link to dir/file to link to dir");
+    fs::remove_file(root.join("link")).unwrap();
+    symlink("dir/file", root.join("link")).unwrap();
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
+
+    fs::remove_file(&file).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert_eq!(changed, "dir/file was removed");
+
+    fs::create_dir(&file).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert_eq!(
+        changed,
+        "dir/file changed from file of 3 bytes to directory"
+    );
 }

@@ -5,10 +5,14 @@
 //! human-only driver scripts or elevates beyond the package manager), that
 //! the release jobs wait for every check job and run only on `master` pushes
 //! and dispatches with caches of their own, that its macOS job carries every
-//! command of `CLAUDE.md`'s "Verification" section, and that
-//! `.gitattributes` checks text out with LF (the Windows jobs run bash
-//! scripts). Nothing here runs a workflow or a command; it reads files, so it
-//! runs on every OS.
+//! CI command of `CLAUDE.md`'s "Verification" section (a fenced command whose
+//! trailing comment starts with `local only` is local-only, every other one
+//! is a CI command), that the local-only set is exactly the Windows
+//! cross-check and the bundle gate, that no job runs the Windows cross-check,
+//! that the bundle gate runs only in `release-macos`, on the bundle it built,
+//! before packaging, and that `.gitattributes` checks text out with LF (the
+//! Windows jobs run bash scripts). Nothing here runs a workflow or a command;
+//! it reads files, so it runs on every OS.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -426,9 +430,59 @@ fn every_upload_keeps_its_retention() {
     }
 }
 
-/// The command lines of the sh blocks of `CLAUDE.md`'s "Verification"
-/// section, trailing comments dropped, and the section's prose.
-fn verification() -> (Vec<String>, String) {
+/// Where a Verification command runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    /// The `macos` check job runs it.
+    Ci,
+    /// Its trailing comment starts with `local only`: no check job runs it.
+    LocalOnly,
+}
+
+/// The command lines of a section's `sh` blocks, each with its gate (read
+/// from the trailing ` # comment` before it is dropped). Other blocks are
+/// ignored.
+fn verification_commands(section: &str) -> Vec<(String, Gate)> {
+    let mut commands = Vec::new();
+    let mut in_block = false;
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_block = !in_block && trimmed == "```sh";
+            continue;
+        }
+        if in_block && !trimmed.is_empty() {
+            let (command, comment) = match trimmed.find(" #") {
+                Some(at) => (&trimmed[..at], trimmed[at + 2..].trim_start()),
+                None => (trimmed, ""),
+            };
+            let gate = if comment.starts_with("local only") {
+                Gate::LocalOnly
+            } else {
+                Gate::Ci
+            };
+            commands.push((command.trim().to_owned(), gate));
+        }
+    }
+    commands
+}
+
+#[test]
+fn verification_commands_read_the_local_only_marker() {
+    let section = "Prose.\n\n```sh\ncargo fmt --all -- --check\ncargo clippy --workspace   # zero warnings\n\ncargo check --target x   # local only: after every change\n```\n\n```toml\nkey = 1 # local only\n```\n";
+    assert_eq!(
+        verification_commands(section),
+        [
+            ("cargo fmt --all -- --check".to_owned(), Gate::Ci),
+            ("cargo clippy --workspace".to_owned(), Gate::Ci),
+            ("cargo check --target x".to_owned(), Gate::LocalOnly),
+        ]
+    );
+}
+
+/// The commands of `CLAUDE.md`'s "Verification" section with their gates,
+/// and the section's prose.
+fn verification() -> (Vec<(String, Gate)>, String) {
     let text = read("CLAUDE.md");
     let mut section = String::new();
     let mut inside = false;
@@ -443,20 +497,16 @@ fn verification() -> (Vec<String>, String) {
         }
     }
     assert!(!section.is_empty(), "no Verification section in CLAUDE.md");
-    let mut commands = Vec::new();
-    let mut in_block = false;
-    for line in section.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_block = !in_block && trimmed == "```sh";
-            continue;
-        }
-        if in_block && !trimmed.is_empty() {
-            let command = trimmed.find(" #").map_or(trimmed, |at| &trimmed[..at]);
-            commands.push(command.trim().to_owned());
-        }
-    }
-    (commands, section)
+    (verification_commands(&section), section)
+}
+
+/// The Verification commands of one gate.
+fn commands_of(commands: &[(String, Gate)], gate: Gate) -> Vec<&str> {
+    commands
+        .iter()
+        .filter(|(_, g)| *g == gate)
+        .map(|(c, _)| c.as_str())
+        .collect()
 }
 
 /// The workflow's form of a Verification command: clippy denies warnings.
@@ -469,11 +519,12 @@ fn in_workflow(command: &str) -> String {
 }
 
 #[test]
-fn the_macos_job_runs_every_verification_command() {
+fn the_macos_job_runs_every_ci_verification_command() {
     let (commands, prose) = verification();
+    let commands = commands_of(&commands, Gate::Ci);
     assert!(
-        commands.len() >= 7,
-        "too few Verification commands: {commands:?}"
+        commands.len() >= 5,
+        "too few CI Verification commands: {commands:?}"
     );
     let text = workflow();
     let jobs = jobs(&text);
@@ -490,6 +541,113 @@ fn the_macos_job_runs_every_verification_command() {
     assert!(runs.contains(&r#"for f in scripts/*.sh; do bash -n "$f"; done"#));
     assert!(prose.contains("`sh -n crates/app/macos/driver-install.sh`"));
     assert!(runs.contains(&"sh -n crates/app/macos/driver-install.sh"));
+}
+
+const WINDOWS_CHECK: &str = "cargo check --workspace --target x86_64-pc-windows-msvc";
+const LOCAL_BUNDLE_GATE: &str =
+    "SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos";
+const RELEASE_BUNDLE_GATE: &str = "SOUND_BABOUND_BUNDLE_CHECK_APP=target/release/Sound-Babound.app cargo test -p sound-babound --test bundle_macos";
+const MACOS_TOOLCHAIN: &str =
+    "bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin";
+
+#[test]
+fn the_local_only_gates_are_the_windows_check_and_the_bundle_gate() {
+    let (commands, _) = verification();
+    let mut local = commands_of(&commands, Gate::LocalOnly);
+    local.sort_unstable();
+    let mut expected = vec![WINDOWS_CHECK, LOCAL_BUNDLE_GATE];
+    expected.sort_unstable();
+    assert_eq!(local, expected);
+}
+
+#[test]
+fn no_job_runs_the_windows_cross_check() {
+    let (commands, _) = verification();
+    let local = commands_of(&commands, Gate::LocalOnly);
+    assert!(!local.is_empty());
+    let text = workflow();
+    let jobs = jobs(&text);
+    for job in &jobs {
+        for run in job_runs(job) {
+            for command in &local {
+                assert!(
+                    !run.contains(command),
+                    "{} runs the local-only `{command}`",
+                    job.name
+                );
+            }
+            if run.contains("x86_64-pc-windows-msvc") {
+                assert_eq!(job.name, "release-windows", "{}: {run}", job.name);
+            }
+        }
+    }
+    let toolchain: Vec<&str> = job_runs(job(&jobs, "macos"))
+        .into_iter()
+        .filter(|r| r.contains("ci-toolchain.sh"))
+        .collect();
+    assert_eq!(toolchain, [MACOS_TOOLCHAIN]);
+}
+
+#[test]
+fn only_release_macos_runs_the_bundle_gate_on_its_bundle() {
+    let text = workflow();
+    // Comments included: the header names the gate in words only.
+    for name in ["SOUND_BABOUND_BUNDLE_CHECK", "bundle_macos"] {
+        assert_eq!(text.matches(name).count(), 1, "{name} appears exactly once");
+    }
+    let jobs = jobs(&text);
+    let mut gates = Vec::new();
+    for job in &jobs {
+        for (index, step) in steps(job).into_iter().enumerate() {
+            if run_lines(&step)
+                .iter()
+                .any(|r| r.contains("--test bundle_macos"))
+            {
+                gates.push((job.name, index, step));
+            }
+        }
+    }
+    assert_eq!(gates.len(), 1, "exactly one gate step");
+    let (name, gate_at, gate) = &gates[0];
+    assert_eq!(*name, "release-macos");
+    assert_eq!(run_lines(gate), [RELEASE_BUNDLE_GATE]);
+    assert_eq!(step_value(gate, "if"), None, "the gate step has an if");
+    assert_eq!(
+        step_value(gate, "continue-on-error"),
+        None,
+        "the gate step may fail silently"
+    );
+    let release = job(&jobs, "release-macos");
+    // A failed build must stop the job: `target` is cached, so a bundle
+    // left by an earlier run would otherwise pass the gate and be packaged.
+    assert_eq!(job_value(release, "continue-on-error"), None);
+    let steps = steps(release);
+    let position = |needle: &str| {
+        steps
+            .iter()
+            .position(|s| run_lines(s).iter().any(|r| r.contains(needle)))
+            .unwrap_or_else(|| panic!("release-macos runs no {needle}"))
+    };
+    let build_at = position("bash scripts/bundle-macos.sh");
+    let package_at = position("package-macos.sh");
+    assert!(
+        build_at < *gate_at,
+        "the gate runs before the bundle is built"
+    );
+    assert!(*gate_at < package_at, "the gate runs after packaging");
+    for key in ["if", "continue-on-error"] {
+        assert_eq!(
+            step_value(&steps[build_at], key),
+            None,
+            "the build step has {key}"
+        );
+    }
+    assert_eq!(step_value(&steps[package_at], "if"), None);
+    let upload = steps
+        .iter()
+        .find(|s| uses_action(s, "actions/upload-artifact"))
+        .expect("an upload step");
+    assert_eq!(step_value(upload, "if"), None);
 }
 
 #[test]
@@ -675,8 +833,9 @@ fn the_release_jobs_build_with_the_scripts() {
         (
             "release-macos",
             vec![
-                "bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin",
+                MACOS_TOOLCHAIN,
                 "bash scripts/bundle-macos.sh",
+                RELEASE_BUNDLE_GATE,
                 r#"name="$(bash scripts/ci-artifact-name.sh macos-universal)""#,
                 r#"bash scripts/package-macos.sh target/release/Sound-Babound.app "dist/$name.zip""#,
             ],
