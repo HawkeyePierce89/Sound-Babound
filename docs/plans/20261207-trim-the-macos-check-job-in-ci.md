@@ -170,5 +170,5 @@ The bundle gate test (`crates/app/tests/bundle_macos.rs`) gains a second mode th
 
 ### Task 5: Update documentation
 
-- [ ] `README.md`: no user-facing change is expected. Update it only if Task 3's check found a claim about the removed steps.
-- [ ] `CLAUDE.md`: done in Tasks 2 and 3. Re-read "Verification", the CI entry and the `bundle_macos.rs` description once more for consistency with the final workflow and tests.
+- [x] `README.md`: no user-facing change is expected (checked: no claim about the removed steps, unchanged). Update it only if Task 3's check found a claim about the removed steps.
+- [x] `CLAUDE.md`: done in Tasks 2 and 3. Re-read "Verification", the CI entry and the `bundle_macos.rs` description once more for consistency with the final workflow and tests.
