@@ -218,7 +218,7 @@ Run all of these after every change. They must all be clean:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets          # zero warnings
 cargo test --workspace
-cargo check --workspace --target x86_64-pc-windows-msvc
+cargo check --workspace --target x86_64-pc-windows-msvc   # local only: after every change; no job runs it
 ```
 
 The mic driver's two checks run with their own target dirs, so the normal build is not invalidated. They must be clean too:
@@ -235,7 +235,7 @@ Run `bash -n` on every Bash script (`scripts/*.sh`) and `sh -n crates/app/macos/
 The bundle gate builds the app bundle with the driver, ad hoc, in a target dir under `CARGO_TARGET_TMPDIR` kept between runs, and launches nothing:
 
 ```sh
-SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos
+SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos   # local only: after a bundle, driver or manifest change; release-macos runs it on its bundle
 ```
 
 Agents run it explicitly, after a change to the bundle, the driver, the manifest or their scripts; a plain `cargo test --workspace` skips it with a one-line note (it is not `#[ignore]`, which stays reserved for real-device checks).

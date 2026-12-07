@@ -14,8 +14,15 @@
 #     pack);
 #   - the Linux jobs use sudo for the package manager (apt-get).
 #
-# crates/app/tests/ci_workflow.rs checks this file's safety rules and that it
-# carries every command of CLAUDE.md's "Verification" section.
+# The check jobs run every CI command of CLAUDE.md's "Verification" section
+# (the macOS job all of them). The two local-only gates there, the Windows
+# cross-check and the app bundle gate, are not run by any check job:
+# release-macos runs the bundle gate on the bundle it built, before it
+# packages anything, and no job runs the Windows cross-check.
+#
+# crates/app/tests/ci_workflow.rs checks this file's safety rules, that the
+# macOS job carries every CI command of "Verification", that no job runs the
+# Windows cross-check and that only release-macos runs the bundle gate.
 name: CI
 
 on:
@@ -46,7 +53,7 @@ jobs:
           persist-credentials: false
       - name: Toolchain
         shell: bash
-        run: bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
+        run: bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin
       - name: Cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -65,18 +72,12 @@ jobs:
       - name: Tests
         shell: bash
         run: cargo test --workspace
-      - name: Windows check
-        shell: bash
-        run: cargo check --workspace --target x86_64-pc-windows-msvc
       - name: Driver loom check
         shell: bash
         run: RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom
       - name: Driver no-panic build
         shell: bash
         run: RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic
-      - name: Bundle gate
-        shell: bash
-        run: SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos
       - name: Bash script syntax
         shell: bash
         run: for f in scripts/*.sh; do bash -n "$f"; done
@@ -168,6 +169,9 @@ jobs:
       - name: Build the app bundle
         shell: bash
         run: bash scripts/bundle-macos.sh
+      - name: Bundle gate on the built bundle
+        shell: bash
+        run: SOUND_BABOUND_BUNDLE_CHECK_APP=target/release/Sound-Babound.app cargo test -p sound-babound --test bundle_macos
       - name: Artifact name
         id: artifact
         shell: bash

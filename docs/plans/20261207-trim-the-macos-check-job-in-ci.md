@@ -89,41 +89,41 @@ The bundle gate test (`crates/app/tests/bundle_macos.rs`) gains a second mode th
 - Modify: `CLAUDE.md` (only the two fenced lines of "Verification" in this task)
 - Modify: `crates/app/tests/ci_workflow.rs`
 
-- [ ] `ci.yml`, the `macos` job:
+- [x] `ci.yml`, the `macos` job:
   - remove the "Windows check" and "Bundle gate" steps;
   - change the toolchain line to `bash scripts/ci-toolchain.sh aarch64-apple-darwin x86_64-apple-darwin`;
   - leave every other step in place and in order (format, clippy, tests, the driver loom check, the driver no-panic build, the two syntax checks).
-- [ ] `ci.yml`, `release-macos`: insert the "Bundle gate on the built bundle" step right after "Build the app bundle", with `shell: bash` and the run line from Decisions. Change nothing else in that job or in any other job.
-- [ ] `ci.yml`, the header comment:
+- [x] `ci.yml`, `release-macos`: insert the "Bundle gate on the built bundle" step right after "Build the app bundle", with `shell: bash` and the run line from Decisions. Change nothing else in that job or in any other job.
+- [x] `ci.yml`, the header comment:
   - the check jobs run every CI command of "Verification";
   - the two local-only gates are not run by the check jobs;
   - `release-macos` runs the bundle gate on the bundle it built, before it packages anything.
 
   Use words only: neither `SOUND_BABOUND_BUNDLE_CHECK` nor `bundle_macos` appears in the comment.
-- [ ] `CLAUDE.md`, "Verification": add the trailing `# local only: …` comment to the Windows `cargo check` line and to the bundle gate line. Keep the comments short: "after every change; no job runs it" and "after a bundle, driver or manifest change; release-macos runs it on its bundle".
-- [ ] `ci_workflow.rs`, the parsing: replace `verification()`'s command list with a pure `fn verification_commands(section: &str) -> Vec<(String, Gate)>` (`Gate::{Ci, LocalOnly}`, read from the trailing comment before it is dropped), and keep the prose return. Add a test of it on a synthetic section: a CI line, a CI line with a plain comment, a `# local only` line, and a non-`sh` block that is ignored.
-- [ ] `ci_workflow.rs`, the macOS job: rename `the_macos_job_runs_every_verification_command` to `the_macos_job_runs_every_ci_verification_command`. It requires every CI command (through `in_workflow`) in the `macos` job's runs, asserts at least 5 CI commands instead of 7, and keeps the two syntax-check assertions.
-- [ ] `ci_workflow.rs`, the local-only set: new test `the_local_only_gates_are_the_windows_check_and_the_bundle_gate`. The local-only set must equal exactly `cargo check --workspace --target x86_64-pc-windows-msvc` and `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`.
-- [ ] `ci_workflow.rs`, absence of the Windows cross-check: new test `no_job_runs_the_windows_cross_check`. It checks every job of the file:
+- [x] `CLAUDE.md`, "Verification": add the trailing `# local only: …` comment to the Windows `cargo check` line and to the bundle gate line. Keep the comments short: "after every change; no job runs it" and "after a bundle, driver or manifest change; release-macos runs it on its bundle".
+- [x] `ci_workflow.rs`, the parsing: replace `verification()`'s command list with a pure `fn verification_commands(section: &str) -> Vec<(String, Gate)>` (`Gate::{Ci, LocalOnly}`, read from the trailing comment before it is dropped), and keep the prose return. Add a test of it on a synthetic section: a CI line, a CI line with a plain comment, a `# local only` line, and a non-`sh` block that is ignored.
+- [x] `ci_workflow.rs`, the macOS job: rename `the_macos_job_runs_every_verification_command` to `the_macos_job_runs_every_ci_verification_command`. It requires every CI command (through `in_workflow`) in the `macos` job's runs, asserts at least 5 CI commands instead of 7, and keeps the two syntax-check assertions.
+- [x] `ci_workflow.rs`, the local-only set: new test `the_local_only_gates_are_the_windows_check_and_the_bundle_gate`. The local-only set must equal exactly `cargo check --workspace --target x86_64-pc-windows-msvc` and `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`.
+- [x] `ci_workflow.rs`, absence of the Windows cross-check: new test `no_job_runs_the_windows_cross_check`. It checks every job of the file:
   - no run line contains a local-only command;
   - every run line naming `x86_64-pc-windows-msvc` belongs to `release-windows`;
   - the `macos` toolchain line is exactly the Darwin-only line.
-- [ ] `ci_workflow.rs`, the release gate: new test `only_release_macos_runs_the_bundle_gate_on_its_bundle`:
+- [x] `ci_workflow.rs`, the release gate: new test `only_release_macos_runs_the_bundle_gate_on_its_bundle`:
   - `SOUND_BABOUND_BUNDLE_CHECK` and `bundle_macos` each appear exactly once in the whole file, comments included;
   - exactly one step in all jobs has a run line containing `--test bundle_macos`; it is in `release-macos` and its run line equals the constant;
   - its step index is after the step that runs `bash scripts/bundle-macos.sh` and before the step that runs `package-macos.sh`;
   - the gate step has no `if` and no `continue-on-error`, and neither the package step nor the upload step has an `if`.
-- [ ] `ci_workflow.rs`, the release scripts: add the gate run line to `release-macos`'s expected sequence in `the_release_jobs_build_with_the_scripts`, between `bash scripts/bundle-macos.sh` and the artifact-name line.
-- [ ] Update the module header of `ci_workflow.rs`:
+- [x] `ci_workflow.rs`, the release scripts: add the gate run line to `release-macos`'s expected sequence in `the_release_jobs_build_with_the_scripts`, between `bash scripts/bundle-macos.sh` and the artifact-name line.
+- [x] Update the module header of `ci_workflow.rs`:
   - the macOS job carries every CI command of "Verification";
   - the local-only set is pinned;
   - no job runs the Windows cross-check;
   - the gate runs only in `release-macos`, on its bundle, before packaging.
-- [ ] Keep every other test in `ci_workflow.rs` as it is (safety rules, `the_other_check_jobs_run_clippy_and_the_tests`, caches, uploads, pwsh).
-- [ ] Prove that the new tests bite:
+- [x] Keep every other test in `ci_workflow.rs` as it is (safety rules, `the_other_check_jobs_run_clippy_and_the_tests`, caches, uploads, pwsh).
+- [x] Prove that the new tests bite:
   - on a scratch copy, put a third command's `# local only` marker, the "Windows check" step, the gate in another job, or the gate after packaging back in, and confirm that the right test fails;
   - restore the files, confirm with `git diff` that no change is left, and run the suite.
-- [ ] Run `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --all -- --check`. All must pass before Task 3.
+- [x] Run `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --all -- --check`. All must pass before Task 3.
 
 ### Task 3: Documentation of the new split
 
