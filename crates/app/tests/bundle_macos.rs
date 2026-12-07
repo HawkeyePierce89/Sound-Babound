@@ -1,7 +1,8 @@
-//! The bundle gate: builds `Sound-Babound.app` with `scripts/bundle-macos.sh`
-//! and checks that it carries exactly the signed driver its executable was
-//! built against, and that the app executable has the driver's slices
-//! (universal, arm64 and x86_64, when both Darwin targets are installed).
+//! The bundle gate: checks a `Sound-Babound.app` (built here with
+//! `scripts/bundle-macos.sh`, or one a finished run of it built): that it
+//! carries exactly the signed driver its executable was built against, and
+//! that the app executable has the driver's slices (universal, arm64 and
+//! x86_64, when both Darwin targets are installed).
 //! A universal app is also zipped with `scripts/package-macos.sh`, which
 //! must pass its own archive check, and `scripts/check-macos-archive.sh`
 //! must refuse a copy thinned to one slice (and `package-macos.sh` must
@@ -605,32 +606,113 @@ fn the_app_bundle_carries_the_signed_driver_it_was_built_against() {
             check_bundle(&repo, &app, &manifest);
         }
         Ok(Mode::Existing { app, manifest }) => {
-            assert!(
-                app.is_dir(),
-                "bundle_macos: no app bundle at {}",
-                app.display()
-            );
-            assert!(
-                manifest.is_file(),
-                "bundle_macos: no bound manifest at {}",
-                manifest.display()
-            );
-            let app_before = tree_snapshot(&app);
-            let manifest_before = fs::read(&manifest).unwrap();
-            check_bundle(&repo, &app, &manifest);
-            if let Some(change) = first_difference(&app_before, &tree_snapshot(&app)) {
-                panic!(
-                    "bundle_macos: the check modified {}: {change}",
-                    app.display()
-                );
+            if let Err(message) = check_existing(&app, &manifest, |app, manifest| {
+                check_bundle(&repo, app, manifest)
+            }) {
+                panic!("bundle_macos: {message}");
             }
-            assert!(
-                fs::read(&manifest).unwrap() == manifest_before,
-                "bundle_macos: the check modified {}",
-                manifest.display()
-            );
         }
     }
+}
+
+/// The existing-bundle mode around `check`: the app must be a directory and
+/// the manifest a file (both resolved through any link, so the snapshot
+/// covers the real tree), and neither may differ after `check` ran on them.
+fn check_existing(
+    app: &Path,
+    manifest: &Path,
+    check: impl FnOnce(&Path, &Path),
+) -> Result<(), String> {
+    let app = fs::canonicalize(app)
+        .ok()
+        .filter(|app| app.is_dir())
+        .ok_or_else(|| format!("no app bundle at {}", app.display()))?;
+    let manifest = fs::canonicalize(manifest)
+        .ok()
+        .filter(|manifest| manifest.is_file())
+        .ok_or_else(|| format!("no bound manifest at {}", manifest.display()))?;
+    let app_before = tree_snapshot(&app);
+    let manifest_before = fs::read(&manifest).unwrap();
+    check(&app, &manifest);
+    if let Some(change) = first_difference(&app_before, &tree_snapshot(&app)) {
+        return Err(format!("the check modified {}: {change}", app.display()));
+    }
+    if fs::read(&manifest).unwrap() != manifest_before {
+        return Err(format!("the check modified {}", manifest.display()));
+    }
+    Ok(())
+}
+
+/// A fresh directory under Cargo's test temp dir, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("bundle-{name}-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Scratch(root)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_existing_mode_refuses_a_missing_path_and_sees_a_modification() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = Scratch::new("existing");
+    let app = scratch.0.join("release/Sound-Babound.app");
+    let manifest = scratch.0.join("release/driver-manifest.txt");
+
+    let missing = check_existing(&app, &manifest, |_, _| panic!("checked")).unwrap_err();
+    assert!(
+        missing.contains("no app bundle") && missing.contains("Sound-Babound.app"),
+        "{missing}"
+    );
+    fs::create_dir_all(app.join("Contents")).unwrap();
+    fs::write(app.join("Contents/Info.plist"), b"plist").unwrap();
+    let missing = check_existing(&app, &manifest, |_, _| panic!("checked")).unwrap_err();
+    assert!(
+        missing.contains("no bound manifest") && missing.contains("driver-manifest.txt"),
+        "{missing}"
+    );
+    fs::write(&manifest, b"manifest").unwrap();
+
+    let mut seen = None;
+    check_existing(&app, &manifest, |app, manifest| {
+        seen = Some((app.to_owned(), manifest.to_owned()));
+    })
+    .unwrap();
+    let (seen_app, seen_manifest) = seen.unwrap();
+    assert_eq!(seen_app, fs::canonicalize(&app).unwrap());
+    assert_eq!(seen_manifest, fs::canonicalize(&manifest).unwrap());
+
+    let changed = check_existing(&app, &manifest, |app, _| {
+        fs::write(app.join("Contents/Info.plist"), b"plisT").unwrap();
+    })
+    .unwrap_err();
+    assert!(changed.contains("Contents/Info.plist"), "{changed}");
+
+    let changed = check_existing(&app, &manifest, |_, manifest| {
+        fs::write(manifest, b"manifesT").unwrap();
+    })
+    .unwrap_err();
+    assert!(changed.contains("driver-manifest.txt"), "{changed}");
+
+    // A linked app is checked, and snapshotted, as the tree it points to.
+    let linked = scratch.0.join("Linked.app");
+    symlink(&app, &linked).unwrap();
+    let changed = check_existing(&linked, &manifest, |app, _| {
+        fs::write(app.join("Contents/Info.plist"), b"PlisT").unwrap();
+    })
+    .unwrap_err();
+    assert!(changed.contains("Contents/Info.plist"), "{changed}");
 }
 
 #[test]
@@ -702,17 +784,16 @@ fn an_empty_app_value_or_both_variables_fail() {
 }
 
 #[test]
-fn the_snapshot_sees_a_changed_byte_and_a_changed_mode() {
+fn the_snapshot_sees_every_kind_of_change() {
     use std::os::unix::fs::symlink;
 
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("bundle-snapshot-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let scratch = Scratch::new("snapshot");
+    let root = &scratch.0;
     fs::create_dir_all(root.join("dir")).unwrap();
     fs::write(root.join("dir/file"), b"abc").unwrap();
     symlink("dir/file", root.join("link")).unwrap();
 
-    let before = tree_snapshot(&root);
+    let before = tree_snapshot(root);
     let paths: Vec<&Path> = before.iter().map(|e| e.path.as_path()).collect();
     assert_eq!(
         paths,
@@ -724,19 +805,19 @@ fn the_snapshot_sees_a_changed_byte_and_a_changed_mode() {
         ]
     );
     assert_eq!(before[3].kind, Kind::Link(PathBuf::from("dir/file")));
-    assert_eq!(first_difference(&before, &tree_snapshot(&root)), None);
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
 
     fs::write(root.join("dir/file"), b"abd").unwrap();
-    let changed = first_difference(&before, &tree_snapshot(&root)).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
     assert!(changed.contains("dir/file"), "{changed}");
     fs::write(root.join("dir/file"), b"abc").unwrap();
-    assert_eq!(first_difference(&before, &tree_snapshot(&root)), None);
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
 
     let file = root.join("dir/file");
     let mut permissions = fs::metadata(&file).unwrap().permissions();
     permissions.set_mode(permissions.mode() ^ 0o100);
     fs::set_permissions(&file, permissions.clone()).unwrap();
-    let changed = first_difference(&before, &tree_snapshot(&root)).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
     assert!(
         changed.contains("dir/file") && changed.contains("mode"),
         "{changed}"
@@ -744,11 +825,30 @@ fn the_snapshot_sees_a_changed_byte_and_a_changed_mode() {
 
     permissions.set_mode(permissions.mode() ^ 0o100);
     fs::set_permissions(&file, permissions).unwrap();
-    assert_eq!(first_difference(&before, &tree_snapshot(&root)), None);
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
 
     fs::write(root.join("extra"), b"").unwrap();
-    let changed = first_difference(&before, &tree_snapshot(&root)).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
     assert_eq!(changed, "extra was added");
+    fs::remove_file(root.join("extra")).unwrap();
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
 
-    fs::remove_dir_all(&root).unwrap();
+    fs::remove_file(root.join("link")).unwrap();
+    symlink("dir", root.join("link")).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert_eq!(changed, "link changed from link to dir/file to link to dir");
+    fs::remove_file(root.join("link")).unwrap();
+    symlink("dir/file", root.join("link")).unwrap();
+    assert_eq!(first_difference(&before, &tree_snapshot(root)), None);
+
+    fs::remove_file(&file).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert_eq!(changed, "dir/file was removed");
+
+    fs::create_dir(&file).unwrap();
+    let changed = first_difference(&before, &tree_snapshot(root)).unwrap();
+    assert_eq!(
+        changed,
+        "dir/file changed from file of 3 bytes to directory"
+    );
 }

@@ -617,7 +617,11 @@ fn only_release_macos_runs_the_bundle_gate_on_its_bundle() {
         None,
         "the gate step may fail silently"
     );
-    let steps = steps(job(&jobs, "release-macos"));
+    let release = job(&jobs, "release-macos");
+    // A failed build must stop the job: `target` is cached, so a bundle
+    // left by an earlier run would otherwise pass the gate and be packaged.
+    assert_eq!(job_value(release, "continue-on-error"), None);
+    let steps = steps(release);
     let position = |needle: &str| {
         steps
             .iter()
@@ -631,6 +635,13 @@ fn only_release_macos_runs_the_bundle_gate_on_its_bundle() {
         "the gate runs before the bundle is built"
     );
     assert!(*gate_at < package_at, "the gate runs after packaging");
+    for key in ["if", "continue-on-error"] {
+        assert_eq!(
+            step_value(&steps[build_at], key),
+            None,
+            "the build step has {key}"
+        );
+    }
     assert_eq!(step_value(&steps[package_at], "if"), None);
     let upload = steps
         .iter()
