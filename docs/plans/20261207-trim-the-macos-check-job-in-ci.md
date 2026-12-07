@@ -150,23 +150,23 @@ The bundle gate test (`crates/app/tests/bundle_macos.rs`) gains a second mode th
 
 ### Task 4: Verify acceptance criteria
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets`: zero warnings.
-- [ ] `cargo test --workspace`: the gate prints its skip note and builds nothing.
-- [ ] `cargo check --workspace --target x86_64-pc-windows-msvc`
-- [ ] `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
-- [ ] `RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom`
-- [ ] `RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic`
-- [ ] `for f in scripts/*.sh; do bash -n "$f"; done` and `sh -n crates/app/macos/driver-install.sh`
-- [ ] The default mode: `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`
-- [ ] The existing-bundle mode:
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy --workspace --all-targets`: zero warnings.
+- [x] `cargo test --workspace`: the gate prints its skip note and builds nothing.
+- [x] `cargo check --workspace --target x86_64-pc-windows-msvc`
+- [x] `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+- [x] `RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom`
+- [x] `RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic`
+- [x] `for f in scripts/*.sh; do bash -n "$f"; done` and `sh -n crates/app/macos/driver-install.sh`
+- [x] The default mode: `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`
+- [x] The existing-bundle mode:
   - run `bash scripts/bundle-macos.sh`;
   - record `find target/release/Sound-Babound.app target/release/driver-manifest.txt -type f -print0 | sort -z | xargs -0 shasum -a 256` (and `find … -ls` for modes);
   - run `SOUND_BABOUND_BUNDLE_CHECK_APP=target/release/Sound-Babound.app cargo test -p sound-babound --test bundle_macos`; it must pass, and its output shows no `bundle-macos.sh` run and no release build;
   - confirm that the hashes and the listing are identical afterwards.
-- [ ] A missing bundle: `SOUND_BABOUND_BUNDLE_CHECK_APP=target/release/Missing.app cargo test -p sound-babound --test bundle_macos` fails, naming the path.
-- [ ] Confirm that the `macos` job has no "Windows check" and no "Bundle gate" step and that its toolchain line names no Windows target.
-- [ ] Confirm with `git diff` that no other job changed (`linux`, `windows`, `release-windows`, `release-linux`) and that `release-macos` changed only by the new step.
+- [x] A missing bundle: `SOUND_BABOUND_BUNDLE_CHECK_APP=target/release/Missing.app cargo test -p sound-babound --test bundle_macos` fails, naming the path.
+- [x] Confirm that the `macos` job has no "Windows check" and no "Bundle gate" step and that its toolchain line names no Windows target.
+- [x] Confirm with `git diff` that no other job changed (`linux`, `windows`, `release-windows`, `release-linux`) and that `release-macos` changed only by the new step.
 
 ### Task 5: Update documentation
 
