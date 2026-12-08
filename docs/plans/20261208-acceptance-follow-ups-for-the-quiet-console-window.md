@@ -180,12 +180,12 @@ Fix the five defects that the acceptance review of the redesigned main window fo
 
 ### Task 7: Update documentation
 
-- [ ] `CLAUDE.md`, `style.rs` paragraph:
+- [x] `CLAUDE.md`, `style.rs` paragraph:
   - `hotkey_field_look` takes `enabled` first: a disabled field ignores the capture, and gives `Binding { faint: true }` for a non-empty label (a problem included) or `Empty { faint: true }`
   - the look list becomes `Binding { faint }`
-- [ ] `CLAUDE.md`, `view/` paragraph:
+- [x] `CLAUDE.md`, `view/` paragraph:
   - the spinner arc requests the next frame after `SPINNER_FRAME` (33 ms) only while its own arc is visible, in `spinner` and in the status line marker alike; this replaces "requesting a repaint while shown"
   - `link` paints the accent focus outline while focused and keeps its underline on hover and focus
   - the chip's allocation is clamped to the room given, its parts are clipped to its rect, and its text is left out when even the ellipsis does not fit (an elided chip)
   - the row name label and the banner's path are drawn through the view's truncating-label helper, with egui's elision tooltip turned off and the view's tooltip shown whenever the drawn text is not the full text
-- [ ] no `README.md` change: nothing here is visible to users
+- [x] no `README.md` change: nothing here is visible to users
