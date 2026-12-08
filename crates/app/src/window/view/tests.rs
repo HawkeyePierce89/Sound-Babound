@@ -2927,9 +2927,9 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
     }
 }
 
-/// A window too narrow to leave the chip room for even an ellipsis: the
-/// chip shows no text, reports it as elided, and its tooltip leads with
-/// the full status text.
+/// A window that leaves the chip room for its fixed parts but not even
+/// an ellipsis: the chip shows no text, reports it as elided, and its
+/// tooltip leads with the full status text.
 #[test]
 fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
     for theme in THEMES {
@@ -2941,8 +2941,10 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
         };
         let full = mic_indicator(true, &host.status).text;
         let mut view = view(&host);
+        // At this width the chip's room lies between its fixed parts
+        // and its fixed parts plus the ellipsis.
         let narrow = Size {
-            width: 300.0,
+            width: 405.0,
             height: MIN_SIZE.height,
         };
         frame_sized(&ctx, &mut view, &mut host, narrow, Vec::new());
@@ -2963,10 +2965,11 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
         // No text of the chip's is painted: its room held not even the
         // ellipsis.
         let rect = view.last_chip.expect("the chip was drawn");
+        assert!(rect.width() > 0.0, "{theme:?}: the chip has room: {rect:?}");
         let inside: Vec<_> = shapes
             .iter()
             .filter_map(|(_, shape)| match shape {
-                egui::Shape::Text(text) if rect.contains(text.pos) => {
+                egui::Shape::Text(text) if rect.intersects(text.visual_bounding_rect()) => {
                     Some(text.galley.job.text.clone())
                 }
                 _ => None,
@@ -3096,10 +3099,18 @@ fn an_install_in_progress_asks_for_a_throttled_frame() {
         running: true,
     };
     let (ctx, mut view, mut host) = install_view(install, Presence::Unknown);
-    let (_, requests) = timed_frame(&ctx, &mut view, &mut host);
-    assert!(!view.last_install_lines.is_empty());
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert_eq!(requests[0].1, widgets::SPINNER_FRAME);
+    // Once the panels are laid out, every frame asks for exactly the
+    // spinner's throttled frame.
+    for _ in 0..60 {
+        let (delay, requests) = timed_frame(&ctx, &mut view, &mut host);
+        assert!(!view.last_install_lines.is_empty());
+        if delay != Duration::ZERO {
+            assert_eq!(delay, widgets::SPINNER_FRAME);
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            return;
+        }
+    }
+    panic!("the install never settled on the spinner's frame");
 }
 
 #[test]
@@ -5250,6 +5261,35 @@ fn a_path_the_view_shortens_shows_the_view_tooltip() {
         let banner = assert_path_tooltip(&long, theme);
         assert_ne!(banner.path, long, "{theme:?}: the view shortened it");
         assert_eq!(banner.path_tooltip.as_deref(), Some(long.as_str()));
+    }
+}
+
+/// A path that fits shows no tooltip at all.
+#[test]
+fn a_path_that_fits_shows_no_tooltip() {
+    let path = "/cfg/config.toml";
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.state = ConfigState::Broken {
+            error: "TOML parse error at line 14".to_owned(),
+            path: PathBuf::from(path),
+        };
+        let mut view = view(&host);
+        for _ in 0..2 {
+            frame(&ctx, &mut view, &mut host, Vec::new());
+        }
+        let banner = view.last_banner.clone().expect("the banner was drawn");
+        assert_eq!(banner.path, path, "{theme:?}");
+        assert_eq!(banner.path_tooltip, None, "{theme:?}");
+        let hover = egui::pos2(banner.path_rect.left() + 8.0, banner.path_rect.center().y);
+        let shapes = hovered_shapes(&ctx, &mut view, &mut host, DEFAULT_SIZE, hover);
+        let bg = theme::color(theme::theme_of(theme), Token::Bg);
+        let tips: Vec<_> = painted_texts(&shapes)
+            .into_iter()
+            .filter(|(_, font, color)| *color == bg && font.size == tokens::SMALL_SIZE)
+            .collect();
+        assert!(tips.is_empty(), "{theme:?}: {tips:?}");
     }
 }
 

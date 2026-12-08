@@ -1793,6 +1793,92 @@ mod tests {
         }
     }
 
+    /// A chip with room for exactly the ellipsis, or a little more, shows
+    /// one lone ellipsis inside its rect and reports it as elided.
+    #[test]
+    fn a_chip_with_room_for_the_ellipsis_shows_it() {
+        let text = "Mic on: Sound-Babound Mic, microphone MacBook Pro Microphone";
+        let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+        for theme in THEMES {
+            let ctx = context(theme);
+            let mut ellipsis = 0.0;
+            run(&ctx, Vec::new(), |ui| {
+                let font = TextStyle::Button.resolve(ui.style());
+                ellipsis = measure(ui, &font)("\u{2026}");
+            });
+            for room in [fixed + ellipsis, fixed + ellipsis + 1.0] {
+                let look = chip_look(IndicatorState::On, false);
+                let mut result = None;
+                let (records, shapes) = run(&ctx, Vec::new(), |ui| {
+                    result = Some(chip(ui, look, text, room));
+                });
+                let (response, was) = result.expect("the chip ran");
+                let rect = response.rect;
+                assert!(
+                    rect.width() <= room + 0.01,
+                    "{theme:?} room {room}: {rect:?}"
+                );
+                assert!(was, "{theme:?} room {room}");
+                assert_eq!(
+                    only(&records).look,
+                    Look::Chip { look, elided: true },
+                    "{theme:?} room {room}"
+                );
+                let texts: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        Shape::Text(shape) => Some((shape.galley.job.text.clone(), shape)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(texts.len(), 1, "{theme:?} room {room}: {texts:?}");
+                let (shown, shape) = &texts[0];
+                assert_eq!(shown, "\u{2026}", "{theme:?} room {room}");
+                assert!(
+                    rect.expand(0.01)
+                        .contains_rect(shape.visual_bounding_rect()),
+                    "{theme:?} room {room}: the ellipsis outside {rect:?}"
+                );
+            }
+        }
+    }
+
+    /// A focused chip paints the accent focus outline around its rect,
+    /// whatever its room, under the ui's clip rather than the chip's own
+    /// (which would cut the outline, drawn outside the rect, away).
+    #[test]
+    fn a_focused_chip_shows_the_focus_outline() {
+        let text = "Mic on: Sound-Babound Mic, microphone MacBook Pro Microphone";
+        let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+        for theme in THEMES {
+            let accent = color(theme_of_egui(theme), Token::Accent);
+            for room in [160.0, fixed / 2.0] {
+                let ctx = context(theme);
+                let look = chip_look(IndicatorState::On, false);
+                let add = |ui: &mut Ui| {
+                    chip(ui, look, text, room);
+                };
+                let (records, _) = run(&ctx, Vec::new(), add);
+                ctx.memory_mut(|memory| memory.request_focus(only(&records).id));
+                let (records, shapes) = run(&ctx, Vec::new(), add);
+                let rect = only(&records).rect;
+                let outline = rect.expand(FOCUS_GAP);
+                let found = shapes.iter().any(|clipped| match &clipped.shape {
+                    Shape::Rect(shape) => {
+                        shape.rect == outline
+                            && shape.stroke.color == accent
+                            && shape.stroke.width == FOCUS_OUTLINE.width
+                            && shape.stroke_kind == StrokeKind::Outside
+                            && clipped.clip_rect.contains_rect(rect)
+                            && clipped.clip_rect.area() > rect.area()
+                    }
+                    _ => false,
+                });
+                assert!(found, "{theme:?} room {room}: {shapes:?}");
+            }
+        }
+    }
+
     /// A negative room counts as none: the chip takes no width.
     #[test]
     fn a_chip_with_a_negative_room_takes_no_width() {

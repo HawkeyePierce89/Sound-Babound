@@ -1282,26 +1282,26 @@ impl<S: AuditionSpawner> WindowView<S> {
                     let elided = elide_middle(&path, room.max(0.0), widgets::measure(ui, &mono));
                     let muted = token_color(ui, Token::TextMuted);
                     let shown = RichText::new(&elided.text).font(mono.clone()).color(muted);
-                    let (label, tooltip) = short_label(ui, shown, &path, elided.tooltip.is_some());
+                    let (label, cut) = short_label(ui, shown, &path, elided.tooltip.is_some());
                     let clicked = ui
                         .with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(reload))
                         .inner;
                     if clicked.clicked() {
                         intents.push(Intent::Reload);
                     }
-                    (elided.text, tooltip, label.rect, room, clicked.rect)
+                    (elided.text, cut, label.rect, room, clicked.rect)
                 },
             );
             (_inset.response.rect, row.inner)
         });
         #[cfg(test)]
         {
-            let (inset, (path, path_tooltip, path_rect, room, reload)) = _card.inner;
+            let (inset, (shown, cut, path_rect, room, reload)) = _card.inner;
             self.last_banner = Some(BannerRecord {
                 card: _card.response.rect,
                 inset,
-                path,
-                path_tooltip,
+                path: shown,
+                path_tooltip: cut.then(|| path.clone()),
                 path_rect,
                 path_room: room,
                 reload,
@@ -2044,13 +2044,8 @@ fn sized_cell(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui)) {
 /// truncating label lays it out, and `full` is the tooltip whenever the
 /// drawn text is not the full text, because the view shortened it
 /// (`view_cut`) or egui cut it (a line break, or a text still too wide).
-/// Returns the label's response and the tooltip it shows.
-fn short_label(
-    ui: &mut Ui,
-    shown: RichText,
-    full: &str,
-    view_cut: bool,
-) -> (Response, Option<String>) {
+/// Returns the label's response and whether it shows the tooltip.
+fn short_label(ui: &mut Ui, shown: RichText, full: &str, view_cut: bool) -> (Response, bool) {
     let room = ui.available_width();
     let galley = WidgetText::from(shown).into_galley(
         ui,
@@ -2060,11 +2055,8 @@ fn short_label(
     );
     let cut = view_cut || galley.elided;
     let response = ui.add(Label::new(galley).show_tooltip_when_elided(false));
-    if cut {
-        (response.tip(full), Some(full.to_owned()))
-    } else {
-        (response, None)
-    }
+    let response = if cut { response.tip(full) } else { response };
+    (response, cut)
 }
 
 /// `token` in the theme `ui` shows.

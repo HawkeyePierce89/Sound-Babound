@@ -321,7 +321,8 @@ pub enum FieldFont {
     Monospace,
 }
 
-/// How a hotkey field is drawn: the first matching state wins.
+/// How a hotkey field is drawn: a disabled field shows its label, or the
+/// empty text, faint; for an enabled one the first matching state wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyFieldLook {
     /// The capture takes the next key: "Press a key…".
