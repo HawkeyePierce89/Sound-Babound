@@ -121,13 +121,13 @@ Fix the five defects that the acceptance review of the redesigned main window fo
 **Files:**
 - Modify: `crates/app/src/window/view/widgets.rs`
 
-- [ ] in `Link::ui`, compute `focus = (enabled && response.has_focus()).then_some(FOCUS_OUTLINE)`, as the other painted controls do, and paint it with `paint_focus(&painter, theme, rect, 0, focus)` while the rect is visible. Keep the underline on hover and on focus as it is
-- [ ] add a widget test in both themes:
+- [x] in `Link::ui`, compute `focus = (enabled && response.has_focus()).then_some(FOCUS_OUTLINE)`, as the other painted controls do, and paint it with `paint_focus(&painter, theme, rect, 0, focus)` while the rect is visible. Keep the underline on hover and on focus as it is
+- [x] add a widget test in both themes:
   - focus a link through `memory.request_focus(record.id)` and run a frame
   - check that the shapes hold the accent focus stroke around the link's rect, expanded by `FOCUS_GAP`
   - check that they hold the underline segment in accent-text along its bottom
   - an unfocused, unhovered link paints neither
-- [ ] run `cargo test -p sound-babound` and make sure it passes before Task 4
+- [x] run `cargo test -p sound-babound` and make sure it passes before Task 4
 
 ### Task 4: The view's tooltip instead of egui's on the name label and the path
 

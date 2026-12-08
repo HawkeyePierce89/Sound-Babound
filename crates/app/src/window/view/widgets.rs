@@ -647,7 +647,8 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
 }
 
 /// A link: `text` in accent-text and the block font (the lines it sits
-/// among), underlined while hovered, with the pointing hand.
+/// among), underlined while hovered or focused, with the pointing hand,
+/// and the accent focus outline while enabled and focused.
 pub struct Link<'a> {
     text: &'a str,
 }
@@ -667,6 +668,7 @@ impl Widget for Link<'_> {
         response.widget_info(|| WidgetInfo::labeled(Role::Link, enabled, self.text));
         let rect = response.rect;
         let ink = color(theme, Token::AccentText);
+        let focus = (enabled && response.has_focus()).then_some(FOCUS_OUTLINE);
         if ui.is_rect_visible(rect) {
             let painter = painter_of(ui);
             painter.galley(rect.min, text, ink);
@@ -677,6 +679,7 @@ impl Widget for Link<'_> {
                     Stroke::new(1.0, ink),
                 );
             }
+            paint_focus(&painter, theme, rect, 0, focus);
         }
         #[cfg(test)]
         record(self.text, &response, Look::Link);
@@ -1535,6 +1538,52 @@ mod tests {
                     other => panic!("{other:?}"),
                 }
             }
+        }
+    }
+
+    /// A focused link paints the accent focus outline around its rect and
+    /// its accent-text underline; an unfocused, unhovered one neither.
+    #[test]
+    fn a_focused_link_shows_the_focus_outline_and_its_underline() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            let design = theme_of_egui(theme);
+            let accent = color(design, Token::Accent);
+            let ink = color(design, Token::AccentText);
+            let outline = |shapes: &[egui::epaint::ClippedShape], rect: Rect| {
+                shapes.iter().any(|clipped| match &clipped.shape {
+                    Shape::Rect(shape) => {
+                        shape.rect == rect.expand(FOCUS_GAP)
+                            && shape.stroke.color == accent
+                            && shape.stroke.width == FOCUS_OUTLINE.width
+                            && shape.stroke_kind == StrokeKind::Outside
+                    }
+                    _ => false,
+                })
+            };
+            let underline = |shapes: &[egui::epaint::ClippedShape], rect: Rect| {
+                let y = rect.bottom() - 0.5;
+                shapes.iter().any(|clipped| match &clipped.shape {
+                    Shape::LineSegment { points, stroke } => {
+                        *points == [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)]
+                            && stroke.color == ink
+                    }
+                    _ => false,
+                })
+            };
+            let add = |ui: &mut Ui| {
+                ui.add(link("Site"));
+            };
+            let (records, shapes) = run(&ctx, Vec::new(), add);
+            let record = only(&records);
+            assert!(!outline(&shapes, record.rect), "{theme:?}: {shapes:?}");
+            assert!(!underline(&shapes, record.rect), "{theme:?}: {shapes:?}");
+
+            ctx.memory_mut(|memory| memory.request_focus(record.id));
+            let (records, shapes) = run(&ctx, Vec::new(), add);
+            let record = only(&records);
+            assert!(outline(&shapes, record.rect), "{theme:?}: {shapes:?}");
+            assert!(underline(&shapes, record.rect), "{theme:?}: {shapes:?}");
         }
     }
 
