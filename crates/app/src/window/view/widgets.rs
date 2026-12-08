@@ -18,6 +18,7 @@
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::epaint::{CircleShape, PathShape};
 use egui::style::HandleShape;
@@ -100,6 +101,11 @@ const SPINNER_PERIOD: f64 = 1.0;
 
 /// The part of a circle the spinner's arc covers.
 const SPINNER_SWEEP: f32 = 0.75 * TAU;
+
+/// The delay before a visible spinner's next frame (about 30 frames a
+/// second): a spinner asks for its next frame after this, never at once,
+/// so a shown spinner does not keep the loop drawing as fast as it can.
+pub const SPINNER_FRAME: Duration = Duration::from_millis(33);
 
 /// The painted icons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -730,16 +736,28 @@ pub fn caption(ui: &mut Ui, text: &str, suffix: Option<&str>, hairline: bool) ->
     response
 }
 
-/// The spinner, in `token`; it asks for the next frame while it shows.
+/// The spinner, in `token`; it asks for its next frame after
+/// [`SPINNER_FRAME`] while it shows.
 pub fn spinner(ui: &mut Ui, token: Token) -> Response {
     let response = ui.allocate_response(Vec2::splat(MARK_SIZE), Sense::hover());
-    if ui.is_rect_visible(response.rect) {
-        let angle = spinner_angle(ui.input(|input| input.time));
-        let ink = color(theme_of(ui), token);
-        paint_spinner(&painter_of(ui), response.rect, angle, ink);
-        ui.ctx().request_repaint();
-    }
+    let ink = color(theme_of(ui), token);
+    spin(ui, &painter_of(ui), response.rect, ink);
     response
+}
+
+/// Paints the spinner's arc fitted into `arc`, in `ink`, at the angle of
+/// this frame's time, and asks for the next frame after [`SPINNER_FRAME`],
+/// but only while `arc` itself is visible: an arc scrolled or clipped out
+/// of view paints nothing and asks for nothing.
+fn spin(ui: &Ui, painter: &Painter, arc: Rect, ink: Color32) {
+    if !ui.is_rect_visible(arc) {
+        return;
+    }
+    let angle = spinner_angle(ui.input(|input| input.time));
+    paint_spinner(painter, arc, angle, ink);
+    ui.ctx().request_repaint_after(SPINNER_FRAME);
+    #[cfg(test)]
+    SPINNER_REQUESTS.with(|requests| requests.borrow_mut().push((arc, SPINNER_FRAME)));
 }
 
 /// A standalone `icon` in `token`, the size of a line's mark.
@@ -785,7 +803,8 @@ pub fn status_line(ui: &mut Ui, look: StatusLineLook, text: &str, width: f32) ->
 
 /// A line of `text` in `ink` and `font`, `width` points wide, wrapped,
 /// after `marker` in a column `mark_width` points wide, centred on its
-/// first row. A spinner asks for the next frame while it shows.
+/// first row. A spinner asks for its next frame while its own arc shows
+/// (not merely some row of a wrapped line).
 fn marked_line(
     ui: &mut Ui,
     marker: LineMarker,
@@ -804,23 +823,19 @@ fn marked_line(
     let height = galley.size().y.max(first_row) + 2.0 * LINE_PADDING;
     let response = ui.allocate_response(Vec2::new(width.max(0.0), height), Sense::hover());
     let rect = response.rect;
+    let top = rect.top() + LINE_PADDING;
+    let centre = Pos2::new(rect.left() + mark_width / 2.0, top + first_row / 2.0);
+    let painter = painter_of(ui);
     if ui.is_rect_visible(rect) {
-        let painter = painter_of(ui);
-        let top = rect.top() + LINE_PADDING;
-        let centre = Pos2::new(rect.left() + mark_width / 2.0, top + first_row / 2.0);
-        match marker {
-            LineMarker::Dot(token) => {
-                let dot = Rect::from_center_size(centre, Vec2::splat(FIELD_DOT_SIZE));
-                paint_icon(&painter, Icon::Dot, dot, color(theme, token));
-            }
-            LineMarker::Spinner(token) => {
-                let mark = Rect::from_center_size(centre, Vec2::splat(mark_width));
-                let angle = spinner_angle(ui.input(|input| input.time));
-                paint_spinner(&painter, mark, angle, color(theme, token));
-                ui.ctx().request_repaint();
-            }
+        if let LineMarker::Dot(token) = marker {
+            let dot = Rect::from_center_size(centre, Vec2::splat(FIELD_DOT_SIZE));
+            paint_icon(&painter, Icon::Dot, dot, color(theme, token));
         }
         painter.galley(Pos2::new(rect.left() + indent, top), galley, ink);
+    }
+    if let LineMarker::Spinner(token) = marker {
+        let mark = Rect::from_center_size(centre, Vec2::splat(mark_width));
+        spin(ui, &painter, mark, color(theme, token));
     }
     response
 }
@@ -1054,6 +1069,8 @@ pub struct Record {
 #[cfg(test)]
 thread_local! {
     static RECORDS: std::cell::RefCell<Vec<Record>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SPINNER_REQUESTS: std::cell::RefCell<Vec<(Rect, Duration)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -1074,6 +1091,7 @@ fn record(label: &str, response: &Response, look: Look) {
 #[cfg(test)]
 pub fn clear_records() {
     RECORDS.with(|records| records.borrow_mut().clear());
+    SPINNER_REQUESTS.with(|requests| requests.borrow_mut().clear());
 }
 
 /// The painted widgets drawn on this thread since the last
@@ -1081,6 +1099,13 @@ pub fn clear_records() {
 #[cfg(test)]
 pub fn records() -> Vec<Record> {
     RECORDS.with(|records| records.borrow().clone())
+}
+
+/// The repaint requests visible spinners made on this thread since the
+/// last [`clear_records`]: each arc's rect and the delay it asked for.
+#[cfg(test)]
+pub fn spinner_requests() -> Vec<(Rect, Duration)> {
+    SPINNER_REQUESTS.with(|requests| requests.borrow().clone())
 }
 
 #[cfg(test)]
@@ -1234,13 +1259,142 @@ mod tests {
         assert!(matches!(shapes.as_slice(), [one] if matches!(one.shape, Shape::Path(_))));
     }
 
+    /// Runs one frame of `add` in `ctx` and returns the spinners' repaint
+    /// requests, the frame's repaint delay and the shapes it painted.
+    fn run_timed(
+        ctx: &egui::Context,
+        mut add: impl FnMut(&mut Ui),
+    ) -> (
+        Vec<(Rect, Duration)>,
+        Duration,
+        Vec<egui::epaint::ClippedShape>,
+    ) {
+        clear_records();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+            ..RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| add(ui));
+        let delay = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+        (spinner_requests(), delay, shapes)
+    }
+
+    /// Runs frames of `add` until one asks for no repaint at all (a fresh
+    /// context has an immediate one outstanding, and a scroll area's bar
+    /// fades in over a dozen frames of egui's predicted time); every frame
+    /// on the way must make no spinner request.
+    fn settle(ctx: &egui::Context, mut add: impl FnMut(&mut Ui)) {
+        for _ in 0..60 {
+            let (requests, delay, _) = run_timed(ctx, &mut add);
+            assert!(requests.is_empty(), "{requests:?}");
+            if delay == Duration::MAX {
+                return;
+            }
+        }
+        panic!("the context never settled");
+    }
+
     #[test]
     fn the_spinner_asks_for_the_next_frame() {
         let ctx = context(egui::Theme::Dark);
-        run(&ctx, Vec::new(), |ui| {
-            spinner(ui, Token::Accent);
+        settle(&ctx, |_| {});
+        let mut rect = Rect::NOTHING;
+        let (requests, delay, _) = run_timed(&ctx, |ui| {
+            rect = spinner(ui, Token::Accent).rect;
         });
         assert!(ctx.has_requested_repaint());
+        assert_eq!(delay, SPINNER_FRAME);
+        assert_ne!(delay, Duration::ZERO);
+        assert_eq!(requests, [(rect, SPINNER_FRAME)]);
+    }
+
+    #[test]
+    fn a_spinner_status_line_asks_for_the_next_frame_from_its_mark() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            settle(&ctx, |_| {});
+            let look = StatusLineLook {
+                marker: LineMarker::Spinner(Token::Accent),
+                text: Token::Text,
+            };
+            let mut line = Rect::NOTHING;
+            let mut first_row = 0.0;
+            let (requests, delay, _) = run_timed(&ctx, |ui| {
+                let font = TextStyle::Name(theme::BLOCK_STYLE.into()).resolve(ui.style());
+                first_row = ui.fonts_mut(|fonts| fonts.row_height(&font));
+                line = status_line(ui, look, "Preparing the installation…", 300.0).rect;
+            });
+            assert_eq!(delay, SPINNER_FRAME, "{theme:?}");
+            let centre = Pos2::new(
+                line.left() + STATUS_MARK_SIZE / 2.0,
+                line.top() + LINE_PADDING + first_row / 2.0,
+            );
+            let mark = Rect::from_center_size(centre, Vec2::splat(STATUS_MARK_SIZE));
+            assert_eq!(requests, [(mark, SPINNER_FRAME)], "{theme:?}");
+        }
+    }
+
+    /// A long spinner line scrolled so that its first row, the arc's, is
+    /// out of view: its later rows still paint, but the hidden arc asks
+    /// for no frame.
+    #[test]
+    fn a_spinner_scrolled_out_of_view_asks_for_nothing() {
+        let ctx = context(egui::Theme::Light);
+        let look = StatusLineLook {
+            marker: LineMarker::Spinner(Token::Accent),
+            text: Token::Text,
+        };
+        let text = "waiting for the setup to finish ".repeat(20);
+        let mut line = Rect::NOTHING;
+        let mut viewport = Rect::NOTHING;
+        let mut add = |ui: &mut Ui| {
+            let output = egui::ScrollArea::vertical()
+                .max_height(40.0)
+                .vertical_scroll_offset(30.0)
+                .show(ui, |ui| {
+                    line = status_line(ui, look, &text, 200.0).rect;
+                });
+            viewport = output.inner_rect;
+        };
+        settle(&ctx, &mut add);
+        let (requests, delay, shapes) = run_timed(&ctx, &mut add);
+        assert!(requests.is_empty(), "{requests:?}");
+        assert_eq!(delay, Duration::MAX);
+        // The arc's row is above the viewport, later rows are in it.
+        assert!(line.top() + LINE_PADDING + STATUS_MARK_SIZE < viewport.top());
+        assert!(line.bottom() > viewport.bottom(), "{line:?} {viewport:?}");
+        let painted = shapes.iter().any(
+            |clipped| matches!(&clipped.shape, Shape::Text(shape) if shape.galley.job.text == text),
+        );
+        assert!(painted, "the line's text is painted");
+        assert!(
+            !shapes
+                .iter()
+                .any(|clipped| matches!(clipped.shape, Shape::Path(_))),
+            "no arc is painted"
+        );
+    }
+
+    #[test]
+    fn widgets_without_a_spinner_ask_for_no_frame() {
+        let ctx = context(egui::Theme::Dark);
+        let look = StatusLineLook {
+            marker: LineMarker::Dot(Token::Warn),
+            text: Token::Text,
+        };
+        let mut add = |ui: &mut Ui| {
+            status_line(ui, look, "Restart Windows.", 300.0);
+            ui.add(button(ButtonKind::Primary, None, "Install"));
+        };
+        settle(&ctx, &mut add);
+        let (requests, delay, _) = run_timed(&ctx, &mut add);
+        assert!(requests.is_empty(), "{requests:?}");
+        assert_eq!(delay, Duration::MAX);
     }
 
     #[test]

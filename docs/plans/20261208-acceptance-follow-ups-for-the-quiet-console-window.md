@@ -57,33 +57,33 @@ Fix the five defects that the acceptance review of the redesigned main window fo
 - Modify: `crates/app/src/window/view/widgets.rs`
 - Modify: `crates/app/src/window/view/tests.rs`
 
-- [ ] add one named constant in `widgets.rs`, `SPINNER_FRAME: Duration = Duration::from_millis(33)`, documented as the delay before a visible spinner's next frame
-- [ ] add one private helper used by both spinner places:
+- [x] add one named constant in `widgets.rs`, `SPINNER_FRAME: Duration = Duration::from_millis(33)`, documented as the delay before a visible spinner's next frame
+- [x] add one private helper used by both spinner places:
   - it takes the ui, the painter, the arc's own rect and the colour
   - only when `ui.is_rect_visible(arc)` holds, it paints the arc with `paint_spinner` at `spinner_angle(input.time)` and calls `ctx.request_repaint_after(SPINNER_FRAME)`
   - otherwise it does nothing
   - neither spinner place calls `request_repaint()` any more
-- [ ] `spinner`: call the helper with its allocated rect
-- [ ] `marked_line`:
+- [x] `spinner`: call the helper with its allocated rect
+- [x] `marked_line`:
   - compute the marker rect from the line's rect first
   - paint the line's text and a dot marker while the line's rect is visible, as now
   - for a `LineMarker::Spinner`, call the helper with the marker rect, so the decision rests on the arc's own rect and not on the wrapped line
-- [ ] add test-only recording, cleared by `clear_records`: `#[cfg(test)]` the helper records each repaint request as `(arc rect, delay)` through a `spinner_requests()` accessor
-- [ ] update `the_spinner_asks_for_the_next_frame`:
+- [x] add test-only recording, cleared by `clear_records`: `#[cfg(test)]` the helper records each repaint request as `(arc rect, delay)` through a `spinner_requests()` accessor
+- [x] update `the_spinner_asks_for_the_next_frame`:
   - keep its `has_requested_repaint` assertion
   - first settle the context: run frames without the spinner until `repaint_delay` is `Duration::MAX`, with a bounded loop
   - then assert that the spinner frame's output `repaint_delay == SPINNER_FRAME` (not zero) and that exactly one request with `SPINNER_FRAME` was recorded
-- [ ] add a test that does the same for a `status_line` with a `LineMarker::Spinner` look, on a settled context: delay `SPINNER_FRAME`, one recorded request whose rect is the marker's
-- [ ] add a test of a long, wrapped spinner status line inside a fixed-height vertical `ScrollArea`, scrolled with a set offset so that its first row (the arc) is out of view while later text rows are still visible:
+- [x] add a test that does the same for a `status_line` with a `LineMarker::Spinner` look, on a settled context: delay `SPINNER_FRAME`, one recorded request whose rect is the marker's
+- [x] add a test of a long, wrapped spinner status line inside a fixed-height vertical `ScrollArea`, scrolled with a set offset so that its first row (the arc) is out of view while later text rows are still visible:
   - check that the line's text is painted
   - check that no spinner request is recorded and that, on a settled context, the frame's `repaint_delay` stays `Duration::MAX`
-- [ ] add a test that a settled frame with only non-spinner widgets (a dot status line, a button) records no spinner request and leaves `repaint_delay` at `Duration::MAX`
-- [ ] keep `the_spinner_angle_turns_once_per_period` unchanged: the angle still comes from the pure function
-- [ ] in `view/tests.rs`, add view-level tests:
+- [x] add a test that a settled frame with only non-spinner widgets (a dot status line, a button) records no spinner request and leaves `repaint_delay` at `Duration::MAX`
+- [x] keep `the_spinner_angle_turns_once_per_period` unchanged: the angle still comes from the pure function
+- [x] in `view/tests.rs`, add view-level tests:
   - the open report showing "Checking…" records one spinner request with `SPINNER_FRAME`, and none once the report text is shown
   - an install block on a progress step (a fake host whose install state is, for example, preparing) records one request with `SPINNER_FRAME` from its status line
   - a default list-page frame records none
-- [ ] run `cargo test -p sound-babound` and make sure it passes before Task 2
+- [x] run `cargo test -p sound-babound` and make sure it passes before Task 2
 
 ### Task 2: Give a disabled hotkey field its disabled look in every state
 

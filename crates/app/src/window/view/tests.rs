@@ -2966,6 +2966,102 @@ fn the_report_shows_checking_then_the_report() {
     }
 }
 
+/// Runs one frame of `view` and returns the frame's repaint delay and the
+/// spinners' repaint requests.
+fn timed_frame(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+) -> (Duration, Vec<(egui::Rect, Duration)>) {
+    let output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, host));
+    let delay = output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    output.drop_without_applying_deltas();
+    (delay, widgets::spinner_requests())
+}
+
+/// Runs frames until one asks for no repaint at all, and returns the
+/// spinners' requests of that frame.
+fn settled_frame(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+) -> Vec<(egui::Rect, Duration)> {
+    for _ in 0..60 {
+        let (delay, requests) = timed_frame(ctx, view, host);
+        if delay == Duration::MAX {
+            return requests;
+        }
+    }
+    panic!("the view never settled");
+}
+
+/// The open report's "Checking…" spinner asks for its next frame after
+/// `SPINNER_FRAME`, and nothing does once the report is shown.
+#[test]
+fn the_checking_spinner_asks_for_a_throttled_frame() {
+    let ctx = themed(egui::Theme::Light);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    view.carry_out(Intent::ToggleReport, &mut host);
+    // Once the panels are laid out, every frame of the open report asks
+    // for exactly the spinner's throttled frame.
+    let mut settled = false;
+    for _ in 0..60 {
+        let (delay, requests) = timed_frame(&ctx, &mut view, &mut host);
+        assert!(
+            view.last_report
+                .as_ref()
+                .is_some_and(|report| report.checking)
+        );
+        if delay != Duration::ZERO {
+            assert_eq!(delay, widgets::SPINNER_FRAME);
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(requests[0].1, widgets::SPINNER_FRAME);
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the report never settled on the spinner's frame");
+    assert!(view.probe_finished(probe_result(0, 0), Instant::now()));
+    let requests = settled_frame(&ctx, &mut view, &mut host);
+    assert!(
+        view.last_report
+            .as_ref()
+            .is_some_and(|report| !report.checking)
+    );
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+/// An install on a progress step shows a spinner status line, which asks
+/// for one throttled frame.
+#[test]
+fn an_install_in_progress_asks_for_a_throttled_frame() {
+    let install = InstallView {
+        state: InstallState::Preparing,
+        running: true,
+    };
+    let (ctx, mut view, mut host) = install_view(install, Presence::Unknown);
+    let (_, requests) = timed_frame(&ctx, &mut view, &mut host);
+    assert!(!view.last_install_lines.is_empty());
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].1, widgets::SPINNER_FRAME);
+}
+
+#[test]
+fn the_default_list_page_asks_for_no_spinner_frame() {
+    let ctx = themed(egui::Theme::Dark);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    for _ in 0..3 {
+        let (_, requests) = timed_frame(&ctx, &mut view, &mut host);
+        assert!(requests.is_empty(), "{requests:?}");
+    }
+    assert!(settled_frame(&ctx, &mut view, &mut host).is_empty());
+}
+
 /// A report longer than its cap: the viewport is exactly the cap (30 % of
 /// the window), and a wheel over it scrolls it while the volume sliders
 /// stay where they were.
