@@ -169,14 +169,14 @@ Fix the five defects that the acceptance review of the redesigned main window fo
 
 ### Task 6: Verify acceptance criteria
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets`, with zero warnings
-- [ ] `cargo test --workspace`
-- [ ] `cargo check --workspace --target x86_64-pc-windows-msvc`
-- [ ] `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
-- [ ] `RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom`
-- [ ] `RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic`
-- [ ] check each acceptance criterion against the tests added in Tasks 1–5, and confirm with `git diff` that no existing behavioural assertion was removed
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo clippy --workspace --all-targets`, with zero warnings
+- [x] `cargo test --workspace`
+- [x] `cargo check --workspace --target x86_64-pc-windows-msvc`
+- [x] `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+- [x] `RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom`
+- [x] `RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic`
+- [x] check each acceptance criterion against the tests added in Tasks 1–5, and confirm with `git diff` that no existing behavioural assertion was removed
 
 ### Task 7: Update documentation
 
