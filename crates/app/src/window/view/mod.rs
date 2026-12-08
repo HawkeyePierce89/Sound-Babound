@@ -536,6 +536,8 @@ struct ReportRecord {
     offset: f32,
     /// Whether it showed "Checking…" rather than a report.
     checking: bool,
+    /// What the report's text took inside the scroll area.
+    content: egui::Rect,
 }
 
 /// A volume slider as a frame drew it, for the tests.
@@ -1187,20 +1189,28 @@ impl<S: AuditionSpawner> WindowView<S> {
                     .max_height(cap)
                     .min_scrolled_height(cap)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| match self.report.text() {
-                        ReportText::Checking => {
-                            let muted = token_color(ui, Token::TextMuted);
-                            ui.horizontal(|ui| {
-                                widgets::spinner(ui, Token::Accent);
-                                ui.label(RichText::new(CHECKING).color(muted));
-                            });
-                            true
-                        }
-                        ReportText::Report(report) => {
-                            let text = RichText::new(report.text.trim_end()).monospace();
-                            ui.add(Label::new(text).wrap());
-                            false
-                        }
+                    .show(ui, |ui| {
+                        // The thumb floats over the viewport's right edge,
+                        // so the text keeps the scroll gutter free, as the
+                        // list and the settings page do.
+                        let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
+                        ui.set_max_width(width);
+                        let checking = match self.report.text() {
+                            ReportText::Checking => {
+                                let muted = token_color(ui, Token::TextMuted);
+                                ui.horizontal(|ui| {
+                                    widgets::spinner(ui, Token::Accent);
+                                    ui.label(RichText::new(CHECKING).color(muted));
+                                });
+                                true
+                            }
+                            ReportText::Report(report) => {
+                                let text = RichText::new(report.text.trim_end()).monospace();
+                                ui.add(Label::new(text).wrap());
+                                false
+                            }
+                        };
+                        (checking, ui.min_rect())
                     })
             });
         #[cfg(test)]
@@ -1212,7 +1222,8 @@ impl<S: AuditionSpawner> WindowView<S> {
                 content_height: output.content_size.y,
                 cap,
                 offset: output.state.clamped_offset().y,
-                checking: output.inner,
+                checking: output.inner.0,
+                content: output.inner.1,
             });
         }
     }

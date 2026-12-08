@@ -2977,7 +2977,11 @@ fn a_long_report_is_capped_and_scrolls() {
     frame(&ctx, &mut view, &mut host, Vec::new());
     view.carry_out(Intent::ToggleReport, &mut host);
     frame(&ctx, &mut view, &mut host, Vec::new());
-    assert!(view.probe_finished(probe_result(0, 60), Instant::now()));
+    // One note of one long word, which wraps anywhere, so the text
+    // reaches the right edge of the width it is given.
+    let mut result = probe_result(0, 60);
+    result.check.notes.push("x".repeat(400));
+    assert!(view.probe_finished(result, Instant::now()));
     frame(&ctx, &mut view, &mut host, Vec::new());
     frame(&ctx, &mut view, &mut host, Vec::new());
     let report = view.last_report.clone().expect("the report was drawn");
@@ -2993,6 +2997,11 @@ fn a_long_report_is_capped_and_scrolls() {
         "{report:?}"
     );
     assert_eq!(report.offset, 0.0);
+    // The text leaves the scroll gutter free on the viewport's right,
+    // where the thin thumb floats.
+    let gutter = report.viewport.right() - report.content.right();
+    assert!(gutter >= SCROLL_GUTTER - 0.5, "gutter {gutter}: {report:?}");
+    assert!(report.content.left() >= report.viewport.left() - 0.5);
     // Everything stays inside the window, the sliders under the report.
     let window = egui::Rect::from_min_size(
         egui::Pos2::ZERO,
