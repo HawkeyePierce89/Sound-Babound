@@ -68,6 +68,9 @@ const TRACK_HEIGHT: f32 = 4.0;
 /// The radius of the slider's painted handle.
 const HANDLE_RADIUS: f32 = 7.0;
 
+/// The gap between a caption and its suffix, in points.
+const CAPTION_SUFFIX_GAP: f32 = 10.0;
+
 /// A dashed outline's dash and gap, in points.
 const DASH: (f32, f32) = (3.0, 2.0);
 
@@ -334,6 +337,34 @@ impl PaintedButton<'_> {
         self.min_width = width;
         self
     }
+
+    /// The icon the button draws: its own, or its look's.
+    fn shown_icon(&self) -> Option<Icon> {
+        let idle = ButtonLook::of(self.kind, ControlState::idle());
+        self.icon.or(idle.icon.map(Icon::from))
+    }
+
+    /// The width of the icon and the gap after it, when the button draws
+    /// one, with or without text.
+    fn icon_width(&self) -> f32 {
+        let text = self.kind != ButtonKind::Bare;
+        match (self.shown_icon(), text) {
+            (Some(_), true) => ICON_SIZE + ICON_GAP,
+            (Some(_), false) => ICON_SIZE,
+            (None, _) => 0.0,
+        }
+    }
+
+    /// The width the button takes in `ui`, before it is added: what a
+    /// layout reserves for it.
+    pub fn width(&self, ui: &Ui) -> f32 {
+        if self.kind == ButtonKind::Bare {
+            return self.icon_width().max(self.min_width);
+        }
+        let font = TextStyle::Button.resolve(ui.style());
+        let text_width = galley_width(ui.painter(), self.text, &font);
+        (2.0 * PADDING + self.icon_width() + text_width).max(self.min_width)
+    }
 }
 
 impl Widget for PaintedButton<'_> {
@@ -342,16 +373,10 @@ impl Widget for PaintedButton<'_> {
         let bare = self.kind == ButtonKind::Bare;
         let font = TextStyle::Button.resolve(ui.style());
         let text = (!bare).then(|| galley(ui, self.text, font));
-        let idle = ButtonLook::of(self.kind, ControlState::idle());
-        let icon = self.icon.or(idle.icon.map(Icon::from));
-        let icon_width = match (icon, &text) {
-            (Some(_), Some(_)) => ICON_SIZE + ICON_GAP,
-            (Some(_), None) => ICON_SIZE,
-            (None, _) => 0.0,
-        };
+        let icon = self.shown_icon();
+        let icon_width = self.icon_width();
         let text_width = text.as_ref().map_or(0.0, |galley| galley.size().x);
-        let padding = if bare { 0.0 } else { 2.0 * PADDING };
-        let width = (padding + icon_width + text_width).max(self.min_width);
+        let width = self.width(ui);
         let response = ui.allocate_response(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
         let enabled = ui.is_enabled();
         response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, self.text));
@@ -620,9 +645,9 @@ impl Widget for Link<'_> {
 }
 
 /// A section caption: `text` upper-cased, 11 pt, letter-spaced and muted,
-/// followed by a `border` hairline across the rest of the row when
-/// `hairline` is set.
-pub fn caption(ui: &mut Ui, text: &str, hairline: bool) -> Response {
+/// then `suffix` (if any) as it is, small and muted, then a `border`
+/// hairline across the rest of the row when `hairline` is set.
+pub fn caption(ui: &mut Ui, text: &str, suffix: Option<&str>, hairline: bool) -> Response {
     let theme = theme_of(ui);
     let ink = color(theme, Token::TextMuted);
     let mut job = LayoutJob::default();
@@ -636,6 +661,17 @@ pub fn caption(ui: &mut Ui, text: &str, hairline: bool) -> Response {
             ..TextFormat::default()
         },
     );
+    if let Some(suffix) = suffix {
+        job.append(
+            suffix,
+            CAPTION_SUFFIX_GAP,
+            TextFormat {
+                font_id: FontId::proportional(tokens::SMALL_SIZE),
+                color: ink,
+                ..TextFormat::default()
+            },
+        );
+    }
     let galley = ui.painter().layout_job(job);
     let width = if hairline {
         ui.available_width().max(galley.size().x)
@@ -1295,7 +1331,7 @@ mod tests {
     fn the_caption_is_upper_case_and_letter_spaced() {
         let ctx = context(egui::Theme::Light);
         let (_, shapes) = run(&ctx, Vec::new(), |ui| {
-            caption(ui, "Mic to call", true);
+            caption(ui, "Mic to call", None, true);
         });
         let mut text = None;
         let mut lines = 0;
@@ -1312,5 +1348,60 @@ mod tests {
         assert_eq!(format.font_id.size, tokens::CAPTION_SIZE);
         assert_eq!(format.extra_letter_spacing, tokens::CAPTION_LETTER_SPACING);
         assert_eq!(lines, 1, "the hairline");
+    }
+
+    /// A button's [`PaintedButton::width`] is the width it then takes.
+    #[test]
+    fn a_button_takes_the_width_it_announces() {
+        let ctx = context(egui::Theme::Light);
+        let buttons = || {
+            [
+                button(ButtonKind::Secondary, Some(Icon::Plus), "Add sound…"),
+                button(
+                    ButtonKind::SettingsSwitch { active: false },
+                    None,
+                    "Settings",
+                ),
+                play_button(false).min_width(56.0),
+                cross_button("Remove"),
+                cross_button("Remove").min_width(24.0),
+            ]
+        };
+        let mut widths = Vec::new();
+        let (records, _) = run(&ctx, Vec::new(), |ui| {
+            widths.clear();
+            for button in buttons() {
+                widths.push(button.width(ui));
+                ui.add(button);
+            }
+        });
+        let taken: Vec<f32> = records.iter().map(|record| record.rect.width()).collect();
+        assert_eq!(taken, widths);
+        assert!(widths[2] >= 56.0);
+        assert_eq!(widths[4], 24.0);
+    }
+
+    #[test]
+    fn a_caption_suffix_follows_the_caption_as_written() {
+        let ctx = context(egui::Theme::Light);
+        let (_, shapes) = run(&ctx, Vec::new(), |ui| {
+            caption(ui, "Mic to call", Some("off"), true);
+        });
+        let galley = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(shape) => Some(shape.galley.clone()),
+                _ => None,
+            })
+            .expect("the caption's text");
+        assert_eq!(galley.text(), "MIC TO CALLoff");
+        let sections = &galley.job.sections;
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[1].leading_space, CAPTION_SUFFIX_GAP);
+        assert_eq!(sections[1].format.font_id.size, tokens::SMALL_SIZE);
+        assert_eq!(
+            sections[1].format.color,
+            color(Theme::Light, Token::TextMuted)
+        );
     }
 }

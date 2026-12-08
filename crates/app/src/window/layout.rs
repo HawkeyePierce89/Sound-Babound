@@ -53,16 +53,12 @@ pub const SCROLL_GUTTER: f32 = 10.0;
 pub const SCROLL_THUMB: f32 = 4.0;
 
 /// The inner margin of the header and volume panels, on each side.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const PANEL_PADDING: f32 = 12.0;
 /// The vertical gap between two rows of the volume panel.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const VOLUME_ROW_GAP: f32 = 4.0;
 /// The message bar's padding above and below its text.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const MESSAGE_BAR_PADDING: f32 = 8.0;
 /// The most lines the message bar shows; longer text is elided.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const MESSAGE_BAR_LINES: f32 = 2.0;
 
 /// The volume panel's label column ("Sounds", "Sounds in call", "My mic
@@ -199,7 +195,6 @@ pub fn notices_cap(available: f32, toolbar_height: f32) -> f32 {
 /// message bar and the margins): [`REPORT_SHARE`] of the window, or what
 /// the other parts leave if that is less, but never less than one
 /// `line_height`, so the report can always scroll.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn report_cap(window_height: f32, other_fixed: f32, line_height: f32) -> f32 {
     (REPORT_SHARE * window_height)
         .min(window_height - other_fixed)
@@ -209,7 +204,6 @@ pub fn report_cap(window_height: f32, other_fixed: f32, line_height: f32) -> f32
 /// The message bar's height for text whose lines are `line_height` points
 /// high: at most [`MESSAGE_BAR_LINES`] lines, its padding and the hairline
 /// along its top.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn message_bar_height(line_height: f32) -> f32 {
     MESSAGE_BAR_LINES * line_height + 2.0 * MESSAGE_BAR_PADDING + HAIRLINE
 }

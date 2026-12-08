@@ -1132,7 +1132,14 @@ fn the_volume_texts_fit_their_cells() {
             width(label)
         );
     }
-    assert!(width("400%") <= PERCENT_WIDTH, "400% is {}", width("400%"));
+    // The readouts are monospace.
+    let mono = ctx.global_style().text_styles[&TextStyle::Monospace].clone();
+    let mono_width = measure(&ctx, &mono);
+    assert!(
+        mono_width("400%") <= PERCENT_WIDTH,
+        "400% is {}",
+        mono_width("400%")
+    );
 }
 
 /// The volume panel at the minimum size, without and with the
@@ -1462,6 +1469,7 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         SETTINGS_TOOLTIP,
         SETTINGS,
         CHECKING,
+        MIC_OFF_SUFFIX,
         WAYLAND_NOTICE,
         BROKEN_TEXT,
         RELOAD,
@@ -2694,4 +2702,516 @@ fn painted_widgets_of_a_broken_config_take_no_click() {
     assert!(host.pickers.is_empty());
     assert!(host.suspended.is_empty());
     assert!(host.edits.is_empty());
+}
+
+/// A probe result whose report has `notes` extra lines.
+fn probe_result(id: u64, notes: usize) -> ProbeResult {
+    use crate::config::MicConfig;
+    use crate::mic_report::MicCheck;
+    use crate::platform::MicrophoneAccess;
+    use babound_engine::{BuildError, MicProbe};
+    ProbeResult {
+        id,
+        check: MicCheck {
+            config: Some(PathBuf::from("/cfg/config.toml")),
+            notes: (0..notes).map(|n| format!("note {n}")).collect(),
+            mic: MicConfig {
+                enabled: true,
+                virtual_device: "Cable".to_string(),
+                device_prefer: None,
+                ..MicConfig::default()
+            },
+            device_uid: None,
+            access: MicrophoneAccess::Granted,
+            probe: MicProbe {
+                sink: Err(BuildError::DeviceNotFound("Cable".into())),
+                capture: None,
+                excluded_default: None,
+            },
+        },
+    }
+}
+
+/// A context set up by the view, in `theme`.
+fn themed(theme: egui::Theme) -> egui::Context {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    ctx.set_theme(theme);
+    ctx
+}
+
+const THEMES: [egui::Theme; 2] = [egui::Theme::Light, egui::Theme::Dark];
+
+/// The chip in each of its four states shows its look, its text and the
+/// chevron pointing down; with the report open the chevron points up and
+/// the look is the open one.
+#[test]
+fn the_chip_shows_its_state_text_and_chevron() {
+    let cases = [
+        (false, MicStatus::Off, IndicatorState::Off),
+        (true, MicStatus::Starting, IndicatorState::Starting),
+        (
+            true,
+            MicStatus::Active {
+                device: "Cable".to_string(),
+                capture: CaptureStatus::Running("Built-in".to_string()),
+            },
+            IndicatorState::On,
+        ),
+        (
+            true,
+            MicStatus::NotFound("Cable".to_string()),
+            IndicatorState::Problem,
+        ),
+    ];
+    for theme in THEMES {
+        for (enabled, status, state) in cases.clone() {
+            let ctx = themed(theme);
+            let text = format!("[mic]\nenabled = {enabled}\n");
+            let mut host = FakeHost::of(&text);
+            host.status = status.clone();
+            let mut view = view(&host);
+            let expected = mic_indicator(enabled, &status);
+            for open in [false, true] {
+                if open {
+                    view.carry_out(Intent::ToggleReport, &mut host);
+                }
+                frame(&ctx, &mut view, &mut host, Vec::new());
+                let record = widgets::records()
+                    .into_iter()
+                    .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
+                    .expect("the chip was recorded");
+                assert_eq!(record.label, expected.text, "{theme:?} {state:?}");
+                let look = chip_look(state, open);
+                assert_eq!(
+                    record.look,
+                    widgets::Look::Chip {
+                        look,
+                        elided: false
+                    },
+                    "{theme:?} {state:?} open {open}"
+                );
+                let chevron = if open {
+                    crate::window::style::Chevron::Up
+                } else {
+                    crate::window::style::Chevron::Down
+                };
+                assert_eq!(look.chevron, chevron);
+                assert_eq!(view.last_chip_tooltip.as_deref(), Some(CHIP_TOOLTIP));
+            }
+        }
+    }
+}
+
+/// In the narrowest window a long status is elided: the full text leads
+/// the tooltip, and the chip leaves the settings switch inside the window.
+#[test]
+fn a_long_status_is_elided_and_settings_stays_in_the_window() {
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of("[mic]\nenabled = true\n");
+        host.status = MicStatus::Active {
+            device: "Cable".to_string(),
+            capture: CaptureStatus::Disabled,
+        };
+        let full = mic_indicator(true, &host.status).text;
+        let mut view = view(&host);
+        for _ in 0..2 {
+            frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        }
+        let chip = widgets::records()
+            .into_iter()
+            .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
+            .expect("the chip was recorded");
+        assert!(
+            matches!(chip.look, widgets::Look::Chip { elided: true, .. }),
+            "{theme:?}: {chip:?}"
+        );
+        assert_eq!(
+            view.last_chip_tooltip.as_deref(),
+            Some(chip_tooltip(&full, true).as_str())
+        );
+        assert!(
+            view.last_chip_tooltip
+                .as_deref()
+                .is_some_and(|tip| tip.starts_with(&full) && tip.ends_with(CHIP_TOOLTIP))
+        );
+        let switch = painted(SETTINGS);
+        assert!(
+            switch.rect.right() <= MIN_SIZE.width - MARGIN + 0.5,
+            "{theme:?}: settings at {:?}",
+            switch.rect
+        );
+        assert!(chip.rect.right() <= switch.rect.left(), "{theme:?}");
+        // At the default size the same text fits and the tooltip is the
+        // hint alone.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let wide = widgets::records()
+            .into_iter()
+            .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
+            .expect("the chip was recorded");
+        let elided = matches!(wide.look, widgets::Look::Chip { elided: true, .. });
+        assert_eq!(
+            view.last_chip_tooltip.as_deref(),
+            Some(chip_tooltip(&full, elided).as_str())
+        );
+    }
+}
+
+/// The open report: "Checking…" with the spinner until the probe comes
+/// back, then the report in monospace in a surface-2 inset under the
+/// header row, inside the header panel.
+#[test]
+fn the_report_shows_checking_then_the_report() {
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_report, None);
+        view.carry_out(Intent::ToggleReport, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let report = view.last_report.clone().expect("the report was drawn");
+        assert!(report.checking);
+        let header = view.last_header.expect("the header was drawn");
+        let chip = view.last_chip.expect("the chip was drawn");
+        assert!(header.contains_rect(report.inset));
+        assert!(report.inset.top() >= chip.bottom());
+        assert_eq!(host.probes, [0]);
+
+        assert!(view.probe_finished(probe_result(0, 0), Instant::now()));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let report = view.last_report.clone().expect("the report was drawn");
+        assert!(!report.checking);
+        // A short report is not capped: the inset shrinks to show it
+        // whole.
+        assert!(report.content_height < report.cap, "{report:?}");
+        assert!(
+            report.inset.height() <= report.content_height + 2.0 * REPORT_PADDING + 2.0,
+            "{report:?}"
+        );
+        // Closing it removes it.
+        view.carry_out(Intent::ToggleReport, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_report, None);
+    }
+}
+
+/// A report longer than its cap: the viewport is exactly the cap (30 % of
+/// the window), and a wheel over it scrolls it while the volume sliders
+/// stay where they were.
+#[test]
+fn a_long_report_is_capped_and_scrolls() {
+    let ctx = themed(egui::Theme::Light);
+    let mut host = FakeHost::of(VOLUMES);
+    let mut view = view(&host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    view.carry_out(Intent::ToggleReport, &mut host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert!(view.probe_finished(probe_result(0, 60), Instant::now()));
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    let report = view.last_report.clone().expect("the report was drawn");
+    assert!(!report.checking);
+    assert!(report.content_height > report.cap);
+    assert_eq!(report.cap, 0.3 * DEFAULT_SIZE.height);
+    assert!(
+        (report.viewport.height() - report.cap).abs() < 0.5,
+        "{report:?}"
+    );
+    assert!(
+        (report.inset.height() - report.cap - 2.0 * REPORT_PADDING).abs() < 2.5,
+        "{report:?}"
+    );
+    assert_eq!(report.offset, 0.0);
+    // Everything stays inside the window, the sliders under the report.
+    let window = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        Vec2::new(DEFAULT_SIZE.width, DEFAULT_SIZE.height),
+    );
+    let sliders: Vec<egui::Rect> = view.last_sliders.iter().map(|record| record.rect).collect();
+    assert_eq!(sliders.len(), 3);
+    for rect in &sliders {
+        assert!(window.contains_rect(*rect), "{rect:?}");
+        assert!(rect.top() >= report.inset.bottom(), "{rect:?}");
+    }
+
+    let inside = report.viewport.center();
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, -100.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(
+        &ctx,
+        &mut view,
+        &mut host,
+        vec![Event::PointerMoved(inside), wheel],
+    );
+    for _ in 0..3 {
+        frame(&ctx, &mut view, &mut host, Vec::new());
+    }
+    let scrolled = view.last_report.clone().expect("the report was drawn");
+    assert!(scrolled.offset > 0.0, "{scrolled:?}");
+    let after: Vec<egui::Rect> = view.last_sliders.iter().map(|record| record.rect).collect();
+    assert_eq!(sliders, after);
+}
+
+/// In a short window the cap shrinks to what the other parts leave, but
+/// never below one monospace line.
+#[test]
+fn the_report_cap_follows_the_room_left_at_the_minimum_size() {
+    let ctx = themed(egui::Theme::Dark);
+    let mut host = FakeHost::of(VOLUMES);
+    let wayland = ViewPlatform {
+        hotkeys_supported: false,
+        ..PLATFORM
+    };
+    let mut view = view_on(&host, wayland);
+    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    view.carry_out(Intent::ToggleReport, &mut host);
+    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    assert!(view.probe_finished(probe_result(0, 60), Instant::now()));
+    for _ in 0..2 {
+        frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    }
+    let report = view.last_report.clone().expect("the report was drawn");
+    let line = ctx
+        .fonts_mut(|fonts| fonts.row_height(&FontId::monospace(crate::window::tokens::MONO_SIZE)));
+    assert!(report.cap >= line, "{report:?}");
+    assert!(report.cap <= 0.3 * MIN_SIZE.height);
+    assert!(
+        (report.viewport.height() - report.cap).abs() < 0.5,
+        "{report:?}"
+    );
+    assert!(view.last_wayland.is_some());
+    // The header, the report and the volume panel stay inside the window.
+    let header = view.last_header.expect("the header was drawn");
+    assert!(header.bottom() <= MIN_SIZE.height, "{header:?}");
+    for record in &view.last_sliders {
+        assert!(record.rect.bottom() <= MIN_SIZE.height, "{record:?}");
+    }
+}
+
+/// The Wayland notice is a muted, wrapped line in the header panel, under
+/// the header row and inside the window's width.
+#[test]
+fn the_wayland_notice_is_a_muted_line_in_the_header() {
+    let ctx = themed(egui::Theme::Light);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let wayland = ViewPlatform {
+        hotkeys_supported: false,
+        ..PLATFORM
+    };
+    let mut view = view_on(&host, wayland);
+    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    let mut output = ctx.run_ui(input_sized(MIN_SIZE, Vec::new()), |ui| {
+        view.ui(ui, &mut host)
+    });
+    let shapes = std::mem::take(&mut output.shapes);
+    output.drop_without_applying_deltas();
+    let notice = view.last_wayland.expect("the notice was drawn");
+    let header = view.last_header.expect("the header was drawn");
+    assert!(header.contains_rect(notice));
+    assert!(notice.right() <= MIN_SIZE.width - PANEL_PADDING + 0.5);
+    assert!(notice.top() >= view.last_chip.expect("the chip").bottom());
+    let muted = theme::color(crate::window::tokens::Theme::Light, Token::TextMuted);
+    let text = shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("Global hotkeys") => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .expect("the notice's text");
+    assert!(text.galley.rows.len() > 1, "it wraps");
+    let colour = text.galley.job.sections[0].format.color;
+    assert!(
+        colour == muted || text.fallback_color == muted || text.override_text_color == Some(muted),
+        "{colour:?}"
+    );
+}
+
+/// The header and the volume panel are one surface block, each with a
+/// hairline under it; the central panel under them is the background.
+#[test]
+fn the_header_and_the_volumes_form_the_surface_block() {
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(VOLUMES);
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let mut output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+        let design = theme::theme_of(theme);
+        let surface = theme::color(design, Token::Surface);
+        let border = theme::color(design, Token::Border);
+        let header = view.last_header.expect("the header was drawn");
+        let fills: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == surface => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            fills
+                .iter()
+                .any(|rect| rect.contains_rect(header.shrink(1.0))),
+            "{theme:?}: the header's surface fill"
+        );
+        let first = slider(&view, VolumeControl::Sounds).rect;
+        let last = slider(&view, VolumeControl::CallMic).rect;
+        assert!(
+            fills
+                .iter()
+                .any(|rect| rect.contains_rect(first.union(last)) && rect.top() >= header.top()),
+            "{theme:?}: the volume panel's surface fill"
+        );
+        // Full-width border hairlines: under the header and under the
+        // volume panel.
+        let mut hairlines = Vec::new();
+        for clipped in &shapes {
+            if let egui::Shape::LineSegment { points, stroke } = &clipped.shape
+                && stroke.color == border
+                && points[0].y == points[1].y
+                && (points[1].x - points[0].x).abs() >= DEFAULT_SIZE.width - 1.0
+            {
+                hairlines.push(points[0].y);
+            }
+        }
+        hairlines.sort_by(f32::total_cmp);
+        assert_eq!(hairlines.len(), 2, "{theme:?}: {hairlines:?}");
+        assert!(hairlines[0] >= header.bottom() - 1.0 && hairlines[0] < first.top());
+        assert!(hairlines[1] > last.bottom());
+        // No group frame around the volumes any more.
+        let group_strokes = shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) => {
+                rect.stroke.width > 0.0 && rect.rect.contains_rect(first.union(last))
+            }
+            _ => false,
+        });
+        assert!(!group_strokes, "{theme:?}: a frame around the volumes");
+    }
+}
+
+/// While the mic is off the call rows are dimmed and the caption says
+/// "off"; while the config is broken every row is disabled; the readouts
+/// are monospace and right-aligned in their cells.
+#[test]
+fn the_volume_rows_are_dimmed_or_disabled_by_their_look() {
+    use crate::window::style::SliderLook;
+    let on = format!("{VOLUMES}enabled = true\n");
+    for theme in THEMES {
+        for (text, broken, expected) in [
+            (
+                VOLUMES.to_owned(),
+                false,
+                [SliderLook::Normal, SliderLook::Dimmed, SliderLook::Dimmed],
+            ),
+            (on.clone(), false, [SliderLook::Normal; 3]),
+            (VOLUMES.to_owned(), true, [SliderLook::Disabled; 3]),
+        ] {
+            let ctx = themed(theme);
+            let mut host = FakeHost::of(&text);
+            let mut view = view(&host);
+            if broken {
+                host.next_reload = Some(Err("bad toml".to_owned()));
+                view.carry_out(Intent::Reload, &mut host);
+            }
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            let mut output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let looks: Vec<SliderLook> = view.last_sliders.iter().map(|r| r.look).collect();
+            assert_eq!(looks, expected, "{theme:?} broken {broken}");
+            for record in widgets::records() {
+                if let widgets::Look::Slider { look, .. } = record.look {
+                    assert!(expected.contains(&look));
+                }
+            }
+            let design = theme::theme_of(theme);
+            let texts: Vec<egui::epaint::TextShape> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let caption = texts
+                .iter()
+                .find(|text| text.galley.text().starts_with("MIC TO CALL"))
+                .expect("the caption");
+            let mic_off = text == VOLUMES;
+            assert_eq!(
+                caption.galley.text().ends_with(MIC_OFF_SUFFIX),
+                mic_off,
+                "{theme:?}: {}",
+                caption.galley.text()
+            );
+            for (index, (control, readout, cell)) in view.last_readouts.iter().enumerate() {
+                let shape = texts
+                    .iter()
+                    .find(|text| {
+                        text.galley.text() == readout
+                            && cell.intersects(text.visual_bounding_rect())
+                    })
+                    .unwrap_or_else(|| panic!("{control:?}'s readout"));
+                let format = &shape.galley.job.sections[0].format;
+                assert_eq!(format.font_id.family, FontFamily::Monospace);
+                assert_eq!(
+                    format.color,
+                    theme::color(design, expected[index].readout())
+                );
+                let bounds = shape.visual_bounding_rect();
+                assert!(
+                    (bounds.right() - cell.right()).abs() < 1.0,
+                    "{control:?} right-aligned: {bounds:?} in {cell:?}"
+                );
+                let (label, _) = volume_texts(*control);
+                let label = texts
+                    .iter()
+                    .find(|text| text.galley.text() == label)
+                    .unwrap_or_else(|| panic!("{control:?}'s label"));
+                assert_eq!(
+                    label.galley.job.sections[0].format.color,
+                    theme::color(design, expected[index].label())
+                );
+            }
+        }
+    }
+}
+
+/// A gain above 200 % puts the painted handle at the slider's right end
+/// and reads "350%"; a press at the painted handle's centre makes no edit.
+#[test]
+fn a_gain_above_the_range_puts_the_handle_at_the_right_end() {
+    let text = VOLUMES.replace("master_gain = 0.8", "master_gain = 3.5");
+    let mut host = FakeHost::of(&text);
+    let (ctx, mut view) = volume_view(&mut host);
+    assert_eq!(view.last_readouts[0].1, "350%");
+    let rect = slider(&view, VolumeControl::Sounds).rect;
+    let handle = widgets::records()
+        .into_iter()
+        .find_map(|record| match record.look {
+            widgets::Look::Slider { handle_x, .. } if record.rect == rect => Some(handle_x),
+            _ => None,
+        })
+        .expect("the slider was recorded");
+    let right = crate::window::layout::slider_handle_x(
+        rect.left(),
+        rect.width(),
+        rect.height(),
+        SLIDER_MAX,
+        SLIDER_MAX,
+    );
+    assert_eq!(handle, right);
+    assert_eq!(handle_at(rect, 3.5).x, right);
+    press_handle(&ctx, &mut view, &mut host, VolumeControl::Sounds);
+    assert!(host.edits.is_empty(), "{:?}", host.edits);
 }

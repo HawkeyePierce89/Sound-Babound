@@ -30,8 +30,8 @@ use std::time::Instant;
 use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
-    Align, CentralPanel, Color32, Event, FontId, Frame, Layout, Panel, RichText, ScrollArea,
-    TextEdit, TextStyle, Ui, Vec2,
+    Align, CentralPanel, Color32, Event, FontId, Frame, Label, Layout, Panel, RichText, ScrollArea,
+    Stroke, TextEdit, TextStyle, Ui, Vec2,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -52,8 +52,9 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, MARGIN, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER,
-    VolumeColumns, columns, elide_end, elide_middle, notices_cap, volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, MARGIN, PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH,
+    SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, columns, elide_end, elide_middle,
+    message_bar_height, notices_cap, report_cap, volume_columns,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
@@ -64,7 +65,7 @@ use crate::window::style::{
     ButtonKind, FieldCapture, HotkeyFieldLook, SliderLook, chip_look, chip_tooltip,
     hotkey_field_look,
 };
-use crate::window::tokens::Token;
+use crate::window::tokens::{self, Token};
 use theme::Tips as _;
 use widgets::Icon;
 
@@ -121,6 +122,12 @@ const SETTINGS_TOOLTIP: &str = "Shows the settings; click again for the sound li
 
 /// The report panel before its first result.
 const CHECKING: &str = "Checking…";
+
+/// After the volume panel's "Mic to call" caption while the mic is off.
+const MIC_OFF_SUFFIX: &str = "off";
+
+/// The report inset's padding, on each side.
+const REPORT_PADDING: f32 = 8.0;
 
 /// The broken-config banner's text.
 const BROKEN_TEXT: &str =
@@ -342,6 +349,18 @@ pub struct WindowView<S> {
     picker_open: bool,
     /// The list's columns in the last frame.
     last_columns: Option<Columns>,
+    /// The volume panel's height in the last frame that drew it, for the
+    /// report's height cap (the report is drawn above it).
+    volume_height: Option<f32>,
+    /// The chip's tooltip in the last frame.
+    #[cfg(test)]
+    last_chip_tooltip: Option<String>,
+    /// The Wayland notice where the last frame drew it.
+    #[cfg(test)]
+    last_wayland: Option<egui::Rect>,
+    /// The report panel the last frame drew.
+    #[cfg(test)]
+    last_report: Option<ReportRecord>,
     /// The "Mic to call" box in the last frame: where it was and whether it
     /// was enabled, so tests can click it.
     #[cfg(test)]
@@ -395,6 +414,23 @@ pub struct WindowView<S> {
     last_list_offset: f32,
 }
 
+/// The report panel as a frame drew it, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+struct ReportRecord {
+    /// The inset's frame.
+    inset: egui::Rect,
+    /// The scroll area's viewport and its content's height.
+    viewport: egui::Rect,
+    content_height: f32,
+    /// The height cap the frame computed.
+    cap: f32,
+    /// The scroll offset.
+    offset: f32,
+    /// Whether it showed "Checking…" rather than a report.
+    checking: bool,
+}
+
 /// A volume slider as a frame drew it, for the tests.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
@@ -403,6 +439,7 @@ struct SliderRecord {
     rect: egui::Rect,
     enabled: bool,
     id: egui::Id,
+    look: SliderLook,
 }
 
 impl<S: AuditionSpawner> WindowView<S> {
@@ -420,6 +457,13 @@ impl<S: AuditionSpawner> WindowView<S> {
             generation: 0,
             picker_open: false,
             last_columns: None,
+            volume_height: None,
+            #[cfg(test)]
+            last_chip_tooltip: None,
+            #[cfg(test)]
+            last_wayland: None,
+            #[cfg(test)]
+            last_report: None,
             #[cfg(test)]
             last_mic_box: None,
             #[cfg(test)]
@@ -603,9 +647,32 @@ impl<S: AuditionSpawner> WindowView<S> {
             device_block::activity(&install.state),
         );
         let note = host.note();
-        let _header = Panel::top("header")
-            .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
-            .show(ui, |ui| self.header(ui, &status, toggle, &mut intents));
+        let window_height = ui.max_rect().height();
+        let list_page = self.page == Page::List;
+        // The height the parts outside the header panel take, for the
+        // report's cap: the volume panel (as the last frame drew it), the
+        // list's toolbar, the message bar and the central panel's margins.
+        let volume_height = if list_page {
+            self.volume_height.unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        // The list's toolbar comes in a later change; it takes no height yet.
+        let toolbar_height = 0.0;
+        let message_height = if self.message.is_some() {
+            let font = TextStyle::Body.resolve(ui.style());
+            message_bar_height(ui.fonts_mut(|fonts| fonts.row_height(&font)))
+        } else {
+            0.0
+        };
+        let outside = volume_height + toolbar_height + message_height + 2.0 * MARGIN;
+        // The header and, on the list page, the volume panel are one
+        // surface block; each draws a hairline under itself.
+        let surface = token_color(ui, Token::Surface);
+        let surface_frame = Frame::new().fill(surface).inner_margin(PANEL_PADDING);
+        let _header = Panel::top("header").frame(surface_frame).show(ui, |ui| {
+            self.header(ui, &status, toggle, outside, window_height, &mut intents)
+        });
         #[cfg(test)]
         {
             self.last_header = Some(_header.response.rect);
@@ -615,13 +682,11 @@ impl<S: AuditionSpawner> WindowView<S> {
         // The volumes sit under the header, above the central panel, so
         // they never scroll and never overlap the block, the note or the
         // list.
-        if self.page == Page::List {
-            Panel::top("volume")
-                .frame(
-                    Frame::side_top_panel(ui.style())
-                        .inner_margin(egui::Margin::symmetric(MARGIN as i8, (MARGIN / 2.0) as i8)),
-                )
+        if list_page {
+            let volume = Panel::top("volume")
+                .frame(surface_frame)
                 .show(ui, |ui| self.volumes(ui, &mut intents));
+            self.volume_height = Some(volume.response.rect.height());
         }
         if self.message.is_some() {
             Panel::bottom("message")
@@ -848,18 +913,26 @@ impl<S: AuditionSpawner> WindowView<S> {
     /// The title, the mic toggle, the indicator chip, the settings switch,
     /// the Wayland notice and, when open, the full report.
     ///
-    /// The chip's status dot is painted as a circle, not drawn as a glyph:
-    /// the shipped fonts have no "●".
+    /// The chip gets the width the settings switch leaves, so a long
+    /// status is elided (its full text then leads the tooltip) and never
+    /// pushes the switch out of the window. Its dot and chevron are
+    /// painted, not glyphs: the shipped fonts have no "●".
     ///
     /// The mic box is disabled while the config is broken, and while it is
     /// unticked and `toggle` refuses turning the mic on (the virtual device
     /// is absent), with the reason on hover. A ticked box can always be
     /// unticked.
+    ///
+    /// The report scrolls in an inset capped by [`report_cap`] of the
+    /// window's height, given what this panel's other parts take and the
+    /// `outside` height the rest of the window keeps.
     fn header(
         &mut self,
         ui: &mut Ui,
         status: &MicStatus,
         toggle: MicToggle,
+        outside: f32,
+        window_height: f32,
         intents: &mut Vec<Intent>,
     ) {
         let enabled = self.model.mic_enabled();
@@ -884,46 +957,90 @@ impl<S: AuditionSpawner> WindowView<S> {
             {
                 intents.push(Intent::Edit(edit));
             }
-            // The dot and the chevron are painted, not glyphs: no shipped
-            // font is needed for them.
+            let active = self.page == Page::Settings;
+            let switch = widgets::button(ButtonKind::SettingsSwitch { active }, None, SETTINGS);
+            let room = ui.available_width() - switch.width(ui) - ui.spacing().item_spacing.x;
             let look = chip_look(indicator.state, self.report.is_open());
             let text = chip_text(&indicator);
-            let (chip, elided) = widgets::chip(ui, look, text, ui.available_width());
-            let chip = chip.tip(&chip_tooltip(text, elided));
+            let (chip, elided) = widgets::chip(ui, look, text, room.max(0.0));
+            let tooltip = chip_tooltip(text, elided);
+            let chip = chip.tip(&tooltip);
             #[cfg(test)]
             {
                 self.last_chip = Some(chip.rect);
+                self.last_chip_tooltip = Some(tooltip);
             }
             if chip.clicked() {
                 intents.push(Intent::ToggleReport);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let active = self.page == Page::Settings;
-                let switch = widgets::button(ButtonKind::SettingsSwitch { active }, None, SETTINGS);
                 if ui.add(switch).tip(SETTINGS_TOOLTIP).clicked() {
                     intents.push(Intent::SwitchPage);
                 }
             });
         });
-        if !self.platform.hotkeys_supported {
-            ui.add_space(4.0);
-            ui.colored_label(ui.visuals().warn_fg_color, WAYLAND_NOTICE);
+        #[cfg(test)]
+        {
+            self.last_wayland = None;
+            self.last_report = None;
         }
-        if self.report.is_open() {
-            ui.add_space(4.0);
-            Frame::group(ui.style()).show(ui, |ui| {
+        if !self.platform.hotkeys_supported {
+            let muted = token_color(ui, Token::TextMuted);
+            let _notice = ui.add(Label::new(RichText::new(WAYLAND_NOTICE).color(muted)).wrap());
+            #[cfg(test)]
+            {
+                self.last_wayland = Some(_notice.rect);
+            }
+        }
+        if !self.report.is_open() {
+            return;
+        }
+        // What this panel takes besides the report: its padding, the
+        // header row and the notice as drawn above, the gap before the
+        // report, the inset's padding and the hairline under the panel.
+        let above = ui.min_rect().height() + ui.spacing().item_spacing.y;
+        let inside = 2.0 * PANEL_PADDING + above + 2.0 * REPORT_PADDING + HAIRLINE;
+        let mono = TextStyle::Monospace.resolve(ui.style());
+        let line = ui.fonts_mut(|fonts| fonts.row_height(&mono));
+        let cap = report_cap(window_height, inside + outside, line);
+        let _inset = Frame::new()
+            .fill(token_color(ui, Token::Surface2))
+            .stroke(Stroke::new(HAIRLINE, token_color(ui, Token::Border)))
+            .corner_radius(tokens::CARD_RADIUS)
+            .inner_margin(REPORT_PADDING)
+            .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                match self.report.text() {
-                    ReportText::Checking => {
-                        ui.horizontal(|ui| {
-                            widgets::spinner(ui, Token::Accent);
-                            ui.weak(CHECKING);
-                        });
-                    }
-                    ReportText::Report(report) => {
-                        ui.monospace(report.text.trim_end());
-                    }
-                }
+                ScrollArea::vertical()
+                    .id_salt("report")
+                    .max_height(cap)
+                    .min_scrolled_height(cap)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match self.report.text() {
+                        ReportText::Checking => {
+                            let muted = token_color(ui, Token::TextMuted);
+                            ui.horizontal(|ui| {
+                                widgets::spinner(ui, Token::Accent);
+                                ui.label(RichText::new(CHECKING).color(muted));
+                            });
+                            true
+                        }
+                        ReportText::Report(report) => {
+                            let text = RichText::new(report.text.trim_end()).monospace();
+                            ui.add(Label::new(text).wrap());
+                            false
+                        }
+                    })
+            });
+        #[cfg(test)]
+        {
+            let output = &_inset.inner;
+            self.last_report = Some(ReportRecord {
+                inset: _inset.response.rect,
+                viewport: output.inner_rect,
+                content_height: output.content_size.y,
+                cap,
+                offset: output.state.clamped_offset().y,
+                checking: output.inner,
             });
         }
     }
@@ -1265,32 +1382,32 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
     }
 
-    /// The volume panel: the Sounds row, a separator, the weak "Mic to
-    /// call" caption, then the two call rows. While the mic is off the call
-    /// rows' labels and readouts are weak, but their sliders stay enabled;
-    /// every slider is disabled while the config is broken.
+    /// The volume panel: the Sounds row, the "Mic to call" caption (with
+    /// "off" while the mic is off) and its hairline, then the two call
+    /// rows. While the mic is off the call rows are dimmed, but their
+    /// sliders stay enabled; every slider is disabled while the config is
+    /// broken.
     fn volumes(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
-        Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let columns = volume_columns(ui.available_width());
-            ui.spacing_mut().item_spacing.x = COLUMN_GAP;
-            self.volume_row(ui, VolumeControl::Sounds, columns, false, intents);
-            widgets::caption(ui, MIC_BOX_LABEL, true);
-            let weak = !self.model.mic_enabled();
-            for control in [VolumeControl::CallSounds, VolumeControl::CallMic] {
-                self.volume_row(ui, control, columns, weak, intents);
-            }
-        });
+        ui.set_width(ui.available_width());
+        let columns = volume_columns(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, VOLUME_ROW_GAP);
+        self.volume_row(ui, VolumeControl::Sounds, columns, false, intents);
+        let off = !self.model.mic_enabled();
+        widgets::caption(ui, MIC_BOX_LABEL, off.then_some(MIC_OFF_SUFFIX), true);
+        for control in [VolumeControl::CallSounds, VolumeControl::CallMic] {
+            self.volume_row(ui, control, columns, off, intents);
+        }
     }
 
-    /// One volume row: the label, the slider and the percent readout (the
-    /// committed gain, or the draft while the slider is dragged).
+    /// One volume row: the label, the slider and the right-aligned
+    /// monospace readout (the committed gain, or the draft while the
+    /// slider is dragged), all in the row's [`SliderLook`].
     fn volume_row(
         &mut self,
         ui: &mut Ui,
         control: VolumeControl,
         columns: VolumeColumns,
-        weak: bool,
+        dimmed: bool,
         intents: &mut Vec<Intent>,
     ) {
         let (label, tooltip) = volume_texts(control);
@@ -1304,14 +1421,14 @@ impl<S: AuditionSpawner> WindowView<S> {
             None => volume.text,
         };
         let editable = self.model.editable();
-        let look = SliderLook::of(editable, weak);
-        let ink = theme::color(theme::active_theme(ui.ctx()), look.label());
-        let styled = |text: &str| RichText::new(text).color(ink);
+        let look = SliderLook::of(editable, dimmed);
+        let label_ink = token_color(ui, look.label());
+        let readout_ink = token_color(ui, look.readout());
         ui.horizontal(|ui| {
-            cell(ui, columns.label, |ui| {
-                ui.label(styled(label)).tip(tooltip);
+            sized_cell(ui, columns.label, CONTROL_HEIGHT, |ui| {
+                ui.label(RichText::new(label).color(label_ink)).tip(tooltip);
             });
-            cell(ui, columns.slider, |ui| {
+            sized_cell(ui, columns.slider, CONTROL_HEIGHT, |ui| {
                 ui.spacing_mut().slider_width = columns.slider;
                 let mut position = draft.unwrap_or(volume.position);
                 let response =
@@ -1323,6 +1440,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     rect: response.rect,
                     enabled: response.enabled(),
                     id: response.id,
+                    look,
                 });
                 if response.changed() {
                     intents.push(Intent::VolumeDraft(control, position));
@@ -1337,7 +1455,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.set_width(columns.percent);
-                    ui.label(styled(&readout));
+                    ui.label(RichText::new(&readout).monospace().color(readout_ink));
                 },
             );
             #[cfg(test)]
@@ -1400,14 +1518,24 @@ pub fn chip_text(indicator: &Indicator) -> &str {
 
 /// A fixed-width cell of a row, its content centered vertically.
 fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    sized_cell(ui, width, ROW_PITCH, add);
+}
+
+/// A cell `width` by `height` points, its content centered vertically.
+fn sized_cell(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(
-        Vec2::new(width, ROW_PITCH),
+        Vec2::new(width, height),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_width(width);
             add(ui);
         },
     );
+}
+
+/// `token` in the theme `ui` shows.
+fn token_color(ui: &Ui, token: Token) -> Color32 {
+    theme::color(theme::active_theme(ui.ctx()), token)
 }
 
 /// Measures text in `font`, for the elision helpers.

@@ -226,30 +226,30 @@ The overloaded 460x380 case was decided earlier, as follows.
 **Files:**
 - Modify: `crates/app/src/window/view/mod.rs`, view tests
 
-- [ ] The header row, the Wayland notice (a muted line), the report and, on the list page, the volume panel share one `surface` block (the header and volume panels with a surface fill and inner margin 12), with a `border` hairline under the last of them. The rest of the window is `bg`.
-- [ ] The header row:
+- [x] The header row, the Wayland notice (a muted line), the report and, on the list page, the volume panel share one `surface` block (the header and volume panels with a surface fill and inner margin 12), with a `border` hairline under the last of them. The rest of the window is `bg`.
+- [x] The header row:
   - the title at 20;
   - the painted "Mic to call" checkbox, with the same enabled rule and refusal tooltip;
   - the chip, given the width left after Settings, so it never pushes Settings out (elided text, the `chip_tooltip`);
   - the Settings switch at the right edge.
-- [ ] The report panel: a surface-2 inset, radius 8, monospace wrapped text, in a vertical `ScrollArea` capped at `layout::report_cap`.
+- [x] The report panel: a surface-2 inset, radius 8, monospace wrapped text, in a vertical `ScrollArea` capped at `layout::report_cap`.
   - `other_fixed` is measured from this frame's Wayland galley, the volume panel's height, the toolbar's height, `message_bar_height` when a message shows, and the margins.
   - Checking shows the spinner and muted "Checking…".
   - The report text is unchanged and not coloured.
-- [ ] The volume panel:
+- [x] The volume panel:
   - the "Sounds" row;
   - the caption row (`MIC_BOX_LABEL` upper-cased for display, with the hairline as the separator, followed by "off" in muted text while the mic is off);
   - the two call rows;
   - no group frame;
   - right-aligned monospace readouts;
   - dimmed or disabled per `SliderLook`.
-- [ ] Tests:
+- [x] Tests:
   - the chip in its four states: look, dot shape and text in both themes; the chevron up and down with the report closed and open; the tooltip without elision, and with elision in a narrow window, where Settings stays inside the window;
   - the report open, checking, and longer than its cap (its viewport equals the cap and scrolls);
   - the dimmed and the disabled slider, and a gain above 200 % (handle at the right end, "350%" readout);
   - the existing slider drag, commit and no-op tests updated to derive pointer positions from `layout::slider_handle_x`, including that a press at the painted handle's centre makes no edit;
   - the existing header-extent and group-frame assertions updated to the new look, with no behavioural assertion removed.
-- [ ] Run the gates; they must pass before Task 8.
+- [x] Run the gates; they must pass before Task 8.
 
 ### Task 8: List toolbar and list rows
 
