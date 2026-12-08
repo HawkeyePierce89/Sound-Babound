@@ -135,18 +135,18 @@ Fix the five defects that the acceptance review of the redesigned main window fo
 - Modify: `crates/app/src/window/view/mod.rs`
 - Modify: `crates/app/src/window/view/tests.rs`
 
-- [ ] add one private helper in `view/mod.rs` for the shortened labels:
+- [x] add one private helper in `view/mod.rs` for the shortened labels:
   - it lays out the shortened `RichText` with `WidgetText::into_galley(ui, Some(TextWrapMode::Truncate), ui.available_width(), font)`, which is the width the truncating label used before, so the layout does not change
   - it adds `Label::new(galley.clone()).show_tooltip_when_elided(false)`, which turns egui's own tooltip off
   - it shows the full text through `Tips::tip` when the view shortened the text (`Elided::tooltip`) or when `galley.elided` says egui cut it
-- [ ] use the helper for the row name in `NameLook::Label` (full text: the row's name) and for the banner's path (full text: the path), replacing the two `Label::new(...).truncate()` calls and their conditional `tip`
-- [ ] add a test helper that hovers a rect past the tooltip delay and returns the frame's flattened shapes (the stepped-time pattern of `the_minimize_box_keeps_its_tooltip`). Tooltip text shapes are counted as text shapes painted in the tooltip look (the `bg` token, `SMALL_SIZE`) outside the hovered label's rect, because the label's own elided galley also carries the full `job.text`
-- [ ] add headless tests in both themes, each asserting that exactly one tooltip text is painted, that it equals the full text, and that it is drawn in the tooltip look (the view's, not egui's in the label's colours):
+- [x] use the helper for the row name in `NameLook::Label` (full text: the row's name) and for the banner's path (full text: the path), replacing the two `Label::new(...).truncate()` calls and their conditional `tip`
+- [x] add a test helper that hovers a rect past the tooltip delay and returns the frame's flattened shapes (the stepped-time pattern of `the_minimize_box_keeps_its_tooltip`). Tooltip text shapes are counted as text shapes painted in the tooltip look (the `bg` token, `SMALL_SIZE`) outside the hovered label's rect, because the label's own elided galley also carries the full `job.text`
+- [x] add headless tests in both themes, each asserting that exactly one tooltip text is painted, that it equals the full text, and that it is drawn in the tooltip look (the view's, not egui's in the label's colours):
   - a row name the view shortens (a long name on a canonical-like label row of a broken config)
   - a row name only egui cuts (a short name with a line break, such as "Line one\nLine two")
   - a broken config's long path the view shortens
   - a path with a line break that only egui cuts
-- [ ] run `cargo test -p sound-babound` and make sure it passes before Task 5
+- [x] run `cargo test -p sound-babound` and make sure it passes before Task 5
 
 ### Task 5: Clamp the mic chip to its room
 

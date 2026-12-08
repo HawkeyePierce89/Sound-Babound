@@ -30,8 +30,9 @@ use std::time::Instant;
 use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
-    Align, CentralPanel, Color32, Event, Frame, Label, Layout, Margin, Panel, Rect, RichText,
-    ScrollArea, Sense, Shape, Stroke, TextEdit, TextStyle, Ui, UiBuilder, Vec2,
+    Align, CentralPanel, Color32, Event, FontSelection, Frame, Label, Layout, Margin, Panel, Rect,
+    Response, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, TextStyle, TextWrapMode, Ui,
+    UiBuilder, Vec2, WidgetText,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -484,10 +485,11 @@ struct BannerRecord {
     card: egui::Rect,
     /// The error's danger-soft inset.
     inset: egui::Rect,
-    /// The path as shown, its tooltip (the full path when it was cut) and
-    /// the room it was elided to.
+    /// The path as shown, its tooltip (the full path when the view or
+    /// egui cut it), its label's rect and the room it was elided to.
     path: String,
     path_tooltip: Option<String>,
+    path_rect: egui::Rect,
     path_room: f32,
     reload: egui::Rect,
 }
@@ -1280,29 +1282,27 @@ impl<S: AuditionSpawner> WindowView<S> {
                     let elided = elide_middle(&path, room.max(0.0), widgets::measure(ui, &mono));
                     let muted = token_color(ui, Token::TextMuted);
                     let shown = RichText::new(&elided.text).font(mono.clone()).color(muted);
-                    let label = ui.add(Label::new(shown).truncate());
-                    if let Some(full) = &elided.tooltip {
-                        label.tip(full);
-                    }
+                    let (label, tooltip) = short_label(ui, shown, &path, elided.tooltip.is_some());
                     let clicked = ui
                         .with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(reload))
                         .inner;
                     if clicked.clicked() {
                         intents.push(Intent::Reload);
                     }
-                    (elided, room, clicked.rect)
+                    (elided.text, tooltip, label.rect, room, clicked.rect)
                 },
             );
             (_inset.response.rect, row.inner)
         });
         #[cfg(test)]
         {
-            let (inset, (elided, room, reload)) = _card.inner;
+            let (inset, (path, path_tooltip, path_rect, room, reload)) = _card.inner;
             self.last_banner = Some(BannerRecord {
                 card: _card.response.rect,
                 inset,
-                path: elided.text,
-                path_tooltip: elided.tooltip,
+                path,
+                path_tooltip,
+                path_rect,
                 path_room: room,
                 reload,
             });
@@ -1645,10 +1645,8 @@ impl<S: AuditionSpawner> WindowView<S> {
                 let font = TextStyle::Body.resolve(ui.style());
                 let elided = elide_end(&row.name, columns.name, widgets::measure(ui, &font));
                 let ink = token_color(ui, Token::Text);
-                let response = ui.add(Label::new(RichText::new(elided.text).color(ink)).truncate());
-                if let Some(full) = elided.tooltip {
-                    response.tip(&full);
-                }
+                let shown = RichText::new(elided.text).color(ink);
+                short_label(ui, shown, &row.name, elided.tooltip.is_some());
             }
         });
 
@@ -2039,6 +2037,34 @@ fn sized_cell(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui)) {
             add(ui);
         },
     );
+}
+
+/// A label shortened to one line, with the view's tooltip in place of
+/// egui's: `shown` is laid out truncated to the room left, as a
+/// truncating label lays it out, and `full` is the tooltip whenever the
+/// drawn text is not the full text, because the view shortened it
+/// (`view_cut`) or egui cut it (a line break, or a text still too wide).
+/// Returns the label's response and the tooltip it shows.
+fn short_label(
+    ui: &mut Ui,
+    shown: RichText,
+    full: &str,
+    view_cut: bool,
+) -> (Response, Option<String>) {
+    let room = ui.available_width();
+    let galley = WidgetText::from(shown).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        room,
+        FontSelection::Default,
+    );
+    let cut = view_cut || galley.elided;
+    let response = ui.add(Label::new(galley).show_tooltip_when_elided(false));
+    if cut {
+        (response.tip(full), Some(full.to_owned()))
+    } else {
+        (response, None)
+    }
 }
 
 /// `token` in the theme `ui` shows.

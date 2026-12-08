@@ -5059,3 +5059,156 @@ fn tab_moves_through_a_row_play_name_hotkey_remove() {
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(expected));
     }
 }
+
+/// Hovers `pos` in a `size` window past the tooltip delay (the stepped
+/// time of `the_minimize_box_keeps_its_tooltip`) and returns what the last
+/// frame painted.
+fn hovered_shapes(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    pos: egui::Pos2,
+) -> Vec<(egui::Rect, egui::Shape)> {
+    let mut shapes = Vec::new();
+    for (step, time) in [0.0, 0.1, 1.0, 1.5, 2.0, 2.5, 3.0].into_iter().enumerate() {
+        let mut raw = input_sized(size, Vec::new());
+        raw.time = Some(time);
+        if step == 1 {
+            raw.events.push(Event::PointerMoved(pos));
+        }
+        let mut output = ctx.run_ui(raw, |ui| view.ui(ui, host));
+        shapes = flat_shapes(&std::mem::take(&mut output.shapes));
+        output.drop_without_applying_deltas();
+    }
+    shapes
+}
+
+/// Checks that exactly one text outside `label` (the hovered label's
+/// rect: its own galley carries the full text even when elided) is `full`,
+/// and that it is painted in the view's tooltip look, the `bg` token at
+/// `SMALL_SIZE`, not in egui's own tooltip look.
+fn assert_one_view_tooltip(
+    shapes: &[(egui::Rect, egui::Shape)],
+    theme: egui::Theme,
+    label: egui::Rect,
+    full: &str,
+) {
+    let outside: Vec<_> = shapes
+        .iter()
+        .filter(|(_, shape)| !label.intersects(shape.visual_bounding_rect()))
+        .cloned()
+        .collect();
+    let tips: Vec<_> = painted_texts(&outside)
+        .into_iter()
+        .filter(|(text, _, _)| text == full)
+        .collect();
+    assert_eq!(
+        tips.len(),
+        1,
+        "{theme:?}: one tooltip of {full:?}: {tips:?}"
+    );
+    let (_, font, color) = &tips[0];
+    assert_eq!(
+        *color,
+        theme::color(theme::theme_of(theme), Token::Bg),
+        "{theme:?}"
+    );
+    assert_eq!(font.size, tokens::SMALL_SIZE, "{theme:?}");
+}
+
+/// A window tall enough to show every row of the list under the banner.
+const TALL: Size = Size {
+    width: DEFAULT_SIZE.width,
+    height: 1400.0,
+};
+
+/// Hovers the label row of a broken config named `name` in `theme` and
+/// checks that it shows `name` once, in the view's tooltip look.
+fn assert_name_tooltip(name: &str, theme: egui::Theme) {
+    let text = format!(
+        "[[sound]]\nname = {}\npath = \"builtin:demo\"\n",
+        toml_edit::value(name)
+    );
+    let ctx = themed(theme);
+    let mut host = FakeHost::of(&text);
+    host.state = ConfigState::Broken {
+        error: "TOML parse error".to_owned(),
+        path: PathBuf::from("/cfg/config.toml"),
+    };
+    let mut view = view(&host);
+    for _ in 0..2 {
+        frame_sized(&ctx, &mut view, &mut host, TALL, Vec::new());
+    }
+    // The entry that is not a built-in's canonical row comes last.
+    let row = view.last_rows.last().expect("rows were drawn").clone();
+    assert_eq!(row.name_look, NameLook::Label, "a broken config's row");
+    let hover = egui::pos2(row.name.left() + 8.0, row.name.center().y);
+    let shapes = hovered_shapes(&ctx, &mut view, &mut host, TALL, hover);
+    assert_one_view_tooltip(&shapes, theme, row.name, name);
+}
+
+/// A row name the view shortens shows the full name once, in the view's
+/// tooltip look, never in egui's own.
+#[test]
+fn a_name_the_view_shortens_shows_the_view_tooltip() {
+    let long = format!("A very long sound name {}", "that goes on ".repeat(12));
+    for theme in THEMES {
+        assert_name_tooltip(&long, theme);
+    }
+}
+
+/// A row name only egui cuts (a line break) shows the full name once, in
+/// the view's tooltip look.
+#[test]
+fn a_name_only_egui_cuts_shows_the_view_tooltip() {
+    let name = "Line one\nLine two";
+    for theme in THEMES {
+        assert_name_tooltip(name, theme);
+    }
+}
+
+/// Hovers the banner's path of a broken config at `path` in `theme`,
+/// checks that it shows `path` once, in the view's tooltip look, and
+/// returns the banner as drawn.
+fn assert_path_tooltip(path: &str, theme: egui::Theme) -> BannerRecord {
+    let ctx = themed(theme);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    host.state = ConfigState::Broken {
+        error: "TOML parse error at line 14".to_owned(),
+        path: PathBuf::from(path),
+    };
+    let mut view = view(&host);
+    for _ in 0..2 {
+        frame(&ctx, &mut view, &mut host, Vec::new());
+    }
+    let banner = view.last_banner.clone().expect("the banner was drawn");
+    let hover = egui::pos2(banner.path_rect.left() + 8.0, banner.path_rect.center().y);
+    let shapes = hovered_shapes(&ctx, &mut view, &mut host, DEFAULT_SIZE, hover);
+    assert_one_view_tooltip(&shapes, theme, banner.path_rect, path);
+    banner
+}
+
+/// A path the view shortens shows the full path once, in the view's
+/// tooltip look.
+#[test]
+fn a_path_the_view_shortens_shows_the_view_tooltip() {
+    let long = format!("/Users/someone/{}/config.toml", "deep/".repeat(40));
+    for theme in THEMES {
+        let banner = assert_path_tooltip(&long, theme);
+        assert_ne!(banner.path, long, "{theme:?}: the view shortened it");
+        assert_eq!(banner.path_tooltip.as_deref(), Some(long.as_str()));
+    }
+}
+
+/// A path with a line break, which only egui cuts, shows the full path
+/// once, in the view's tooltip look.
+#[test]
+fn a_path_only_egui_cuts_shows_the_view_tooltip() {
+    let path = "/tmp/line\nbreak/config.toml";
+    for theme in THEMES {
+        let banner = assert_path_tooltip(path, theme);
+        assert_eq!(banner.path, path, "{theme:?}: the view kept it whole");
+        assert_eq!(banner.path_tooltip.as_deref(), Some(path));
+    }
+}
