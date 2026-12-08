@@ -53,6 +53,10 @@ const FIELD_DOT_SIZE: f32 = 6.0;
 /// The side of the checkbox's box, in points.
 const BOX_SIZE: f32 = 16.0;
 
+/// How far a checkbox's label sits from the box's left edge, for a line
+/// aligned under the label.
+pub const CHECKBOX_LABEL_INDENT: f32 = BOX_SIZE + ICON_GAP;
+
 /// The side of the spinner and of a standalone icon, in points.
 const MARK_SIZE: f32 = 14.0;
 
@@ -81,7 +85,7 @@ const CAPTION_SUFFIX_GAP: f32 = 10.0;
 const STATUS_MARK_SIZE: f32 = 12.0;
 
 /// A notice card's padding, in points.
-const CARD_PADDING: f32 = 12.0;
+pub const CARD_PADDING: f32 = 12.0;
 
 /// The width of the tone bar down a notice card's left edge, in points.
 pub const CARD_BAR_WIDTH: f32 = 3.0;
@@ -884,6 +888,29 @@ pub fn notice_card<R>(
     shown
 }
 
+/// A plain card labelled `label` (for accesskit and the tests): `add`'s
+/// content on a surface fill with a border hairline and radius 8, without
+/// a tone bar or an inner margin (its rows pad themselves, so a hairline
+/// between them can cross the whole card). The card takes the whole width
+/// it is given.
+pub fn card<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+    let theme = theme_of(ui);
+    let shown = Frame::new()
+        .fill(color(theme, Token::Surface))
+        .stroke(Stroke::new(HAIRLINE, color(theme, Token::Border)))
+        .corner_radius(tokens::CARD_RADIUS)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        });
+    shown
+        .response
+        .widget_info(|| WidgetInfo::labeled(Role::Group, true, label));
+    #[cfg(test)]
+    record(label, &shown.response, Look::PlainCard);
+    shown
+}
+
 /// The message bar's text: `text` in the text colour and the body font,
 /// wrapped to `width`, at most [`MESSAGE_ROWS`] rows and elided at the end
 /// past them. Returns the response and whether the text was elided.
@@ -1015,6 +1042,8 @@ pub enum Look {
     StatusLine(StatusLineLook),
     /// A notice card, with its tone.
     Card(CardTone),
+    /// A plain card.
+    PlainCard,
     /// The message bar's text: whether it was elided and how many rows it
     /// took.
     Message {

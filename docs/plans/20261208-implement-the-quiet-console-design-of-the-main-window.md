@@ -311,18 +311,18 @@ The overloaded 460x380 case was decided earlier, as follows.
 **Files:**
 - Modify: `crates/app/src/window/view/mod.rs`, view tests
 
-- [ ] The settings page sits in its own vertical `ScrollArea`:
+- [x] The settings page sits in its own vertical `ScrollArea`:
   - the "SETTINGS" caption;
   - one card with two rows split by a hairline:
     - "Minimize to tray": the painted checkbox, with the existing explanation (`MINIMIZE_TOOLTIP`'s text) as a muted line, and the existing tooltip kept;
     - "Stop all hotkey": the new muted line "Stops every sound that is playing. Click the field, then press the hotkey; Escape clears it.", with the hotkey field at the right;
   - the Stop all problem line and the refused note sit under its row with the list's dots.
-- [ ] Tests:
+- [x] Tests:
   - the five hotkey field states and their precedence for Stop all;
   - a fixture with a Stop all problem (danger look plus problem line);
   - a separate fixture with a refused Stop all (binding look plus warn note);
   - the existing settings tests (capture, view switch, minimize edit) keep passing.
-- [ ] Run the gates; they must pass before Task 11.
+- [x] Run the gates; they must pass before Task 11.
 
 ### Task 11: Minimum size, fonts and the full headless passes
 

@@ -52,9 +52,10 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, ITEM_GAP, MARGIN, MESSAGE_BAR_PADDING,
-    PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, columns,
-    elide_end, elide_middle, message_bar_height, notices_cap, report_cap, volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, HOTKEY_WIDTH, ITEM_GAP, MARGIN,
+    MESSAGE_BAR_PADDING, PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP,
+    VolumeColumns, columns, elide_end, elide_middle, message_bar_height, notices_cap, report_cap,
+    volume_columns,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
@@ -104,6 +105,9 @@ const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
 
 /// The padding of the banner's error inset, on each side.
 const INSET_PADDING: f32 = 8.0;
+
+/// The gap between a settings row's label and its muted line.
+const LABEL_GAP: f32 = 4.0;
 
 /// The notice cards' accesskit labels (never drawn).
 const BANNER_LABEL: &str = "Config error";
@@ -178,6 +182,10 @@ const MINIMIZE_TOOLTIP: &str =
 
 /// The label of the Stop all hotkey field.
 const STOP_ALL_LABEL: &str = "Stop all hotkey";
+
+/// The muted line under the Stop all hotkey's label.
+const STOP_ALL_HELP: &str = "Stops every sound that is playing. \
+     Click the field, then press the hotkey; Escape clears it.";
 
 /// A hotkey field until its capture is armed.
 const WAITING: &str = "Waiting…";
@@ -438,6 +446,32 @@ pub struct WindowView<S> {
     last_message_bar: Option<egui::Rect>,
     #[cfg(test)]
     last_message: Option<MessageRecord>,
+    /// The settings page the last frame drew.
+    #[cfg(test)]
+    last_settings: Option<SettingsRecord>,
+}
+
+/// What the Stop all row drew: the field, the help line and the lines
+/// under the row (their tone, text and rect).
+type StopAllDrawn = (Rect, Rect, Vec<(Token, String, Rect)>);
+
+/// The settings page as a frame drew it, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+struct SettingsRecord {
+    /// The scroll area's viewport and its content's height.
+    viewport: egui::Rect,
+    content_height: f32,
+    card: egui::Rect,
+    /// The muted explanation under "Minimize to tray".
+    minimize_help: egui::Rect,
+    /// The hairline between the two rows.
+    hairline: egui::Rect,
+    /// The muted help under "Stop all hotkey", and the field.
+    stop_all_help: egui::Rect,
+    field: egui::Rect,
+    /// The lines under the Stop all row: their tone, text and rect.
+    under: Vec<(Token, String, egui::Rect)>,
 }
 
 /// The broken-config banner as a frame drew it, for the tests.
@@ -576,6 +610,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_message_bar: None,
             #[cfg(test)]
             last_message: None,
+            #[cfg(test)]
+            last_settings: None,
         }
     }
 
@@ -776,6 +812,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         {
             self.last_message = None;
             self.last_message_bar = None;
+            self.last_settings = None;
         }
         if self.message.is_some() {
             // Full width, danger-soft, with a danger hairline along its top.
@@ -1664,42 +1701,141 @@ impl<S: AuditionSpawner> WindowView<S> {
         });
     }
 
-    /// The settings view.
-    fn settings(&self, ui: &mut Ui, intents: &mut Vec<Intent>) {
-        let editable = self.model.editable();
-        ui.spacing_mut().item_spacing.y = 10.0;
-        ui.heading(SETTINGS);
+    /// The settings view, in a vertical scroll area of its own: the
+    /// "SETTINGS" caption, then one card with two rows split by a
+    /// hairline: "Minimize to tray" (the box, with its explanation as a
+    /// muted line under the label) and the Stop all hotkey (the label and
+    /// its muted help at the left, the field at the right, then its
+    /// problem line and the "saved but unavailable" note with the list's
+    /// dots).
+    fn settings(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        let _scroll = ScrollArea::vertical()
+            .id_salt("settings")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
+                ui.set_width(width);
+                widgets::caption(ui, SETTINGS, None, false);
+                ui.add_space(ITEM_GAP);
+                widgets::card(ui, SETTINGS, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let padding = Margin::same(widgets::CARD_PADDING as i8);
+                    let minimize = Frame::new()
+                        .inner_margin(padding)
+                        .show(ui, |ui| self.minimize_row(ui, intents));
+                    let (line, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), HAIRLINE),
+                        Sense::hover(),
+                    );
+                    ui.painter().hline(
+                        line.x_range(),
+                        line.center().y,
+                        Stroke::new(HAIRLINE, token_color(ui, Token::Border)),
+                    );
+                    let stop_all = Frame::new()
+                        .inner_margin(padding)
+                        .show(ui, |ui| self.stop_all_row(ui, intents));
+                    (minimize.inner, line, stop_all.inner)
+                })
+            });
+        #[cfg(test)]
+        {
+            let card = _scroll.inner;
+            let (minimize_help, hairline, (field, stop_all_help, under)) = card.inner;
+            self.last_settings = Some(SettingsRecord {
+                viewport: _scroll.inner_rect,
+                content_height: _scroll.content_size.y,
+                card: card.response.rect,
+                minimize_help,
+                hairline,
+                stop_all_help,
+                field,
+                under,
+            });
+        }
+    }
 
+    /// The "Minimize to tray" row: the box, with its tooltip, and the
+    /// tooltip's text as a muted line aligned under the label. Returns the
+    /// muted line's rect.
+    fn minimize_row(&self, ui: &mut Ui, intents: &mut Vec<Intent>) -> Rect {
+        ui.spacing_mut().item_spacing.y = LABEL_GAP;
         let mut minimize = self.model.minimize_to_tray();
         if ui
-            .add_enabled(editable, widgets::checkbox(&mut minimize, MINIMIZE_LABEL))
+            .add_enabled(
+                self.model.editable(),
+                widgets::checkbox(&mut minimize, MINIMIZE_LABEL),
+            )
             .tip(MINIMIZE_TOOLTIP)
             .changed()
             && let Some(edit) = self.model.set_minimize_to_tray(minimize)
         {
             intents.push(Intent::Edit(edit));
         }
-
-        let stop_all = self.model.stop_all();
         ui.horizontal(|ui| {
-            ui.label(STOP_ALL_LABEL);
-            if self.hotkey_field(
-                ui,
-                CaptureTarget::StopAll,
-                &stop_all.hotkey_label,
-                stop_all.hotkey_draft || stop_all.problem.is_some(),
-                crate::window::layout::HOTKEY_WIDTH,
-            ) {
-                intents.push(Intent::Capture(CaptureTarget::StopAll));
-            }
-        });
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(widgets::CHECKBOX_LABEL_INDENT);
+            muted_lines(ui, MINIMIZE_TOOLTIP)
+        })
+        .inner
+    }
+
+    /// The Stop all row: the label and its muted help at the left, the
+    /// hotkey field at the right, centred on them; then its problem line
+    /// and the refused note, from the row's left edge. Returns the field's
+    /// and the help's rects and the lines under the row.
+    fn stop_all_row(&self, ui: &mut Ui, intents: &mut Vec<Intent>) -> StopAllDrawn {
+        let stop_all = self.model.stop_all();
+        let width = ui.available_width();
+        let top = ui.cursor().min;
+        let text_width = (width - HOTKEY_WIDTH - COLUMN_GAP).max(0.0);
+        let text_rect = Rect::from_min_size(
+            top,
+            Vec2::new(text_width, ui.available_height().max(CONTROL_HEIGHT)),
+        );
+        let mut text_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("stop-all-text")
+                .max_rect(text_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        text_ui.spacing_mut().item_spacing.y = LABEL_GAP;
+        text_ui.label(RichText::new(STOP_ALL_LABEL).color(token_color(ui, Token::Text)));
+        let help = muted_lines(&mut text_ui, STOP_ALL_HELP);
+        let height = text_ui.min_rect().height().max(CONTROL_HEIGHT);
+        let field_rect = Rect::from_min_size(
+            egui::pos2(
+                top.x + width - HOTKEY_WIDTH,
+                top.y + (height - CONTROL_HEIGHT) / 2.0,
+            ),
+            Vec2::new(HOTKEY_WIDTH, CONTROL_HEIGHT),
+        );
+        let mut field_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt("stop-all-field")
+                .max_rect(field_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if self.hotkey_field(
+            &mut field_ui,
+            CaptureTarget::StopAll,
+            &stop_all.hotkey_label,
+            stop_all.hotkey_draft || stop_all.problem.is_some(),
+            HOTKEY_WIDTH,
+        ) {
+            intents.push(Intent::Capture(CaptureTarget::StopAll));
+        }
+        ui.advance_cursor_after_rect(Rect::from_min_size(top, Vec2::new(width, height)));
+
+        let mut under = Vec::new();
         if let Some(problem) = stop_all.problem {
             let text = self.model.describe(&Problem::Hotkey(problem));
-            ui.colored_label(ui.visuals().error_fg_color, text);
+            under.push(under_row(ui, 0.0, width, UnderRow::Problem, &text));
         }
         if stop_all.refused {
-            ui.colored_label(ui.visuals().warn_fg_color, REFUSED_TEXT);
+            under.push(under_row(ui, 0.0, width, UnderRow::Refused, REFUSED_TEXT));
         }
+        (field_rect, help, under)
     }
 
     /// The volume panel: the Sounds row, the "Mic to call" caption (with
@@ -1854,6 +1990,15 @@ fn under_row(
         widgets::dot_line(ui, tone, text, (width - indent).max(0.0))
     });
     (tone, text.to_owned(), drawn.inner.rect)
+}
+
+/// `text` as muted lines in the block font, wrapped to the room left.
+/// Returns where they were drawn.
+fn muted_lines(ui: &mut Ui, text: &str) -> Rect {
+    let muted = RichText::new(text)
+        .text_style(TextStyle::Name(theme::BLOCK_STYLE.into()))
+        .color(token_color(ui, Token::TextMuted));
+    ui.add(Label::new(muted).wrap()).rect
 }
 
 /// A cell `width` by `height` points, its content centered vertically.

@@ -1497,6 +1497,7 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         MINIMIZE_LABEL,
         MINIMIZE_TOOLTIP,
         STOP_ALL_LABEL,
+        STOP_ALL_HELP,
         SOUNDS_LABEL,
         SOUNDS_TOOLTIP,
         CALL_SOUNDS_LABEL,
@@ -1535,7 +1536,11 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         .map(|text| (text.to_string(), FontFamily::Proportional))
         .collect();
     // Captions are drawn upper-cased; the list's count is digits.
-    for text in [LIST_CAPTION.to_uppercase(), "0123456789".to_owned()] {
+    for text in [
+        LIST_CAPTION.to_uppercase(),
+        SETTINGS.to_uppercase(),
+        "0123456789".to_owned(),
+    ] {
         strings.push((text, FontFamily::Proportional));
     }
     for indicator in every_indicator() {
@@ -4117,5 +4122,275 @@ fn a_long_message_is_cut_to_two_rows_with_its_full_text_as_the_tooltip() {
         );
         assert!(bar.contains_rect(message.dismiss));
         assert_eq!(bar.right(), size.width);
+    }
+}
+
+/// A view of `text` in `theme` switched to the settings page, laid out by
+/// two frames at `size`.
+fn settings_view(
+    text: &str,
+    theme: egui::Theme,
+    size: Size,
+) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+    let ctx = themed(theme);
+    let mut host = FakeHost::of(text);
+    let mut view = view(&host);
+    view.carry_out(Intent::SwitchPage, &mut host);
+    for _ in 0..2 {
+        frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+    }
+    (ctx, view, host)
+}
+
+/// The Stop all field as the last frame drew it: its text and look.
+fn stop_all_field(view: &WindowView<FakeSpawner>) -> (String, HotkeyFieldLook) {
+    let field = view.last_settings.as_ref().expect("settings drawn").field;
+    widgets::records()
+        .into_iter()
+        .find_map(|record| match record.look {
+            widgets::Look::Hotkey(look) if record.rect == field => Some((record.label, look)),
+            _ => None,
+        })
+        .expect("the Stop all field was drawn")
+}
+
+/// The settings page: the muted "SETTINGS" caption, then one plain card
+/// in a scroll area of its own, with "Minimize to tray" (the box, its
+/// tooltip kept, its explanation as a muted line under the label), a
+/// hairline across the card, and the Stop all row (the label, the muted
+/// help line, the field at the right, centred on them).
+#[test]
+fn the_settings_page_is_one_card_with_two_rows() {
+    for theme in THEMES {
+        let (ctx, mut view, mut host) = settings_view(config::DEFAULT_CONFIG, theme, DEFAULT_SIZE);
+        let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
+        let themed = theme::theme_of(theme);
+        let settings = view.last_settings.clone().expect("the settings were drawn");
+
+        // The plain card, painted with the surface fill, the border and
+        // radius 8, inside the scroll area's viewport.
+        let card = widgets::records()
+            .into_iter()
+            .find(|record| record.look == widgets::Look::PlainCard)
+            .expect("the settings card was drawn");
+        assert_eq!(card.rect, settings.card);
+        assert!(
+            settings.viewport.contains_rect(settings.card),
+            "{settings:?}"
+        );
+        let card_frame = shapes.iter().any(|(_, shape)| match shape {
+            egui::Shape::Rect(shape) => {
+                shape.rect == settings.card
+                    && shape.fill == theme::color(themed, Token::Surface)
+                    && shape.stroke == Stroke::new(HAIRLINE, theme::color(themed, Token::Border))
+                    && shape.corner_radius == egui::CornerRadius::same(tokens::CARD_RADIUS)
+            }
+            _ => false,
+        });
+        assert!(card_frame, "{theme:?}: the card's frame");
+
+        let texts = painted_texts(&shapes);
+        let color_of = |wanted: &str| {
+            texts
+                .iter()
+                .find(|(text, _, _)| text == wanted)
+                .map(|(_, _, color)| *color)
+                .unwrap_or_else(|| panic!("{wanted} was painted"))
+        };
+        let muted = theme::color(themed, Token::TextMuted);
+        // The caption sits above the card.
+        assert_eq!(color_of(&SETTINGS.to_uppercase()), muted);
+        assert_eq!(color_of(MINIMIZE_TOOLTIP), muted);
+        assert_eq!(color_of(STOP_ALL_HELP), muted);
+        assert_eq!(color_of(STOP_ALL_LABEL), theme::color(themed, Token::Text));
+
+        // The box, with its explanation under the label.
+        let minimize = painted(MINIMIZE_LABEL);
+        assert!(matches!(minimize.look, widgets::Look::Checkbox(_)));
+        assert!(minimize.enabled);
+        assert!(settings.card.contains_rect(minimize.rect));
+        assert!(
+            (settings.minimize_help.left()
+                - (minimize.rect.left() + widgets::CHECKBOX_LABEL_INDENT))
+                .abs()
+                < 0.01,
+            "{settings:?} {:?}",
+            minimize.rect
+        );
+        assert!(settings.minimize_help.top() >= minimize.rect.bottom());
+
+        // The hairline crosses the card between the two rows.
+        assert!(settings.hairline.top() >= settings.minimize_help.bottom());
+        assert!(settings.hairline.bottom() <= settings.stop_all_help.top());
+        assert!(settings.card.contains_rect(settings.hairline));
+        assert!(settings.card.width() - settings.hairline.width() <= 2.0 * HAIRLINE + 0.01);
+
+        // The field at the card's right, inside its padding, centred on
+        // the label and the help, which keep left of it.
+        let field = settings.field;
+        assert!(
+            (settings.card.right() - widgets::CARD_PADDING - field.right()).abs()
+                <= HAIRLINE + 0.01,
+            "{field:?} in {:?}",
+            settings.card
+        );
+        assert!(settings.stop_all_help.right() <= field.left());
+        let text_top = settings.hairline.bottom() + widgets::CARD_PADDING;
+        let text_centre = (text_top + settings.stop_all_help.bottom()) / 2.0;
+        assert!((field.center().y - text_centre).abs() < 1.0, "{field:?}");
+        assert!(settings.under.is_empty());
+        let (text, look) = stop_all_field(&view);
+        assert_eq!(text, hotkey_label("CmdOrCtrl+Shift+0", PLATFORM.style));
+        assert_eq!(look, HotkeyFieldLook::Binding);
+
+        // The list page draws no settings.
+        view.carry_out(Intent::SwitchPage, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(view.last_settings.is_none());
+    }
+}
+
+/// The "Minimize to tray" box keeps its tooltip.
+#[test]
+fn the_minimize_box_keeps_its_tooltip() {
+    let (ctx, mut view, mut host) =
+        settings_view(config::DEFAULT_CONFIG, egui::Theme::Light, DEFAULT_SIZE);
+    let minimize = painted(MINIMIZE_LABEL);
+    let hover = minimize.rect.center();
+    // Hovered past the tooltip delay.
+    let mut shapes = Vec::new();
+    for (step, time) in [0.0, 0.1, 1.0, 1.5, 2.0, 2.5, 3.0].into_iter().enumerate() {
+        let mut raw = input(Vec::new());
+        raw.time = Some(time);
+        if step == 1 {
+            raw.events.push(Event::PointerMoved(hover));
+        }
+        let mut output = ctx.run_ui(raw, |ui| view.ui(ui, &mut host));
+        shapes = flat_shapes(&std::mem::take(&mut output.shapes));
+        output.drop_without_applying_deltas();
+    }
+    let texts = painted_texts(&shapes);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|(text, _, _)| text == MINIMIZE_TOOLTIP)
+            .count(),
+        2,
+        "the muted line and the tooltip"
+    );
+}
+
+/// Clicking the box saves the flipped value.
+#[test]
+fn clicking_the_minimize_box_saves_it() {
+    let (ctx, mut view, mut host) =
+        settings_view(config::DEFAULT_CONFIG, egui::Theme::Dark, DEFAULT_SIZE);
+    let minimize = painted(MINIMIZE_LABEL);
+    click_pos(&ctx, &mut view, &mut host, minimize.rect.center());
+    assert_eq!(host.edits, vec![ConfigEdit::SetMinimizeToTray(false)]);
+}
+
+/// The Stop all field in its five states, and the precedence: armed and
+/// requested beat a problem, a problem beats the binding; clicking the
+/// field requests the capture.
+#[test]
+fn the_stop_all_field_shows_its_five_states() {
+    const NONE: &str = "[[sound]]\nname = \"Free\"\npath = \"builtin:demo\"\n";
+    const INVALID: &str = "stop_all_hotkey = \"Shift+Nope\"\n\
+        [[sound]]\nname = \"Free\"\npath = \"builtin:demo\"\n";
+    for theme in THEMES {
+        let (_, view, _) = settings_view(config::DEFAULT_CONFIG, theme, DEFAULT_SIZE);
+        assert_eq!(stop_all_field(&view).1, HotkeyFieldLook::Binding);
+
+        let (_, view, _) = settings_view(NONE, theme, DEFAULT_SIZE);
+        let (text, look) = stop_all_field(&view);
+        assert_eq!(text, NO_HOTKEY);
+        assert_eq!(look, HotkeyFieldLook::Empty { faint: false });
+
+        let (ctx, mut view, mut host) = settings_view(INVALID, theme, DEFAULT_SIZE);
+        let (text, look) = stop_all_field(&view);
+        assert_eq!(text, hotkey_label("Shift+Nope", PLATFORM.style));
+        assert_eq!(look, HotkeyFieldLook::Problem);
+
+        // A click on the field requests the capture: Requested beats the
+        // problem, and so does Armed after the ack.
+        let field = view.last_settings.as_ref().unwrap().field;
+        click_pos(&ctx, &mut view, &mut host, field.center());
+        assert_eq!(view.capture.target(), Some(CaptureTarget::StopAll));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            stop_all_field(&view),
+            (WAITING.to_owned(), HotkeyFieldLook::Requested)
+        );
+        let id = *host.suspended.last().expect("the capture suspended");
+        assert!(view.capture_ack(id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            stop_all_field(&view),
+            (PRESS_A_KEY.to_owned(), HotkeyFieldLook::Armed)
+        );
+    }
+}
+
+/// A Stop all problem: the danger look, and the problem line under the
+/// row with the danger dot, inside the card.
+#[test]
+fn a_stop_all_problem_shows_its_line_under_the_row() {
+    const INVALID: &str = "stop_all_hotkey = \"Shift+Nope\"\n\
+        [[sound]]\nname = \"Free\"\npath = \"builtin:demo\"\n";
+    for theme in THEMES {
+        let (_, view, _) = settings_view(INVALID, theme, DEFAULT_SIZE);
+        assert_eq!(stop_all_field(&view).1, HotkeyFieldLook::Problem);
+        let settings = view.last_settings.clone().unwrap();
+        assert_eq!(settings.under.len(), 1, "{settings:?}");
+        let (tone, text, rect) = &settings.under[0];
+        assert_eq!(*tone, Token::Danger);
+        assert!(text.starts_with("The hotkey is not valid"), "{text}");
+        assert!(rect.top() >= settings.field.bottom());
+        assert!(settings.card.contains_rect(*rect));
+        let line = painted(text);
+        assert_eq!(line.look, widgets::Look::DotLine(Token::Danger));
+    }
+}
+
+/// A Stop all binding the OS refused looks like a binding, with the warn
+/// note under the row.
+#[test]
+fn a_refused_stop_all_shows_the_warn_note() {
+    for theme in THEMES {
+        let (ctx, mut view, mut host) = settings_view(config::DEFAULT_CONFIG, theme, DEFAULT_SIZE);
+        let hotkey = hotkeys::parse_hotkey("CmdOrCtrl+Shift+0").unwrap();
+        host.refused.insert(hotkey.id());
+        view.refresh(&mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(stop_all_field(&view).1, HotkeyFieldLook::Binding);
+        let settings = view.last_settings.clone().unwrap();
+        assert_eq!(settings.under.len(), 1);
+        let (tone, text, rect) = &settings.under[0];
+        assert_eq!((*tone, text.as_str()), (Token::Warn, REFUSED_TEXT));
+        assert!(settings.card.contains_rect(*rect));
+        assert_eq!(
+            painted(REFUSED_TEXT).look,
+            widgets::Look::DotLine(Token::Warn)
+        );
+    }
+}
+
+/// In a short window the settings scroll in their own area, which stays
+/// inside the window.
+#[test]
+fn the_settings_scroll_in_a_short_window() {
+    let short = Size {
+        width: MIN_SIZE.width,
+        height: 200.0,
+    };
+    for theme in THEMES {
+        let (_, view, _) = settings_view(config::DEFAULT_CONFIG, theme, short);
+        let settings = view.last_settings.clone().unwrap();
+        assert!(settings.viewport.bottom() <= short.height, "{settings:?}");
+        assert!(
+            settings.content_height > settings.viewport.height(),
+            "{settings:?}"
+        );
     }
 }
