@@ -358,10 +358,10 @@ The overloaded 460x380 case was decided earlier, as follows.
 
 ### Task 13: Update documentation
 
-- [ ] `CLAUDE.md`:
+- [x] `CLAUDE.md`:
   - describe `window/tokens.rs` and `window/style.rs`;
   - describe `view/` (`mod.rs`, `theme.rs`, `widgets.rs`, the tests) in place of `view.rs`, and say that only `view/` and `painter.rs` know egui;
   - list the changed layout constants (`ROW_PITCH`, `CONTROL_HEIGHT`, `SCROLL_GUTTER`, `SCROLL_THUMB`, `notices_cap`, `report_cap`, `message_bar_height`, `slider_handle_x`; `GROUP_INSET` removed);
   - describe the list toolbar, the status line kinds and the card tone, and the restyled components (painted widgets, the slider painted over egui's interaction, the inverted tooltip, the painter's clear from `bg`);
   - write all of it in the file's existing style.
-- [ ] `README.md`: "Add sound…" is in the toolbar above the list, no longer under it.
+- [x] `README.md`: "Add sound…" is in the toolbar above the list, no longer under it.

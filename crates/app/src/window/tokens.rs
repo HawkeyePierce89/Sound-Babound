@@ -74,6 +74,7 @@ pub enum Token {
 }
 
 impl Token {
+    #[cfg(test)]
     pub const ALL: [Token; 22] = [
         Token::Bg,
         Token::Surface,
@@ -182,6 +183,7 @@ pub const SHADOW_OFFSET: [i8; 2] = [0, 2];
 pub const SHADOW_BLUR: u8 = 8;
 
 /// The WCAG relative luminance of an sRGB colour.
+#[cfg(test)]
 pub fn relative_luminance(color: Rgb) -> f64 {
     fn linear(channel: u8) -> f64 {
         let c = f64::from(channel) / 255.0;
@@ -195,6 +197,7 @@ pub fn relative_luminance(color: Rgb) -> f64 {
 }
 
 /// The WCAG contrast ratio of two colours, from 1 to 21, in either order.
+#[cfg(test)]
 pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
     let (la, lb) = (relative_luminance(a), relative_luminance(b));
     let (light, dark) = if la >= lb { (la, lb) } else { (lb, la) };

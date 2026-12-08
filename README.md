@@ -93,13 +93,13 @@ On macOS the hotkeys use the Carbon hotkey API, so no Accessibility permission i
 
 #### The main window
 
-The window lists the sounds in the same order as the tray menu: the twelve built-in sounds first, Rimshot first, whether or not the config lists them, then every other configured sound in file order. Each row has:
+The window lists the sounds in the same order as the tray menu: the twelve built-in sounds first, Rimshot first, whether or not the config lists them, then every other configured sound in file order. Each row has, from left to right:
 
-- the name. The built-in sounds keep their own names and cannot be removed; other sounds can be renamed (press Enter or click elsewhere to save) and removed;
 - Play (Stop while it plays), which auditions the sound on this computer's default output only, never into the call, at the "Sounds" volume times the sound's own `gain`, as a hotkey would play it (the volume is taken when it starts). One sound plays at a time; "Stop all" stops it too. A sound that cannot play (an unknown `builtin:` name, or a file that is missing or cannot be decoded) has Play greyed out, and its tooltip says why;
+- the name. The built-in sounds keep their own names and cannot be removed; other sounds can be renamed (press Enter or click elsewhere to save) and removed;
 - the hotkey field. Click it, then press the hotkey; Escape clears it, and clicking the field again or anywhere else cancels. While the field waits for a key, the global hotkeys are paused, so pressing a hotkey that is already in use does not play its sound. A hotkey needs a modifier other than Shift unless it is a function key (F1–F24), so typing is never taken as one. An invalid hotkey, or one another sound or "Stop all" already uses, is shown in red under the row and is not saved. A hotkey that is saved but that the OS refused (another application holds it) is marked under the row.
 
-"Add sound…" under the list picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and "Settings", which switches to the settings: "Minimize to tray" and the "Stop all" hotkey.
+"Add sound…", at the right of the toolbar above the list, picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and "Settings", which switches to the settings: "Minimize to tray" and the "Stop all" hotkey. The window follows the system's light or dark appearance.
 
 Just under the header, above the list, three volume sliders stay in view while the list scrolls (the settings page does not show them):
 
