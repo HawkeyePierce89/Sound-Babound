@@ -1445,7 +1445,10 @@ mod tests {
                         &Look::Button(ButtonLook::of(ButtonKind::Bare, idle))
                     ),
                     ("Box", &Look::Checkbox(CheckboxLook::of(true, true, false))),
-                    ("Ctrl+1", &Look::Hotkey(HotkeyFieldLook::Binding)),
+                    (
+                        "Ctrl+1",
+                        &Look::Hotkey(HotkeyFieldLook::Binding { faint: false })
+                    ),
                     (
                         "Mic on",
                         &Look::Chip {

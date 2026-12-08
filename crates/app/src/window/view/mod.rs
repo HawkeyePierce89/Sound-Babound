@@ -1971,7 +1971,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             HotkeyFieldLook::Armed => PRESS_A_KEY,
             HotkeyFieldLook::Requested => WAITING,
             HotkeyFieldLook::Empty { .. } => NO_HOTKEY,
-            HotkeyFieldLook::Problem | HotkeyFieldLook::Binding => label,
+            HotkeyFieldLook::Problem | HotkeyFieldLook::Binding { .. } => label,
         };
         ui.add_enabled(enabled, widgets::hotkey_field(look, text, width))
             .tip(HOTKEY_TOOLTIP)

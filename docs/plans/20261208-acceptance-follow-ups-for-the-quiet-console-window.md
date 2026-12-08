@@ -93,27 +93,28 @@ Fix the five defects that the acceptance review of the redesigned main window fo
 - Modify: `crates/app/src/window/view/widgets.rs` (tests)
 - Modify: `crates/app/src/window/view/tests.rs`
 
-- [ ] change `HotkeyFieldLook::Binding` to `Binding { faint: bool }`, next to the existing `Empty { faint }`
+- [x] change `HotkeyFieldLook::Binding` to `Binding { faint: bool }`, next to the existing `Empty { faint }`
   - `Binding { faint: true }` keeps the binding's fill (surface-2), no outline and the monospace font, and takes `text()` `TextFaint`
   - `Binding { faint: false }` is unchanged
-- [ ] in `hotkey_field_look`, decide on `enabled` first:
+- [x] in `hotkey_field_look`, decide on `enabled` first:
   - when disabled, the capture is ignored, since a disabled field can be neither requested nor armed; this keeps a defined result for those inputs
   - a disabled field whose label is not empty (a binding, or a problem) gives `Binding { faint: true }`, so it has no danger outline and no danger-soft tint
   - a disabled field with an empty label gives `Empty { faint: true }`, which keeps its dashed border
   - when enabled, the precedence is unchanged: armed, requested, problem, `Binding { faint: false }`, `Empty { faint: false }`
   - update the doc comments to match
-- [ ] in `view/mod.rs`, `hotkey_field`: map `Binding { .. }` (and `Problem`) to the label and `Empty { .. }` to "None"; no other change
-- [ ] style tests:
+- [x] in `view/mod.rs`, `hotkey_field`: map `Binding { .. }` (and `Problem`) to the label and `Empty { .. }` to "None"; no other change
+- [x] style tests:
   - rewrite `the_hotkey_field_follows_the_first_matching_state` so it covers every combination of capture (`None`, `Requested`, `Armed`), `has_problem`, `label_empty` and `enabled`, with the new disabled results
   - the enabled expectations stay exactly as before, and the refused-binding assertion becomes `Binding { faint: false }`
   - extend `each_hotkey_field_look_has_its_tokens_font_and_dot` to cover `Binding { faint }` for both values: fill surface-2, no stroke, monospace, no dot, text `Text` or `TextFaint`
-- [ ] update the existing assertions that name `HotkeyFieldLook::Binding` in `widgets.rs` and `view/tests.rs` to `Binding { faint: false }` (they are enabled fields)
-- [ ] add a headless view test of a broken config (reload with an error) on a config with a bound row and a clashing row:
+- [x] update the existing assertions that name `HotkeyFieldLook::Binding` in `widgets.rs` and `view/tests.rs` to `Binding { faint: false }` (they are enabled fields)
+- [x] add a headless view test of a broken config (reload with an error) on a config with a bound row and a clashing row:
   - after the reload, the bound row's field and the clashing row's field (labels not empty) both record `Binding { faint: true }`, disabled
   - their painted text is `TextFaint`
   - no danger stroke and no danger-soft fill is painted in their rects
   - the empty field records `Empty { faint: true }`
-- [ ] run `cargo test -p sound-babound` and make sure it passes before Task 3
+  - note: while broken the model shows only the bindings the board claimed, so the clashing row's label is empty and its field records `Empty { faint: true }` ("None", faint, no danger outline or tint); the disabled problem with a label is covered by the style test
+- [x] run `cargo test -p sound-babound` and make sure it passes before Task 3
 
 ### Task 3: Focus outline on a focused link
 

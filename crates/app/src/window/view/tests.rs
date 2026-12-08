@@ -3661,7 +3661,7 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         let (text, look) = row_hotkey(&drawn_row(&view, bound));
         assert_eq!(
             (text.as_str(), look),
-            (label.as_str(), HotkeyFieldLook::Binding)
+            (label.as_str(), HotkeyFieldLook::Binding { faint: false })
         );
         let (text, look) = row_hotkey(&drawn_row(&view, clash));
         assert_eq!(
@@ -3693,7 +3693,7 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         assert_eq!((text.as_str(), look), (PRESS_A_KEY, HotkeyFieldLook::Armed));
         assert_eq!(
             row_hotkey(&drawn_row(&view, bound)).1,
-            HotkeyFieldLook::Binding
+            HotkeyFieldLook::Binding { faint: false }
         );
         frame(
             &ctx,
@@ -3708,10 +3708,104 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         view.refresh(&mut host);
         frame(&ctx, &mut view, &mut host, Vec::new());
         let row = drawn_row(&view, bound);
-        assert_eq!(row_hotkey(&row).1, HotkeyFieldLook::Binding);
+        assert_eq!(
+            row_hotkey(&row).1,
+            HotkeyFieldLook::Binding { faint: false }
+        );
         assert_eq!(row.under.len(), 1);
         assert_eq!(row.under[0].0, Token::Warn);
         assert_eq!(row.under[0].1, REFUSED_TEXT);
+    }
+}
+
+/// While the config is broken every hotkey field is disabled and looks it:
+/// a bound row's label faint on the binding's fill, and no danger outline or
+/// danger-soft tint on a clashing row's field, which shows a faint "None"
+/// (a broken config shows only the bindings the board claimed, so the clash
+/// has no label then), like an empty field.
+#[test]
+fn a_broken_config_draws_every_hotkey_field_faint() {
+    const HOTKEYS: &str = "[[sound]]\nname = \"Bound\"\npath = \"builtin:demo\"\n\
+        hotkey = \"CmdOrCtrl+Shift+5\"\n\
+        [[sound]]\nname = \"Clash\"\npath = \"builtin:demo\"\n\
+        hotkey = \"CmdOrCtrl+Shift+5\"\n\
+        [[sound]]\nname = \"Free\"\npath = \"builtin:demo\"\n";
+    // Tall enough that the three rows below the built-in ones are painted.
+    let tall = Size {
+        width: DEFAULT_SIZE.width,
+        height: 1600.0,
+    };
+    for theme in THEMES {
+        let (ctx, mut view, mut host) = list_view(HOTKEYS, theme);
+        let (bound, clash, free) = (
+            row_id(&view, "Bound"),
+            row_id(&view, "Clash"),
+            row_id(&view, "Free"),
+        );
+        // Enabled, the clash is a problem.
+        assert_eq!(
+            row_hotkey(&drawn_row(&view, clash)).1,
+            HotkeyFieldLook::Problem
+        );
+
+        host.next_reload = Some(Err("bad toml".to_owned()));
+        view.carry_out(Intent::Reload, &mut host);
+        painted_frame(&ctx, &mut view, &mut host, tall);
+        let shapes = painted_frame(&ctx, &mut view, &mut host, tall);
+        let themed = theme::theme_of(theme);
+        let label = hotkey_label("CmdOrCtrl+Shift+5", PLATFORM.style);
+        let records = widgets::records();
+        let field = |id: SoundId| {
+            let row = drawn_row(&view, id);
+            records
+                .iter()
+                .find(|record| {
+                    matches!(record.look, widgets::Look::Hotkey(_))
+                        && row.hotkey.contains(record.rect.center())
+                })
+                .cloned()
+                .expect("the row's hotkey field was drawn")
+        };
+        let expected = [
+            (
+                bound,
+                label.as_str(),
+                HotkeyFieldLook::Binding { faint: true },
+            ),
+            (clash, NO_HOTKEY, HotkeyFieldLook::Empty { faint: true }),
+            (free, NO_HOTKEY, HotkeyFieldLook::Empty { faint: true }),
+        ];
+        for (id, text, look) in expected {
+            let record = field(id);
+            assert!(!record.enabled, "{record:?}");
+            assert_eq!(
+                (record.label.as_str(), &record.look),
+                (text, &widgets::Look::Hotkey(look))
+            );
+            let rect = record.rect;
+            let ink = shapes
+                .iter()
+                .find_map(|(clip, shape)| match shape {
+                    egui::Shape::Text(painted)
+                        if painted.galley.job.text == text && rect.contains(painted.pos) =>
+                    {
+                        Some(painted_texts(&[(*clip, shape.clone())])[0].2)
+                    }
+                    _ => None,
+                })
+                .expect("the field's text was painted");
+            assert_eq!(ink, theme::color(themed, Token::TextFaint));
+            let danger = theme::color(themed, Token::Danger);
+            let danger_soft = theme::color(themed, Token::DangerSoft);
+            for (_, shape) in &shapes {
+                if let egui::Shape::Rect(shape) = shape
+                    && shape.rect.intersects(rect)
+                {
+                    assert_ne!(shape.stroke.color, danger, "a danger stroke in {rect:?}");
+                    assert_ne!(shape.fill, danger_soft, "a danger-soft fill in {rect:?}");
+                }
+            }
+        }
     }
 }
 
@@ -4439,7 +4533,7 @@ fn the_settings_page_is_one_card_with_two_rows() {
         assert!(settings.under.is_empty());
         let (text, look) = stop_all_field(&view);
         assert_eq!(text, hotkey_label("CmdOrCtrl+Shift+0", PLATFORM.style));
-        assert_eq!(look, HotkeyFieldLook::Binding);
+        assert_eq!(look, HotkeyFieldLook::Binding { faint: false });
 
         // The list page draws no settings.
         view.carry_out(Intent::SwitchPage, &mut host);
@@ -4498,7 +4592,10 @@ fn the_stop_all_field_shows_its_five_states() {
         [[sound]]\nname = \"Free\"\npath = \"builtin:demo\"\n";
     for theme in THEMES {
         let (_, view, _) = settings_view(config::DEFAULT_CONFIG, theme, DEFAULT_SIZE);
-        assert_eq!(stop_all_field(&view).1, HotkeyFieldLook::Binding);
+        assert_eq!(
+            stop_all_field(&view).1,
+            HotkeyFieldLook::Binding { faint: false }
+        );
 
         let (_, view, _) = settings_view(NONE, theme, DEFAULT_SIZE);
         let (text, look) = stop_all_field(&view);
@@ -4561,7 +4658,10 @@ fn a_refused_stop_all_shows_the_warn_note() {
         host.refused.insert(hotkey.id());
         view.refresh(&mut host);
         frame(&ctx, &mut view, &mut host, Vec::new());
-        assert_eq!(stop_all_field(&view).1, HotkeyFieldLook::Binding);
+        assert_eq!(
+            stop_all_field(&view).1,
+            HotkeyFieldLook::Binding { faint: false }
+        );
         let settings = view.last_settings.clone().unwrap();
         assert_eq!(settings.under.len(), 1);
         let (tone, text, rect) = &settings.under[0];

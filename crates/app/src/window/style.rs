@@ -328,28 +328,40 @@ pub enum HotkeyFieldLook {
     Armed,
     /// The capture waits for the hotkeys to be suspended: "Waiting…".
     Requested,
-    /// A marked draft, or a committed invalid or duplicate binding.
+    /// A marked draft, or a committed invalid or duplicate binding, in an
+    /// enabled field.
     Problem,
-    /// A binding is shown (also one the OS refused).
-    Binding,
+    /// A label is shown: a binding (also one the OS refused), or, faint, any
+    /// label of a disabled field, a problem's included.
+    Binding { faint: bool },
     /// Nothing is bound: "None", faint while the field is disabled.
     Empty { faint: bool },
 }
 
-/// The hotkey field's look, in precedence order: an armed capture, a
-/// requested one, a problem, a binding, nothing.
+/// The hotkey field's look. A disabled field shows its label faint, or a
+/// faint "None" (a disabled field can be neither requested nor armed, so the
+/// capture is ignored, and it marks no problem). An enabled one goes in
+/// precedence order: an armed capture, a requested one, a problem, a
+/// binding, nothing.
 pub fn hotkey_field_look(
     capture: FieldCapture,
     has_problem: bool,
     label_empty: bool,
     enabled: bool,
 ) -> HotkeyFieldLook {
+    if !enabled {
+        return if label_empty {
+            HotkeyFieldLook::Empty { faint: true }
+        } else {
+            HotkeyFieldLook::Binding { faint: true }
+        };
+    }
     match capture {
         FieldCapture::Armed => HotkeyFieldLook::Armed,
         FieldCapture::Requested => HotkeyFieldLook::Requested,
         FieldCapture::None if has_problem => HotkeyFieldLook::Problem,
-        FieldCapture::None if !label_empty => HotkeyFieldLook::Binding,
-        FieldCapture::None => HotkeyFieldLook::Empty { faint: !enabled },
+        FieldCapture::None if !label_empty => HotkeyFieldLook::Binding { faint: false },
+        FieldCapture::None => HotkeyFieldLook::Empty { faint: false },
     }
 }
 
@@ -359,7 +371,7 @@ impl HotkeyFieldLook {
             HotkeyFieldLook::Armed => Some(Token::AccentSoft),
             HotkeyFieldLook::Requested => Some(Token::Surface),
             HotkeyFieldLook::Problem => Some(Token::DangerSoft),
-            HotkeyFieldLook::Binding => Some(Token::Surface2),
+            HotkeyFieldLook::Binding { .. } => Some(Token::Surface2),
             HotkeyFieldLook::Empty { .. } => None,
         }
     }
@@ -369,7 +381,7 @@ impl HotkeyFieldLook {
             HotkeyFieldLook::Armed => Some(Outline::strong(Token::Accent)),
             HotkeyFieldLook::Requested => Some(Outline::plain(Token::Accent)),
             HotkeyFieldLook::Problem => Some(Outline::plain(Token::Danger)),
-            HotkeyFieldLook::Binding => None,
+            HotkeyFieldLook::Binding { .. } => None,
             HotkeyFieldLook::Empty { .. } => Some(Outline {
                 color: Token::BorderStrong,
                 width: OUTLINE_WIDTH,
@@ -383,7 +395,8 @@ impl HotkeyFieldLook {
             HotkeyFieldLook::Armed => Token::AccentText,
             HotkeyFieldLook::Requested => Token::TextMuted,
             HotkeyFieldLook::Problem => Token::Danger,
-            HotkeyFieldLook::Binding => Token::Text,
+            HotkeyFieldLook::Binding { faint: false } => Token::Text,
+            HotkeyFieldLook::Binding { faint: true } => Token::TextFaint,
             HotkeyFieldLook::Empty { faint: false } => Token::TextMuted,
             HotkeyFieldLook::Empty { faint: true } => Token::TextFaint,
         }
@@ -392,7 +405,7 @@ impl HotkeyFieldLook {
     /// A hotkey label is monospace; the field's own words are not.
     pub fn font(self) -> FieldFont {
         match self {
-            HotkeyFieldLook::Problem | HotkeyFieldLook::Binding => FieldFont::Monospace,
+            HotkeyFieldLook::Problem | HotkeyFieldLook::Binding { .. } => FieldFont::Monospace,
             HotkeyFieldLook::Armed | HotkeyFieldLook::Requested | HotkeyFieldLook::Empty { .. } => {
                 FieldFont::Proportional
             }
@@ -850,34 +863,55 @@ mod tests {
 
     #[test]
     fn the_hotkey_field_follows_the_first_matching_state() {
-        for has_problem in BOOLS {
-            for label_empty in BOOLS {
-                for enabled in BOOLS {
-                    let look =
-                        |capture| hotkey_field_look(capture, has_problem, label_empty, enabled);
-                    // Armed and requested beat everything else.
-                    assert_eq!(look(FieldCapture::Armed), HotkeyFieldLook::Armed);
-                    assert_eq!(look(FieldCapture::Requested), HotkeyFieldLook::Requested);
-                    let expected = if has_problem {
-                        HotkeyFieldLook::Problem
-                    } else if !label_empty {
-                        HotkeyFieldLook::Binding
-                    } else {
-                        HotkeyFieldLook::Empty { faint: !enabled }
-                    };
-                    assert_eq!(
-                        look(FieldCapture::None),
-                        expected,
-                        "problem {has_problem} empty {label_empty} enabled {enabled}"
-                    );
+        let captures = [
+            FieldCapture::None,
+            FieldCapture::Requested,
+            FieldCapture::Armed,
+        ];
+        for capture in captures {
+            for has_problem in BOOLS {
+                for label_empty in BOOLS {
+                    for enabled in BOOLS {
+                        let expected = if !enabled {
+                            // A disabled field ignores the capture and marks
+                            // no problem: its label, or "None", faint.
+                            if label_empty {
+                                HotkeyFieldLook::Empty { faint: true }
+                            } else {
+                                HotkeyFieldLook::Binding { faint: true }
+                            }
+                        } else if capture == FieldCapture::Armed {
+                            // Armed and requested beat everything else.
+                            HotkeyFieldLook::Armed
+                        } else if capture == FieldCapture::Requested {
+                            HotkeyFieldLook::Requested
+                        } else if has_problem {
+                            HotkeyFieldLook::Problem
+                        } else if !label_empty {
+                            HotkeyFieldLook::Binding { faint: false }
+                        } else {
+                            HotkeyFieldLook::Empty { faint: false }
+                        };
+                        assert_eq!(
+                            hotkey_field_look(capture, has_problem, label_empty, enabled),
+                            expected,
+                            "capture {capture:?} problem {has_problem} empty {label_empty} \
+                             enabled {enabled}"
+                        );
+                    }
                 }
             }
         }
         // A refused binding has no problem: it looks like a binding.
         assert_eq!(
             hotkey_field_look(FieldCapture::None, false, false, true),
-            HotkeyFieldLook::Binding
+            HotkeyFieldLook::Binding { faint: false }
         );
+        // A disabled problem has neither the danger outline nor its tint.
+        let disabled_problem = hotkey_field_look(FieldCapture::None, true, false, false);
+        assert_eq!(disabled_problem, HotkeyFieldLook::Binding { faint: true });
+        assert_eq!(disabled_problem.stroke(), None);
+        assert_ne!(disabled_problem.fill(), Some(Token::DangerSoft));
     }
 
     #[test]
@@ -903,12 +937,17 @@ mod tests {
         assert_eq!(problem.font(), FieldFont::Monospace);
         assert_eq!(problem.dot(), None);
 
-        let binding = HotkeyFieldLook::Binding;
-        assert_eq!(binding.fill(), Some(Token::Surface2));
-        assert_eq!(binding.stroke(), None);
-        assert_eq!(binding.text(), Token::Text);
-        assert_eq!(binding.font(), FieldFont::Monospace);
-        assert_eq!(binding.dot(), None);
+        for faint in BOOLS {
+            let binding = HotkeyFieldLook::Binding { faint };
+            assert_eq!(binding.fill(), Some(Token::Surface2));
+            assert_eq!(binding.stroke(), None);
+            assert_eq!(
+                binding.text(),
+                if faint { Token::TextFaint } else { Token::Text }
+            );
+            assert_eq!(binding.font(), FieldFont::Monospace);
+            assert_eq!(binding.dot(), None);
+        }
 
         for faint in BOOLS {
             let empty = HotkeyFieldLook::Empty { faint };
