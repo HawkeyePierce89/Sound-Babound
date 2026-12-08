@@ -75,10 +75,10 @@ The overloaded 460x380 case was decided earlier, as follows.
 - Create: `crates/app/src/window/view/mod.rs`, `crates/app/src/window/view/tests.rs` (or `view/tests/*.rs` split by area: header, list, volumes, notices, capture, fonts)
 - Modify: `crates/app/src/app.rs` (only if a path changes; keep `window::view::{…}` re-exports the same)
 
-- [ ] Move the view's code to `view/mod.rs` and its test module to `view/tests.rs`, with no change in behaviour. Public items keep their paths (`window::view::setup_context`, `WindowView`, `PickerResult`, …).
-- [ ] Update the module doc ("only this module and the painter know egui").
-- [ ] Tests: the existing view tests pass unchanged after the move.
-- [ ] Run the gates; they must pass before Task 2.
+- [x] Move the view's code to `view/mod.rs` and its test module to `view/tests.rs`, with no change in behaviour. Public items keep their paths (`window::view::setup_context`, `WindowView`, `PickerResult`, …).
+- [x] Update the module doc ("only this module and the painter know egui").
+- [x] Tests: the existing view tests pass unchanged after the move.
+- [x] Run the gates; they must pass before Task 2.
 
 ### Task 2: Pure design tokens
 

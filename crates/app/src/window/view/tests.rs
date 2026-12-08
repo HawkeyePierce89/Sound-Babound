@@ -1,0 +1,2571 @@
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use babound_engine::{BuildErrorKind, CaptureStatus};
+use egui::FontFamily;
+
+use super::*;
+use crate::actions::Soundboard;
+use crate::config::{self, BUILTIN_SOUNDS};
+use crate::config_edit::EntryTarget;
+use crate::controller::{ConfigState, Revision};
+use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
+use crate::hotkeys;
+use crate::install::driver_flow::{Cleanup, DriverEvent, DriverFlow, DriverStep, RestartRequest};
+use crate::install::flow::{InstallFlow, InstallState, OfferNote, SETUP_SLOW_AFTER, Unconfirmed};
+use crate::install::runner::{InstallEvent, Step};
+use crate::presence::MIC_ON_REFUSAL;
+use crate::sound_list::ListChange;
+use crate::window::audition::RunningAudition;
+use crate::window::device_block::{
+    DRIVER_INSTALL_BUTTON, DRIVER_NOTE_TEXT, INSTALL_BUTTON, InstallActivity, NOTE_TEXT,
+};
+use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
+use crate::window::layout::{
+    DEFAULT_SIZE, MIN_SIZE, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
+};
+
+/// Every egui key either maps to a config key name that a hotkey can use
+/// or is listed as unsupported, so a key egui renames or adds shows up
+/// here instead of being silently ignored by the window.
+#[test]
+fn every_egui_key_is_mapped_or_listed_as_unsupported() {
+    let mut wrong = Vec::new();
+    for key in egui::Key::ALL {
+        let name = key.name();
+        match config_key_name(name) {
+            Some(_) if UNSUPPORTED_UI_KEYS.contains(&name) => {
+                wrong.push(format!("{name} is both mapped and listed as unsupported"));
+            }
+            Some(config) => {
+                if hotkeys::parse_hotkey(&format!("CmdOrCtrl+Shift+{config}")).is_err() {
+                    wrong.push(format!(
+                        "{name} maps to {config}, which parse_hotkey rejects"
+                    ));
+                }
+            }
+            None if UNSUPPORTED_UI_KEYS.contains(&name) => {}
+            None => wrong.push(format!(
+                "{name} is neither mapped nor listed as unsupported"
+            )),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "egui keys out of step:\n{}",
+        wrong.join("\n")
+    );
+}
+
+struct Killed;
+
+impl RunningAudition for Killed {
+    fn kill(&mut self) {}
+}
+
+/// Records the auditions it starts; nothing is played.
+#[derive(Default)]
+struct FakeSpawner {
+    spawned: Vec<(u64, String)>,
+    /// The volume of every spawn, in order.
+    volumes: Vec<AuditionVolume>,
+}
+
+impl AuditionSpawner for FakeSpawner {
+    fn spawn(
+        &mut self,
+        id: u64,
+        target: &OsStr,
+        volume: AuditionVolume,
+    ) -> Result<Box<dyn RunningAudition>> {
+        self.spawned
+            .push((id, target.to_string_lossy().into_owned()));
+        self.volumes.push(volume);
+        Ok(Box::new(Killed))
+    }
+}
+
+/// The committed state of a config text, and a record of the calls.
+struct FakeHost {
+    state: ConfigState,
+    board: Soundboard,
+    refused: HashSet<u32>,
+    edits: Vec<ConfigEdit>,
+    suspended: Vec<CaptureId>,
+    resumes: usize,
+    pickers: Vec<u64>,
+    probes: Vec<u64>,
+    /// The urls the view opened.
+    urls: Vec<String>,
+    /// The virtual device's presence the view reads.
+    presence: Presence,
+    /// The mic status the view reads.
+    status: MicStatus,
+    /// The install the view reads, unless `flow` is set.
+    install: InstallView,
+    /// A fake-clock install flow whose view the view reads instead of
+    /// `install`.
+    flow: Option<InstallFlow>,
+    /// A fake-clock driver flow whose view the view reads instead of
+    /// `install` (and `flow`).
+    driver_flow: Option<DriverFlow>,
+    /// How many times the view started an install.
+    installs: usize,
+    /// The post-install note the view reads; `dismiss_note` clears it.
+    note: Option<PostInstallNote>,
+    /// How many times the view dismissed the note.
+    dismissals: usize,
+    /// What the next `edit` does: fail with this text, or commit this
+    /// config text with this list change. `None`: commit nothing new.
+    next_edit: Option<Result<(String, ListChange), String>>,
+    /// What the next `reload` does: install this config text with fresh
+    /// ids, or fail and leave the config broken with this error.
+    /// `None`: succeed without a change.
+    next_reload: Option<Result<String, String>>,
+}
+
+impl FakeHost {
+    fn of(text: &str) -> FakeHost {
+        let raw = config::parse(text).unwrap();
+        FakeHost {
+            board: Soundboard::load(&raw, Path::new("/cfg")),
+            state: ConfigState::Ok(Revision { number: 1, raw }),
+            refused: HashSet::new(),
+            edits: Vec::new(),
+            suspended: Vec::new(),
+            resumes: 0,
+            pickers: Vec::new(),
+            probes: Vec::new(),
+            urls: Vec::new(),
+            presence: Presence::Present,
+            status: MicStatus::Off,
+            install: InstallView::default(),
+            flow: None,
+            driver_flow: None,
+            installs: 0,
+            note: None,
+            dismissals: 0,
+            next_edit: None,
+            next_reload: None,
+        }
+    }
+}
+
+impl WindowHost for FakeHost {
+    fn snapshot(&self) -> Snapshot<'_> {
+        Snapshot {
+            state: &self.state,
+            list: self.board.list(),
+            map: self.board.map(),
+            refused: &self.refused,
+        }
+    }
+
+    fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+        self.edits.push(edit);
+        match self.next_edit.take() {
+            None => Ok(()),
+            Some(Err(error)) => Err(anyhow::anyhow!(error)),
+            Some(Ok((text, change))) => {
+                let raw = config::parse(&text).unwrap();
+                self.board.rebuild(&raw, Path::new("/cfg"), change);
+                self.state = ConfigState::Ok(Revision { number: 2, raw });
+                Ok(())
+            }
+        }
+    }
+
+    fn reload(&mut self) -> Result<Invalidated> {
+        match self.next_reload.take() {
+            None => Ok(Invalidated),
+            Some(Err(error)) => {
+                self.state = ConfigState::Broken {
+                    error: error.clone(),
+                    path: PathBuf::from("/cfg/config.toml"),
+                };
+                Err(anyhow::anyhow!(error))
+            }
+            Some(Ok(text)) => {
+                let raw = config::parse(&text).unwrap();
+                self.board = self.board.reloaded(&raw, Path::new("/cfg"));
+                self.state = ConfigState::Ok(Revision { number: 2, raw });
+                Ok(Invalidated)
+            }
+        }
+    }
+
+    fn suspend_hotkeys(&mut self, id: CaptureId) {
+        self.suspended.push(id);
+    }
+
+    fn resume_hotkeys(&mut self) {
+        self.resumes += 1;
+    }
+
+    fn mic_status(&self) -> MicStatus {
+        self.status.clone()
+    }
+
+    fn presence(&self) -> Presence {
+        self.presence
+    }
+
+    fn open_picker(&mut self, tag: u64) {
+        self.pickers.push(tag);
+    }
+
+    fn request_probe(&mut self, id: u64) {
+        self.probes.push(id);
+    }
+
+    fn open_url(&mut self, url: &str) {
+        self.urls.push(url.to_string());
+    }
+
+    fn install_state(&self) -> InstallView {
+        if let Some(flow) = &self.driver_flow {
+            return flow.view();
+        }
+        match &self.flow {
+            Some(flow) => flow.view(),
+            None => self.install.clone(),
+        }
+    }
+
+    fn start_install(&mut self) {
+        self.installs += 1;
+    }
+
+    fn note(&self) -> Option<PostInstallNote> {
+        self.note.clone()
+    }
+
+    fn dismiss_note(&mut self) {
+        self.dismissals += 1;
+        self.note = None;
+    }
+}
+
+const PLATFORM: ViewPlatform = ViewPlatform {
+    style: HotkeyStyle::Text { meta: "Super" },
+    keys: HotkeyKeys::Layout,
+    hotkeys_supported: true,
+    missing_hint: "install the cable",
+    setup: DeviceSetup::VbCable,
+    offer: Offer::Button,
+};
+
+/// The macOS platform with an installable driver.
+const DRIVER_PLATFORM: ViewPlatform = ViewPlatform {
+    style: HotkeyStyle::Symbols,
+    keys: HotkeyKeys::Position,
+    hotkeys_supported: true,
+    missing_hint: "install the driver",
+    setup: DeviceSetup::Driver {
+        hint: "install the Sound-Babound Mic driver",
+    },
+    offer: Offer::Button,
+};
+
+fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
+    view_on(host, PLATFORM)
+}
+
+#[test]
+fn the_driver_button_needs_a_payload_and_a_backend() {
+    let driver = DeviceSetup::Driver { hint: "hint" };
+    let all = Installable {
+        pack_embedded: true,
+        one_click_supported: true,
+        driver_payload: true,
+        driver_backend: true,
+    };
+    assert_eq!(platform_offer(driver, all), Offer::Button);
+    for can in [
+        Installable {
+            driver_payload: false,
+            ..all
+        },
+        Installable {
+            driver_backend: false,
+            ..all
+        },
+    ] {
+        assert_eq!(platform_offer(driver, can), Offer::Link, "{can:?}");
+    }
+    // The VB-CABLE pack and setup do not make a driver installable.
+    let vbcable_only = Installable {
+        pack_embedded: true,
+        one_click_supported: true,
+        ..Installable::default()
+    };
+    assert_eq!(platform_offer(driver, vbcable_only), Offer::Link);
+}
+
+#[test]
+fn the_vbcable_button_ignores_the_driver() {
+    let all = Installable {
+        pack_embedded: true,
+        one_click_supported: true,
+        driver_payload: true,
+        driver_backend: true,
+    };
+    assert_eq!(platform_offer(DeviceSetup::VbCable, all), Offer::Button);
+    let driver_only = Installable {
+        driver_payload: true,
+        driver_backend: true,
+        ..Installable::default()
+    };
+    for setup in [DeviceSetup::VbCable, DeviceSetup::Hint("hint")] {
+        assert_eq!(platform_offer(setup, driver_only), Offer::Link, "{setup:?}");
+    }
+    assert_eq!(
+        platform_offer(
+            DeviceSetup::VbCable,
+            Installable {
+                one_click_supported: false,
+                ..all
+            }
+        ),
+        Offer::Link
+    );
+}
+
+fn view_on(host: &FakeHost, platform: ViewPlatform) -> WindowView<FakeSpawner> {
+    WindowView::new(host, Auditions::new(FakeSpawner::default()), platform)
+}
+
+fn input(events: Vec<Event>) -> egui::RawInput {
+    input_sized(DEFAULT_SIZE, events)
+}
+
+fn input_sized(size: Size, events: Vec<Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(size.width, size.height),
+        )),
+        events,
+        ..egui::RawInput::default()
+    }
+}
+
+/// Runs one frame of `view` in `ctx`.
+fn frame(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    events: Vec<Event>,
+) {
+    ctx.run_ui(input(events), |ui| view.ui(ui, host))
+        .drop_without_applying_deltas();
+}
+
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+/// At the default size, with the default fonts and the view's style,
+/// every built-in label fits its name column without elision.
+#[test]
+fn the_built_in_labels_fit_the_default_size() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    // Two frames: the first one lays the panels out.
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    frame(&ctx, &mut view, &mut host, Vec::new());
+
+    let columns = view.last_columns.unwrap();
+    let expected = columns_at(DEFAULT_SIZE.width);
+    assert!(
+        (columns.name - expected.name).abs() < 1.0,
+        "name column {} in the view, {} from the layout",
+        columns.name,
+        expected.name
+    );
+    let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
+    let listed: Vec<_> = config::listed_builtins().iter().collect();
+    assert_eq!(listed.len(), 12);
+    for entry in listed {
+        let elided = elide_end(entry.label, columns.name, measure(&ctx, &font));
+        assert_eq!(elided.tooltip, None, "{} is elided", entry.label);
+    }
+    // The default list shows every built-in, Rimshot first.
+    let rows = view.model.rows();
+    assert_eq!(rows[0].name, "Rimshot");
+    assert!(
+        BUILTIN_SOUNDS
+            .iter()
+            .skip(1)
+            .all(|entry| rows.iter().any(|row| row.name == entry.label))
+    );
+}
+
+/// Clicks the "Mic to call" box where the last frame drew it: a press
+/// frame, then a release frame. Returns whether it was enabled.
+fn click_mic_box(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+) -> bool {
+    let (rect, enabled) = view.last_mic_box.expect("the box was drawn");
+    let pos = rect.center();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(
+        ctx,
+        view,
+        host,
+        vec![Event::PointerMoved(pos), button(true)],
+    );
+    frame(ctx, view, host, vec![button(false)]);
+    enabled
+}
+
+/// A view of `text` with the device `presence`, one frame drawn.
+fn mic_view(text: &str, presence: Presence) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(text);
+    host.presence = presence;
+    let mut view = view(&host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    (ctx, view, host)
+}
+
+#[test]
+fn turning_the_mic_on_is_refused_only_while_the_device_is_absent() {
+    for presence in [Presence::Present, Presence::Unknown, Presence::Absent] {
+        let (ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, presence);
+        assert!(!view.model.mic_enabled());
+        let enabled = click_mic_box(&ctx, &mut view, &mut host);
+        if presence == Presence::Absent {
+            assert!(!enabled, "{presence:?}");
+            assert!(host.edits.is_empty(), "{presence:?}");
+        } else {
+            assert!(enabled, "{presence:?}");
+            assert_eq!(
+                host.edits,
+                [ConfigEdit::SetMicEnabled(true)],
+                "{presence:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_ticked_box_can_be_unticked_while_the_device_is_absent() {
+    // `enabled = true` and no device: the box shows ticked (the mic path
+    // keeps waiting) and stays enabled.
+    let (ctx, mut view, mut host) = mic_view("[mic]\nenabled = true\n", Presence::Absent);
+    assert!(view.model.mic_enabled());
+    assert!(click_mic_box(&ctx, &mut view, &mut host));
+    assert_eq!(host.edits, [ConfigEdit::SetMicEnabled(false)]);
+}
+
+#[test]
+fn the_box_is_available_in_the_first_frame_after_the_device_appears() {
+    let (ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
+    assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(false));
+    host.presence = Presence::Present;
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(true));
+    assert!(click_mic_box(&ctx, &mut view, &mut host));
+    assert_eq!(host.edits, [ConfigEdit::SetMicEnabled(true)]);
+    // And unavailable again in the first frame after it goes away.
+    host.presence = Presence::Absent;
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(view.last_mic_box.map(|(_, enabled)| enabled), Some(false));
+}
+
+#[test]
+fn a_refused_edit_shows_on_the_message_line() {
+    let (_ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
+    host.next_edit = Some(Err(crate::presence::MIC_ON_REFUSAL.to_owned()));
+    view.carry_out(Intent::Edit(ConfigEdit::SetMicEnabled(true)), &mut host);
+    assert_eq!(
+        view.message.as_deref(),
+        Some(crate::presence::MIC_ON_REFUSAL)
+    );
+}
+
+fn columns_at(window_width: f32) -> Columns {
+    columns(list_width(window_width))
+}
+
+#[test]
+fn a_capture_waits_for_the_ack_then_saves_the_pressed_hotkey() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+
+    view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+    assert_eq!(host.suspended.len(), 1);
+    // A press before the ack is swallowed and ignored.
+    let ctrl_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    let release = Event::Key {
+        key: egui::Key::F7,
+        physical_key: Some(egui::Key::F7),
+        pressed: false,
+        repeat: false,
+        modifiers: ctrl_shift,
+    };
+    frame(
+        &ctx,
+        &mut view,
+        &mut host,
+        vec![key(egui::Key::F7, ctrl_shift), release],
+    );
+    assert!(host.edits.is_empty());
+    assert_eq!(view.capture.target(), Some(CaptureTarget::StopAll));
+
+    assert!(view.capture_ack(host.suspended[0]));
+    frame(
+        &ctx,
+        &mut view,
+        &mut host,
+        vec![key(egui::Key::F7, ctrl_shift)],
+    );
+    assert_eq!(
+        host.edits,
+        vec![ConfigEdit::SetStopAllHotkey(Some(
+            "CmdOrCtrl+Shift+F7".to_string()
+        ))]
+    );
+    assert_eq!(view.capture.target(), None);
+    assert_eq!(host.resumes, 1);
+}
+
+#[test]
+fn focus_loss_and_a_view_switch_end_the_capture_with_one_resume() {
+    let ctx = egui::Context::default();
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+    let mut unfocused = input(Vec::new());
+    unfocused.focused = false;
+    ctx.run_ui(unfocused, |ui| view.ui(ui, &mut host))
+        .drop_without_applying_deltas();
+    assert_eq!(view.capture.target(), None);
+    assert_eq!(host.resumes, 1);
+
+    view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+    view.carry_out(Intent::SwitchPage, &mut host);
+    assert_eq!(view.capture.target(), None);
+    assert_eq!(host.resumes, 2);
+    assert_eq!(view.page, Page::Settings);
+}
+
+#[test]
+fn a_picker_result_for_an_older_window_is_dropped() {
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    view.carry_out(Intent::AddSound, &mut host);
+    // A second click while it is open opens nothing.
+    view.carry_out(Intent::AddSound, &mut host);
+    assert_eq!(host.pickers, vec![0]);
+
+    view.forget_async_tags();
+    let stale = PickerResult {
+        tag: 0,
+        path: Some(PathBuf::from("/music/old.wav")),
+    };
+    view.picked(stale, &mut host);
+    assert!(host.edits.is_empty());
+
+    view.carry_out(Intent::AddSound, &mut host);
+    assert_eq!(host.pickers, vec![0, 1]);
+    let current = PickerResult {
+        tag: 1,
+        path: Some(PathBuf::from("/music/new.wav")),
+    };
+    view.picked(current, &mut host);
+    assert_eq!(
+        host.edits,
+        vec![ConfigEdit::AddSound {
+            name: "new".to_string(),
+            path: "/music/new.wav".to_string(),
+        }]
+    );
+    // The picker can open again.
+    view.carry_out(Intent::AddSound, &mut host);
+    assert_eq!(host.pickers, vec![0, 1, 1]);
+
+    // A cancelled pick adds nothing and lets it open again.
+    let cancelled = PickerResult { tag: 1, path: None };
+    view.picked(cancelled, &mut host);
+    assert_eq!(host.edits.len(), 1);
+    view.carry_out(Intent::AddSound, &mut host);
+    assert_eq!(host.pickers, vec![0, 1, 1, 1]);
+}
+
+#[test]
+fn stop_all_stops_the_audition() {
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    let rimshot = view.model.rows()[0].id;
+    view.carry_out(Intent::Audition(rimshot), &mut host);
+    assert_eq!(view.auditions.playing(), Some(rimshot));
+    view.stop_all();
+    assert_eq!(view.auditions.playing(), None);
+}
+
+#[test]
+fn an_audition_plays_at_the_master_gain_and_the_row_gain() {
+    let text = format!(
+        "master_gain = 0.8\n{}",
+        "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\ngain = 0.7\n"
+    );
+    let mut host = FakeHost::of(&text);
+    let mut view = view(&host);
+    let rimshot = view.model.rows()[0].id;
+    let mine = view.model.rows().last().unwrap().id;
+    view.carry_out(Intent::Audition(mine), &mut host);
+    view.carry_out(Intent::Audition(rimshot), &mut host);
+    assert_eq!(
+        view.auditions.spawner().volumes,
+        [
+            AuditionVolume {
+                master: 0.8,
+                gain: 0.7,
+            },
+            // A built-in without an entry plays at its own gain of 1.0.
+            AuditionVolume {
+                master: 0.8,
+                gain: 1.0,
+            },
+        ]
+    );
+}
+
+/// The default list plus one user entry, "Mine" (entry 0).
+const WITH_MINE: &str = "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\n";
+
+#[test]
+fn a_failed_edit_shows_its_error_until_an_edit_succeeds() {
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    host.next_edit = Some(Err("disk full".to_string()));
+    view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.75), &mut host);
+    assert_eq!(view.message.as_deref(), Some("disk full"));
+
+    view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.25), &mut host);
+    assert_eq!(view.message, None);
+}
+
+#[test]
+fn removing_a_row_whose_rename_the_click_committed_targets_the_renamed_entry() {
+    let mut host = FakeHost::of(WITH_MINE);
+    let mut view = view(&host);
+    let mine = view.model.rows().last().unwrap().id;
+
+    // The click on remove takes the focus from the edited name, so the
+    // frame commits the rename first, then removes.
+    view.carry_out(Intent::SetName(mine, "Yours".to_owned()), &mut host);
+    let renamed = WITH_MINE.replace("Mine", "Yours");
+    host.next_edit = Some(Ok((renamed.clone(), ListChange::Metadata)));
+    view.carry_out(Intent::CommitName(mine), &mut host);
+    view.carry_out(Intent::Remove(mine), &mut host);
+
+    let raw = config::parse(&renamed).unwrap();
+    assert_eq!(host.edits.len(), 2);
+    assert_eq!(
+        host.edits[1],
+        ConfigEdit::RemoveSound {
+            target: EntryTarget::Entry {
+                index: 0,
+                expected: raw.sounds[0].clone(),
+            },
+        }
+    );
+    assert_eq!(view.message, None);
+}
+
+#[test]
+fn removing_a_row_stops_only_its_audition_and_ends_its_capture() {
+    let mut host = FakeHost::of(WITH_MINE);
+    let mut view = view(&host);
+    let rows = view.model.rows();
+    let mine = rows.last().unwrap().id;
+    assert_eq!(rows.last().unwrap().name, "Mine");
+
+    // A capture aimed at the removed row ends with one resume.
+    view.carry_out(Intent::Audition(mine), &mut host);
+    view.carry_out(Intent::Capture(CaptureTarget::Sound(mine)), &mut host);
+    host.next_edit = Some(Ok((String::new(), ListChange::Removed(0))));
+    view.carry_out(Intent::Remove(mine), &mut host);
+    assert_eq!(view.auditions.playing(), None);
+    assert_eq!(view.capture.target(), None);
+    assert_eq!(host.resumes, 1);
+    assert!(view.model.rows().iter().all(|row| row.id != mine));
+
+    // Another row's audition and capture survive a removal.
+    let mut host = FakeHost::of(WITH_MINE);
+    let mut other = self::view(&host);
+    let rimshot = other.model.rows()[0].id;
+    let mine = other.model.rows().last().unwrap().id;
+    other.carry_out(Intent::Audition(rimshot), &mut host);
+    other.carry_out(Intent::Capture(CaptureTarget::Sound(rimshot)), &mut host);
+    host.next_edit = Some(Ok((String::new(), ListChange::Removed(0))));
+    other.carry_out(Intent::Remove(mine), &mut host);
+    assert_eq!(other.auditions.playing(), Some(rimshot));
+    assert_eq!(other.capture.target(), Some(CaptureTarget::Sound(rimshot)));
+    assert_eq!(host.resumes, 0);
+}
+
+#[test]
+fn a_reload_stops_the_audition_and_ends_the_capture() {
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    let rimshot = view.model.rows()[0].id;
+    view.carry_out(Intent::Audition(rimshot), &mut host);
+    view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+    view.message = Some("an old failure".to_string());
+
+    host.next_reload = Some(Ok(config::DEFAULT_CONFIG.to_string()));
+    view.carry_out(Intent::Reload, &mut host);
+    assert_eq!(view.auditions.playing(), None);
+    assert_eq!(view.capture.target(), None);
+    assert_eq!(host.resumes, 1);
+    assert_eq!(view.message, None);
+    // Every row has a fresh id.
+    assert!(view.model.rows().iter().all(|row| row.id != rimshot));
+}
+
+#[test]
+fn a_failed_reload_shows_the_error_and_ends_the_capture_of_the_broken_config() {
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    let rimshot = view.model.rows()[0].id;
+    view.carry_out(Intent::Audition(rimshot), &mut host);
+    view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+
+    host.next_reload = Some(Err("bad toml".to_string()));
+    view.carry_out(Intent::Reload, &mut host);
+    assert_eq!(view.message.as_deref(), Some("bad toml"));
+    assert_eq!(view.capture.target(), None);
+    assert_eq!(host.resumes, 1);
+    // The board was kept, so its ids and the audition still stand.
+    assert_eq!(view.auditions.playing(), Some(rimshot));
+}
+
+#[test]
+fn a_volume_draft_commits_once_and_is_dropped() {
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    view.carry_out(Intent::VolumeDraft(VolumeControl::CallMic, 0.75), &mut host);
+    assert!(host.edits.is_empty());
+    assert_eq!(view.volume_draft, Some((VolumeControl::CallMic, 0.75)));
+    view.carry_out(
+        Intent::VolumeCommit(VolumeControl::CallMic, 0.75),
+        &mut host,
+    );
+    assert_eq!(host.edits, vec![ConfigEdit::SetMicInputGain(0.75)]);
+    assert_eq!(view.volume_draft, None);
+
+    // Hiding and a reload drop a draft too.
+    view.carry_out(Intent::VolumeDraft(VolumeControl::Sounds, 0.3), &mut host);
+    view.drop_drafts();
+    assert_eq!(view.volume_draft, None);
+    view.carry_out(Intent::VolumeDraft(VolumeControl::Sounds, 0.3), &mut host);
+    view.config_reloaded(&mut host, true);
+    assert_eq!(view.volume_draft, None);
+}
+
+/// The volume tests' file: master 0.8, `sound_gain` 0.7, `mic_gain` 1.3.
+const VOLUMES: &str = "master_gain = 0.8\n[mic]\nsound_gain = 0.7\nmic_gain = 1.3\n";
+
+const CONTROLS: [VolumeControl; 3] = [
+    VolumeControl::Sounds,
+    VolumeControl::CallSounds,
+    VolumeControl::CallMic,
+];
+
+/// Runs one frame of `view` in a window of `size`.
+fn frame_sized(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    events: Vec<Event>,
+) {
+    ctx.run_ui(input_sized(size, events), |ui| view.ui(ui, host))
+        .drop_without_applying_deltas();
+}
+
+/// A view of `host`'s config, laid out by two frames.
+fn volume_view(host: &mut FakeHost) -> (egui::Context, WindowView<FakeSpawner>) {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut view = view(host);
+    frame(&ctx, &mut view, host, Vec::new());
+    frame(&ctx, &mut view, host, Vec::new());
+    (ctx, view)
+}
+
+/// The slider of `control` the last frame drew.
+fn slider(view: &WindowView<FakeSpawner>, control: VolumeControl) -> SliderRecord {
+    *view
+        .last_sliders
+        .iter()
+        .find(|record| record.control == control)
+        .expect("the slider was drawn")
+}
+
+/// Where the handle of a slider drawn in `rect` sits at `position`:
+/// egui insets the handle's range by its radius (the rect's height
+/// / 2.5), times the aspect ratio of a rectangular handle.
+fn handle_at(rect: egui::Rect, position: f32) -> egui::Pos2 {
+    let radius = rect.height() / 2.5;
+    let inset = match egui::Style::default().visuals.handle_shape {
+        egui::style::HandleShape::Circle => radius,
+        egui::style::HandleShape::Rect { aspect_ratio } => radius * aspect_ratio,
+    };
+    let (left, right) = (rect.left() + inset, rect.right() - inset);
+    egui::pos2(
+        left + (right - left) * position / SLIDER_MAX,
+        rect.center().y,
+    )
+}
+
+fn pointer(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Drags `control`'s handle from its committed position to `to`
+/// through two moves, then releases it; returns the edits made before
+/// the release.
+fn drag_slider(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    control: VolumeControl,
+    to: f32,
+) -> Vec<ConfigEdit> {
+    let rect = slider(view, control).rect;
+    let from = handle_at(rect, view.model.volume(control).position);
+    let middle = handle_at(rect, (view.model.volume(control).position + to) / 2.0);
+    let end = handle_at(rect, to);
+    frame(
+        ctx,
+        view,
+        host,
+        vec![Event::PointerMoved(from), pointer(from, true)],
+    );
+    frame(ctx, view, host, vec![Event::PointerMoved(middle)]);
+    frame(ctx, view, host, vec![Event::PointerMoved(end)]);
+    let during = host.edits.clone();
+    frame(ctx, view, host, vec![pointer(end, false)]);
+    frame(ctx, view, host, Vec::new());
+    during
+}
+
+/// Presses and releases `control`'s handle without moving.
+fn press_handle(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    control: VolumeControl,
+) {
+    let rect = slider(view, control).rect;
+    let at = handle_at(rect, view.model.volume(control).position);
+    frame(
+        ctx,
+        view,
+        host,
+        vec![Event::PointerMoved(at), pointer(at, true)],
+    );
+    frame(ctx, view, host, vec![pointer(at, false)]);
+    frame(ctx, view, host, Vec::new());
+}
+
+/// Gives `control`'s slider the keyboard focus, drawing one frame.
+fn focus_slider(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    control: VolumeControl,
+) {
+    let id = slider(view, control).id;
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    frame(ctx, view, host, Vec::new());
+    assert!(
+        ctx.memory(|memory| memory.has_focus(id)),
+        "{control:?} has the focus"
+    );
+}
+
+#[test]
+fn the_panel_shows_the_three_committed_volumes() {
+    let mut host = FakeHost::of(VOLUMES);
+    let (_ctx, view) = volume_view(&mut host);
+    let readouts: Vec<_> = view
+        .last_readouts
+        .iter()
+        .map(|(control, text, _)| (*control, text.as_str()))
+        .collect();
+    assert_eq!(
+        readouts,
+        [
+            (VolumeControl::Sounds, "80%"),
+            (VolumeControl::CallSounds, "70%"),
+            (VolumeControl::CallMic, "130%"),
+        ]
+    );
+    let order: Vec<_> = view
+        .last_sliders
+        .iter()
+        .map(|record| record.control)
+        .collect();
+    assert_eq!(order, CONTROLS);
+    assert!(view.last_sliders.iter().all(|record| record.enabled));
+}
+
+#[test]
+fn each_slider_makes_exactly_its_edit_on_release() {
+    for (control, edit) in [
+        (VolumeControl::Sounds, ConfigEdit::SetMasterGain(1.5)),
+        (VolumeControl::CallSounds, ConfigEdit::SetMicSoundGain(1.5)),
+        (VolumeControl::CallMic, ConfigEdit::SetMicInputGain(1.5)),
+    ] {
+        let mut host = FakeHost::of(VOLUMES);
+        let (ctx, mut view) = volume_view(&mut host);
+        let during = drag_slider(&ctx, &mut view, &mut host, control, 1.5);
+        assert!(during.is_empty(), "{control:?}: {during:?}");
+        assert_eq!(host.edits, [edit], "{control:?}");
+        assert_eq!(view.volume_draft, None, "{control:?}");
+    }
+}
+
+#[test]
+fn the_readout_follows_the_draft_while_dragging() {
+    let mut host = FakeHost::of(VOLUMES);
+    let (ctx, mut view) = volume_view(&mut host);
+    let rect = slider(&view, VolumeControl::CallMic).rect;
+    let from = handle_at(rect, 1.3);
+    let to = handle_at(rect, 0.5);
+    frame(
+        &ctx,
+        &mut view,
+        &mut host,
+        vec![Event::PointerMoved(from), pointer(from, true)],
+    );
+    frame(&ctx, &mut view, &mut host, vec![Event::PointerMoved(to)]);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    let readout = view
+        .last_readouts
+        .iter()
+        .find(|(control, ..)| *control == VolumeControl::CallMic)
+        .map(|(_, text, _)| text.clone());
+    assert_eq!(readout.as_deref(), Some("50%"));
+    assert!(host.edits.is_empty());
+}
+
+#[test]
+fn an_arrow_key_on_a_focused_slider_makes_one_edit() {
+    let mut host = FakeHost::of(VOLUMES);
+    let (ctx, mut view) = volume_view(&mut host);
+    focus_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds);
+    assert!(host.edits.is_empty());
+    frame(
+        &ctx,
+        &mut view,
+        &mut host,
+        vec![key(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(host.edits, [ConfigEdit::SetMasterGain(0.79)]);
+}
+
+#[test]
+fn a_press_and_release_without_movement_makes_no_edit() {
+    let mut host = FakeHost::of(VOLUMES);
+    let (ctx, mut view) = volume_view(&mut host);
+    for control in CONTROLS {
+        press_handle(&ctx, &mut view, &mut host, control);
+    }
+    assert!(host.edits.is_empty(), "{:?}", host.edits);
+}
+
+#[test]
+fn the_readout_shows_the_committed_volume_after_a_release() {
+    let mut host = FakeHost::of(VOLUMES);
+    let (ctx, mut view) = volume_view(&mut host);
+    let saved = VOLUMES.replace("master_gain = 0.8", "master_gain = 1.5");
+    host.next_edit = Some(Ok((saved, ListChange::Metadata)));
+    drag_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds, 1.5);
+    assert_eq!(host.edits, [ConfigEdit::SetMasterGain(1.5)]);
+    assert_eq!(view.volume_draft, None);
+    assert_eq!(view.model.volume(VolumeControl::Sounds).gain, 1.5);
+    assert_eq!(view.last_readouts[0].1, "150%");
+    // A later frame without input makes no second edit.
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(host.edits.len(), 1);
+}
+
+/// Gains off the slider's 0.01 grid, half-percent ones included.
+const OFF_GRID: &str = "master_gain = 0.105\n[mic]\nsound_gain = 0.333\nmic_gain = 1.335\n";
+
+#[test]
+fn gains_off_the_slider_grid_are_never_saved_without_input() {
+    let mut host = FakeHost::of(OFF_GRID);
+    let (ctx, mut view) = volume_view(&mut host);
+    for _ in 0..3 {
+        frame(&ctx, &mut view, &mut host, Vec::new());
+    }
+    assert!(host.edits.is_empty(), "{:?}", host.edits);
+    assert_eq!(view.volume_draft, None);
+    // Focus and a press at the handle save nothing either.
+    for control in CONTROLS {
+        focus_slider(&ctx, &mut view, &mut host, control);
+        press_handle(&ctx, &mut view, &mut host, control);
+    }
+    assert!(host.edits.is_empty(), "{:?}", host.edits);
+}
+
+#[test]
+fn a_drag_keeps_its_draft_beside_gains_off_the_grid() {
+    let mut host = FakeHost::of(OFF_GRID);
+    let (ctx, mut view) = volume_view(&mut host);
+    let rect = slider(&view, VolumeControl::Sounds).rect;
+    let from = handle_at(rect, 0.105);
+    let to = handle_at(rect, 1.5);
+    frame(
+        &ctx,
+        &mut view,
+        &mut host,
+        vec![Event::PointerMoved(from), pointer(from, true)],
+    );
+    frame(&ctx, &mut view, &mut host, vec![Event::PointerMoved(to)]);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(view.last_readouts[0].1, "150%");
+    assert!(host.edits.is_empty(), "{:?}", host.edits);
+    frame(&ctx, &mut view, &mut host, vec![pointer(to, false)]);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(host.edits, [ConfigEdit::SetMasterGain(1.5)]);
+}
+
+#[test]
+fn every_slider_is_disabled_while_the_config_is_broken() {
+    let mut host = FakeHost::of(VOLUMES);
+    let (ctx, mut view) = volume_view(&mut host);
+    host.next_reload = Some(Err("bad toml".to_owned()));
+    view.carry_out(Intent::Reload, &mut host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(view.last_sliders.len(), 3);
+    assert!(view.last_sliders.iter().all(|record| !record.enabled));
+    // A drag changes nothing.
+    drag_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds, 1.5);
+    assert!(host.edits.is_empty(), "{:?}", host.edits);
+}
+
+#[test]
+fn a_master_gain_above_the_slider_survives_focus_presses_and_other_edits() {
+    let text = VOLUMES.replace("master_gain = 0.8", "master_gain = 3.5");
+    let mut host = FakeHost::of(&text);
+    let (ctx, mut view) = volume_view(&mut host);
+    assert_eq!(view.last_readouts[0].1, "350%");
+    focus_slider(&ctx, &mut view, &mut host, VolumeControl::Sounds);
+    press_handle(&ctx, &mut view, &mut host, VolumeControl::Sounds);
+    drag_slider(&ctx, &mut view, &mut host, VolumeControl::CallSounds, 1.5);
+    assert_eq!(host.edits, [ConfigEdit::SetMicSoundGain(1.5)]);
+    assert_eq!(view.last_readouts[0].1, "350%");
+}
+
+#[test]
+fn the_call_sliders_save_with_the_mic_off_and_the_device_absent() {
+    for presence in [Presence::Present, Presence::Absent] {
+        let mut host = FakeHost::of(VOLUMES);
+        host.presence = presence;
+        let (ctx, mut view) = volume_view(&mut host);
+        assert!(!view.model.mic_enabled());
+        let box_enabled = view.last_mic_box.map(|(_, enabled)| enabled);
+        assert_eq!(box_enabled, Some(presence == Presence::Present));
+        assert!(view.last_sliders.iter().all(|record| record.enabled));
+        drag_slider(&ctx, &mut view, &mut host, VolumeControl::CallSounds, 1.0);
+        drag_slider(&ctx, &mut view, &mut host, VolumeControl::CallMic, 0.5);
+        assert_eq!(
+            host.edits,
+            [
+                ConfigEdit::SetMicSoundGain(1.0),
+                ConfigEdit::SetMicInputGain(0.5),
+            ],
+            "{presence:?}"
+        );
+    }
+}
+
+#[test]
+fn the_volume_texts_fit_their_cells() {
+    let mut host = FakeHost::of(VOLUMES);
+    let (ctx, _view) = volume_view(&mut host);
+    let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
+    let width = measure(&ctx, &font);
+    for control in CONTROLS {
+        let (label, _) = volume_texts(control);
+        assert!(
+            width(label) <= VOLUME_LABEL_WIDTH,
+            "{label} is {} wide",
+            width(label)
+        );
+    }
+    assert!(width("400%") <= PERCENT_WIDTH, "400% is {}", width("400%"));
+}
+
+/// The volume panel at the minimum size, without and with the
+/// missing-device block and the post-install note: the sliders stay in
+/// the window, clear of the header, the block and the note, and a
+/// scroll over the list does not move them.
+#[test]
+fn the_sliders_stay_in_place_at_the_minimum_size() {
+    for with_block in [false, true] {
+        let mut host = FakeHost::of(VOLUMES);
+        if with_block {
+            host.presence = Presence::Absent;
+            host.note = Some(PostInstallNote::default());
+        }
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut view = view(&host);
+        for _ in 0..2 {
+            frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        }
+        let window =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(MIN_SIZE.width, MIN_SIZE.height));
+        let header = view.last_header.expect("the header was drawn");
+        let others: Vec<egui::Rect> = [Some(header), view.last_block_rect, view.last_note_rect]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(others.len(), if with_block { 3 } else { 1 });
+        assert_eq!(view.last_sliders.len(), 3);
+        for record in &view.last_sliders {
+            assert!(
+                window.contains_rect(record.rect),
+                "{:?} at {:?}, block {with_block}",
+                record.control,
+                record.rect
+            );
+            for other in &others {
+                assert!(
+                    !record.rect.intersects(*other),
+                    "{:?} at {:?} meets {other:?}, block {with_block}",
+                    record.control,
+                    record.rect
+                );
+            }
+        }
+        // No horizontal overflow: every readout ends inside the margin.
+        for (control, _, rect) in &view.last_readouts {
+            assert!(
+                rect.right() <= MIN_SIZE.width - MARGIN + 0.5,
+                "{control:?} readout at {rect:?}, block {with_block}"
+            );
+        }
+
+        let before: Vec<egui::Rect> = view.last_sliders.iter().map(|record| record.rect).collect();
+        assert_eq!(view.last_list_offset, 0.0);
+        let over_list = egui::pos2(MIN_SIZE.width / 2.0, MIN_SIZE.height - 30.0);
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -200.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_sized(
+            &ctx,
+            &mut view,
+            &mut host,
+            MIN_SIZE,
+            vec![Event::PointerMoved(over_list), wheel],
+        );
+        for _ in 0..3 {
+            frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        }
+        // The list did scroll, and the sliders stayed.
+        assert!(
+            view.last_list_offset > 0.0,
+            "the list scrolled, block {with_block}"
+        );
+        let after: Vec<egui::Rect> = view.last_sliders.iter().map(|record| record.rect).collect();
+        assert_eq!(before, after, "block {with_block}");
+    }
+}
+
+/// At the minimum size the block and the note do not fit under the
+/// volume panel: they scroll in their own area, so the list keeps its
+/// room and the install button and the note's Dismiss can each be
+/// scrolled fully into view.
+#[test]
+fn the_block_and_the_note_stay_reachable_at_the_minimum_size() {
+    let mut host = FakeHost::of(VOLUMES);
+    host.presence = Presence::Absent;
+    host.note = Some(PostInstallNote::default());
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut view = view(&host);
+    for _ in 0..2 {
+        frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    }
+    let window =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(MIN_SIZE.width, MIN_SIZE.height));
+    let notices = view.last_notices_rect.expect("the notices were drawn");
+    assert!(window.contains_rect(notices), "notices at {notices:?}");
+    let list = view.last_list_rect.expect("the list was drawn");
+    assert!(
+        list.height() >= 2.0 * ROW_HEIGHT && window.contains_rect(list),
+        "list at {list:?}"
+    );
+    assert!(!notices.intersects(list.shrink(1.0)));
+
+    let (mut button_seen, mut dismiss_seen) = (false, false);
+    let inside = egui::pos2(notices.center().x, notices.center().y);
+    for _ in 0..20 {
+        let (button, _) = view.last_install_button.expect("the button was drawn");
+        let (_, dismiss) = view.last_note.clone().expect("the note was drawn");
+        button_seen |= notices.contains_rect(button);
+        dismiss_seen |= notices.contains_rect(dismiss);
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -20.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_sized(
+            &ctx,
+            &mut view,
+            &mut host,
+            MIN_SIZE,
+            vec![Event::PointerMoved(inside), wheel],
+        );
+        for _ in 0..2 {
+            frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        }
+    }
+    assert!(button_seen, "the install button came into view");
+    assert!(dismiss_seen, "the note's Dismiss came into view");
+}
+
+#[test]
+fn the_settings_page_has_no_volume_slider() {
+    let mut host = FakeHost::of(VOLUMES);
+    let (ctx, mut view) = volume_view(&mut host);
+    view.carry_out(Intent::SwitchPage, &mut host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert!(view.last_sliders.is_empty());
+    assert!(view.last_readouts.is_empty());
+}
+
+#[test]
+fn the_open_report_requests_one_probe_per_tick() {
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    let now = Instant::now();
+    view.tick(&mut host, now);
+    assert!(host.probes.is_empty());
+    view.carry_out(Intent::ToggleReport, &mut host);
+    view.tick(&mut host, now);
+    view.tick(&mut host, now);
+    assert_eq!(host.probes, vec![0]);
+    assert_eq!(view.next_due(now), None);
+}
+
+#[test]
+fn block_on_waits_for_a_wake_from_another_thread() {
+    struct Flag {
+        set: Arc<AtomicBool>,
+        started: bool,
+    }
+
+    impl Future for Flag {
+        type Output = &'static str;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<Self::Output> {
+            if self.set.load(Ordering::SeqCst) {
+                return Poll::Ready("done");
+            }
+            if !self.started {
+                self.started = true;
+                let set = Arc::clone(&self.set);
+                let waker = cx.waker().clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(20));
+                    set.store(true, Ordering::SeqCst);
+                    waker.wake();
+                });
+            }
+            Poll::Pending
+        }
+    }
+
+    let future = Flag {
+        set: Arc::new(AtomicBool::new(false)),
+        started: false,
+    };
+    let (sender, received) = mpsc::channel();
+    spawn_blocking_on(future, move |output| sender.send(output).unwrap()).unwrap();
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "done"
+    );
+    assert_eq!(block_on(async { 7 }), 7);
+}
+
+/// Every indicator the chip can show: each live status with the mic on,
+/// and the mic off.
+fn every_indicator() -> Vec<Indicator> {
+    let active = |capture| MicStatus::Active {
+        device: "Cable".to_string(),
+        capture,
+    };
+    let mut statuses = vec![
+        MicStatus::Off,
+        MicStatus::Starting,
+        MicStatus::NotFound("Cable".to_string()),
+        MicStatus::Failed("boom".to_string()),
+        active(CaptureStatus::Running("Built-in".to_string())),
+        active(CaptureStatus::Starting),
+        active(CaptureStatus::Disabled),
+    ];
+    for kind in [
+        BuildErrorKind::NoDevice,
+        BuildErrorKind::DeviceNotFound,
+        BuildErrorKind::FeedbackExcluded,
+        BuildErrorKind::UnsupportedFormat,
+        BuildErrorKind::Backend,
+    ] {
+        statuses.push(active(CaptureStatus::Unavailable {
+            kind,
+            error: "boom".to_string(),
+        }));
+    }
+    let mut indicators: Vec<Indicator> = statuses
+        .iter()
+        .map(|status| mic_indicator(true, status))
+        .collect();
+    indicators.push(mic_indicator(false, &MicStatus::Off));
+    indicators
+}
+
+#[test]
+fn every_indicator_state_has_a_chip_text_without_a_glyph_dot() {
+    let indicators = every_indicator();
+    for state in [
+        IndicatorState::Off,
+        IndicatorState::Starting,
+        IndicatorState::On,
+        IndicatorState::Problem,
+    ] {
+        assert!(
+            indicators.iter().any(|indicator| indicator.state == state),
+            "no indicator in {state:?}"
+        );
+    }
+    for indicator in &indicators {
+        let text = chip_text(indicator);
+        assert_eq!(text, indicator.text);
+        assert!(!text.contains('●'), "{text:?} draws the dot as a glyph");
+    }
+}
+
+/// Every hotkey label the window can show, in both styles: each key
+/// `key_label` names specially (and a few plain ones) under every
+/// modifier.
+fn every_hotkey_label() -> Vec<String> {
+    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+    let codes = [
+        Code::Digit1,
+        Code::KeyA,
+        Code::F1,
+        Code::F12,
+        Code::Numpad0,
+        Code::Insert,
+        Code::Minus,
+        Code::Equal,
+        Code::BracketLeft,
+        Code::BracketRight,
+        Code::Backslash,
+        Code::Semicolon,
+        Code::Quote,
+        Code::Backquote,
+        Code::Comma,
+        Code::Period,
+        Code::Slash,
+        Code::Space,
+        Code::ArrowUp,
+        Code::ArrowDown,
+        Code::ArrowLeft,
+        Code::ArrowRight,
+        Code::Enter,
+        Code::Tab,
+        Code::Backspace,
+        Code::Delete,
+        Code::Escape,
+        Code::Home,
+        Code::End,
+        Code::PageUp,
+        Code::PageDown,
+    ];
+    let mods = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT | Modifiers::META;
+    let styles = [
+        HotkeyStyle::Symbols,
+        HotkeyStyle::Text { meta: "Win" },
+        HotkeyStyle::Text { meta: "Super" },
+    ];
+    let mut labels = Vec::new();
+    for style in styles {
+        for code in codes {
+            labels.push(hotkey_label_of(HotKey::new(Some(mods), code), style));
+        }
+        labels.push(hotkey_label("CmdOrCtrl+Shift+1", style));
+    }
+    labels
+}
+
+/// Every fixed string the window renders, with the font family it is
+/// rendered in. Add each new fixed text here.
+fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
+    let proportional = [
+        TITLE,
+        MIC_BOX_LABEL,
+        MIC_BOX_TOOLTIP,
+        MIC_ON_REFUSAL,
+        CHIP_TOOLTIP,
+        SETTINGS_TOOLTIP,
+        SETTINGS,
+        CHECKING,
+        WAYLAND_NOTICE,
+        BROKEN_TEXT,
+        RELOAD,
+        DISMISS_MARK,
+        DISMISS,
+        ADD_SOUND,
+        ADD_SOUND_TOOLTIP,
+        PLAY,
+        STOP,
+        PLAY_TOOLTIP,
+        REMOVE_MARK,
+        REMOVE_TOOLTIP,
+        REFUSED_TEXT,
+        MINIMIZE_LABEL,
+        MINIMIZE_TOOLTIP,
+        STOP_ALL_LABEL,
+        SOUNDS_LABEL,
+        SOUNDS_TOOLTIP,
+        CALL_SOUNDS_LABEL,
+        CALL_SOUNDS_TOOLTIP,
+        CALL_MIC_LABEL,
+        CALL_MIC_TOOLTIP,
+        "350%",
+        HOTKEY_TOOLTIP,
+        WAITING,
+        PRESS_A_KEY,
+        NO_HOTKEY,
+        INSTALL_BUTTON,
+        DOWNLOAD_LINK_TEXT,
+        NOTE_TEXT,
+        device_block::RESTART_NEEDED,
+        device_block::SETUP_SLOW,
+        device_block::ALREADY_RUNNING,
+        DRIVER_INSTALL_BUTTON,
+        DRIVER_NOTE_TEXT,
+        MIC_ACCESS_DENIED_NOTE,
+        device_block::DRIVER_TEXT,
+        device_block::DRIVER_APPROVAL,
+        device_block::DRIVER_ENABLES,
+        device_block::AUTHORIZING,
+        device_block::CONFIRMING_RESTART,
+        device_block::DETECTING_DRIVER,
+        device_block::RESTART_FAILED_TEXT,
+        device_block::REPLACEMENT_UNCONFIRMED_TEXT,
+        device_block::DEVICE_NOT_DETECTED_TEXT,
+        device_block::DENIED_TEXT,
+        device_block::NOTHING_IN_PLACE_TEXT,
+        device_block::DRIVER_NO_PRIVILEGES_TEXT,
+    ];
+    let mut strings: Vec<(String, FontFamily)> = proportional
+        .iter()
+        .map(|text| (text.to_string(), FontFamily::Proportional))
+        .collect();
+    for indicator in every_indicator() {
+        strings.push((chip_text(&indicator).to_owned(), FontFamily::Proportional));
+    }
+    for label in every_hotkey_label() {
+        strings.push((label, FontFamily::Proportional));
+    }
+    for state in every_install_state() {
+        for line in device_block::install_lines(&InstallView {
+            state,
+            running: false,
+        })
+        .lines
+        {
+            strings.push((line.text, FontFamily::Proportional));
+        }
+    }
+    strings.push((
+        device_block::enable_failed_text("the config is read-only"),
+        FontFamily::Proportional,
+    ));
+    for block in every_block() {
+        for line in block.lines() {
+            match line {
+                Line::Text(text) => strings.push((text.clone(), FontFamily::Proportional)),
+                Line::TextWithLink { text, link, url } => {
+                    for text in [text, link, url] {
+                        strings.push((text.to_string(), FontFamily::Proportional));
+                    }
+                }
+            }
+        }
+    }
+    strings
+}
+
+/// Every state of the install flow (a failure with a sample reason).
+fn every_install_state() -> Vec<InstallState> {
+    vec![
+        InstallState::Offer {
+            note: OfferNote::None,
+        },
+        InstallState::Offer {
+            note: OfferNote::Failed("VB-CABLE setup exited with code 1".to_owned()),
+        },
+        InstallState::Offer {
+            note: OfferNote::Exited(1),
+        },
+        InstallState::Offer {
+            note: OfferNote::AlreadyRunning,
+        },
+        InstallState::Preparing,
+        InstallState::AwaitingApproval,
+        InstallState::Installing {
+            slow_at: Instant::now(),
+        },
+        InstallState::SetupSlow,
+        InstallState::WaitingForDevice {
+            until: Instant::now(),
+        },
+        InstallState::Exited {
+            code: 1,
+            until: Instant::now(),
+        },
+        InstallState::Installed { enable: None },
+        InstallState::RestartNeeded,
+        InstallState::Offer {
+            note: OfferNote::Denied,
+        },
+        InstallState::Offer {
+            note: OfferNote::Unknown("osascript exited with 1".to_owned()),
+        },
+        InstallState::Offer {
+            note: OfferNote::NotCommitted("signature".to_owned()),
+        },
+        InstallState::Offer {
+            note: OfferNote::NoPrivileges,
+        },
+        InstallState::Offer {
+            note: OfferNote::NothingInPlace,
+        },
+        InstallState::Authorizing,
+        InstallState::ConfirmingRestart {
+            until: Instant::now(),
+        },
+        InstallState::DetectingDriver {
+            until: Instant::now(),
+        },
+        InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+        InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+        InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
+    ]
+}
+
+/// Every variant of the missing-device block, with this platform's hint.
+fn every_block() -> Vec<BlockView> {
+    let default = config::MicConfig::default().target();
+    let explicit = crate::config::DeviceTarget {
+        explicit: true,
+        ..default.clone()
+    };
+    let mut blocks = Vec::new();
+    for (target, setup, offer) in [
+        (&explicit, DeviceSetup::VbCable, Offer::Button),
+        (&default, platform::virtual_device_setup(), Offer::Link),
+        (&default, DeviceSetup::VbCable, Offer::Button),
+        (&default, DeviceSetup::VbCable, Offer::Link),
+        (&default, DRIVER_PLATFORM.setup, Offer::Button),
+        (&default, DRIVER_PLATFORM.setup, Offer::Link),
+    ] {
+        blocks.extend(device_block::block(
+            target,
+            Presence::Absent,
+            setup,
+            offer,
+            InstallActivity::Idle,
+        ));
+    }
+    assert_eq!(blocks.len(), 6);
+    blocks
+}
+
+/// The default config with the device `presence`, on `platform`, two
+/// frames drawn (the first one lays the panels out).
+fn block_view(
+    text: &str,
+    presence: Presence,
+    platform: ViewPlatform,
+) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(text);
+    host.presence = presence;
+    let mut view = view_on(&host, platform);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    (ctx, view, host)
+}
+
+/// Clicks at `pos` in two frames (press, then release).
+fn click_at(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    pos: egui::Pos2,
+) {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(
+        ctx,
+        view,
+        host,
+        vec![Event::PointerMoved(pos), button(true)],
+    );
+    frame(ctx, view, host, vec![button(false)]);
+}
+
+#[test]
+fn no_block_while_the_device_is_present_or_unknown() {
+    for presence in [Presence::Present, Presence::Unknown] {
+        let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, presence, PLATFORM);
+        assert_eq!(view.last_block, None, "{presence:?}");
+        assert!(view.last_block_links.is_empty());
+        assert_eq!(view.last_install_button, None);
+    }
+}
+
+#[test]
+fn the_windows_block_with_the_button_is_drawn() {
+    let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, PLATFORM);
+    let block = view.last_block.clone().expect("the block was drawn");
+    assert_eq!(block.offer(), Some(Offer::Button));
+    assert_eq!(
+        view.last_install_button.map(|(_, enabled)| enabled),
+        Some(true)
+    );
+    // The vendor link in the text.
+    assert_eq!(view.last_block_links.len(), 1);
+    assert_eq!(view.last_block_links[0].0, VB_CABLE_URL);
+}
+
+#[test]
+fn the_windows_block_with_the_link_opens_the_vendor_page() {
+    let platform = ViewPlatform {
+        offer: Offer::Link,
+        ..PLATFORM
+    };
+    let (ctx, mut view, mut host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, platform);
+    assert_eq!(
+        view.last_block.as_ref().and_then(BlockView::offer),
+        Some(Offer::Link)
+    );
+    assert_eq!(view.last_install_button, None);
+    // The vendor link in the text, then the download link.
+    assert_eq!(view.last_block_links.len(), 2);
+    for index in 0..2 {
+        let (url, rect) = view.last_block_links[index];
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.urls.last().map(String::as_str), Some(url));
+    }
+    assert_eq!(host.urls, [VB_CABLE_URL, VB_CABLE_URL]);
+    assert!(host.edits.is_empty());
+}
+
+#[test]
+fn the_hint_block_is_drawn_without_an_offer() {
+    let platform = ViewPlatform {
+        setup: DeviceSetup::Hint("install the cable"),
+        offer: Offer::Link,
+        ..PLATFORM
+    };
+    let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, platform);
+    let block = view.last_block.clone().expect("the block was drawn");
+    assert_eq!(block.offer(), None);
+    assert_eq!(
+        block.lines().last(),
+        Some(&Line::Text("Install the cable.".to_string()))
+    );
+    assert!(view.last_block_links.is_empty());
+    assert_eq!(view.last_install_button, None);
+}
+
+#[test]
+fn an_explicit_pattern_draws_the_custom_block() {
+    let text = format!(
+        "{}\n[mic]\nvirtual_device = \"{}\"\n",
+        WITH_MINE,
+        config::MicConfig::default().virtual_device
+    );
+    let (_ctx, view, _host) = block_view(&text, Presence::Absent, PLATFORM);
+    let block = view.last_block.clone().expect("the block was drawn");
+    assert!(matches!(block, BlockView::Custom { .. }));
+    assert!(view.last_block_links.is_empty());
+    assert_eq!(view.last_install_button, None);
+}
+
+#[test]
+fn an_install_started_before_an_explicit_pattern_keeps_its_status() {
+    let text = format!("{WITH_MINE}\n[mic]\nvirtual_device = \"Speakers\"\n");
+    for presence in [Presence::Present, Presence::Unknown, Presence::Absent] {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(&text);
+        host.presence = presence;
+        host.install = InstallView {
+            state: InstallState::AwaitingApproval,
+            running: true,
+        };
+        let mut view = view_on(&host, PLATFORM);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let block = view.last_block.clone().expect("the block was drawn");
+        assert!(matches!(block, BlockView::Custom { .. }), "{presence:?}");
+        // The pattern is named as missing only while it is.
+        assert_eq!(
+            block.lines().is_empty(),
+            presence != Presence::Absent,
+            "{presence:?}"
+        );
+        assert_eq!(
+            view.last_install_lines,
+            [
+                device_block::AWAITING_APPROVAL,
+                device_block::DEVICE_SOFTWARE_NOTE
+            ],
+            "{presence:?}"
+        );
+        assert_eq!(view.last_install_button, None);
+    }
+}
+
+/// The default config's view with `install` and the device `presence`,
+/// two frames drawn.
+fn install_view(
+    install: InstallView,
+    presence: Presence,
+) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    host.presence = presence;
+    host.install = install;
+    let mut view = view(&host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    (ctx, view, host)
+}
+
+#[test]
+fn every_install_state_is_drawn_in_the_block() {
+    for state in every_install_state() {
+        if matches!(state, InstallState::Installed { .. }) {
+            continue;
+        }
+        let running = device_block::activity(&state) == InstallActivity::Running;
+        let install = InstallView {
+            state: state.clone(),
+            running,
+        };
+        // A running install shows the block even before the device's
+        // presence is known.
+        let presence = if running {
+            Presence::Unknown
+        } else {
+            Presence::Absent
+        };
+        let (_ctx, view, _host) = install_view(install.clone(), presence);
+        assert!(view.last_block.is_some(), "{state:?}");
+        let expected: Vec<String> = device_block::install_lines(&install)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect();
+        assert_eq!(view.last_install_lines, expected, "{state:?}");
+        assert_eq!(
+            view.last_install_button.map(|(_, enabled)| enabled),
+            Some(!running),
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
+fn the_install_button_starts_an_install() {
+    let (ctx, mut view, mut host) = install_view(InstallView::default(), Presence::Absent);
+    let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+    assert!(enabled);
+    click_at(&ctx, &mut view, &mut host, rect.center());
+    assert_eq!(host.installs, 1);
+    assert!(host.edits.is_empty());
+}
+
+#[test]
+fn the_install_button_is_disabled_while_an_attempt_runs() {
+    let install = InstallView {
+        state: InstallState::Installing {
+            slow_at: Instant::now(),
+        },
+        running: true,
+    };
+    let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
+    let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+    assert!(!enabled);
+    click_at(&ctx, &mut view, &mut host, rect.center());
+    assert_eq!(host.installs, 0);
+}
+
+/// Hiding runs the view's hide steps, which cancel nothing of the
+/// install (the shell owns it); the reopened window shows the state the
+/// install reached meanwhile, with the button still disabled.
+#[test]
+fn hiding_and_reopening_during_an_install_shows_its_state() {
+    let install = InstallView {
+        state: InstallState::Installing {
+            slow_at: Instant::now(),
+        },
+        running: true,
+    };
+    let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
+    assert!(view.last_block.is_some());
+
+    view.stop_audition();
+    assert!(!view.end_capture(CaptureEnd::Cancel));
+    view.drop_drafts();
+    view.forget_async_tags();
+    assert_eq!(host.installs, 0);
+    assert!(host.edits.is_empty());
+
+    // The install moved on while the window was hidden.
+    host.install = InstallView {
+        state: InstallState::WaitingForDevice {
+            until: Instant::now() + Duration::from_secs(30),
+        },
+        running: true,
+    };
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert!(view.last_block.is_some());
+    let expected: Vec<String> = device_block::install_lines(&host.install)
+        .lines
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    assert_eq!(view.last_install_lines, expected);
+    assert_eq!(
+        view.last_install_button.map(|(_, enabled)| enabled),
+        Some(false)
+    );
+    assert_eq!(host.installs, 0);
+}
+
+#[test]
+fn the_restart_text_shows_with_the_vendor_link() {
+    let install = InstallView {
+        state: InstallState::RestartNeeded,
+        running: false,
+    };
+    let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
+    // In the same frame: the restart text, the vendor link and an
+    // enabled button.
+    assert_eq!(view.last_install_lines, [device_block::RESTART_NEEDED]);
+    assert_eq!(view.last_block_links.len(), 1);
+    let (url, rect) = view.last_block_links[0];
+    assert_eq!(url, VB_CABLE_URL);
+    assert_eq!(
+        view.last_install_button.map(|(_, enabled)| enabled),
+        Some(true)
+    );
+    click_at(&ctx, &mut view, &mut host, rect.center());
+    assert_eq!(host.urls, [VB_CABLE_URL]);
+    assert_eq!(host.installs, 0);
+    assert!(host.edits.is_empty());
+}
+
+#[test]
+fn the_busy_text_is_drawn() {
+    let install = InstallView {
+        state: InstallState::Offer {
+            note: OfferNote::AlreadyRunning,
+        },
+        running: false,
+    };
+    let (_ctx, view, _host) = install_view(install, Presence::Absent);
+    assert!(view.last_block.is_some());
+    assert_eq!(view.last_install_lines, [device_block::ALREADY_RUNNING]);
+    assert_eq!(
+        view.last_install_button.map(|(_, enabled)| enabled),
+        Some(true)
+    );
+}
+
+/// The default config's view over a fresh fake-clock install flow that
+/// started an attempt for the default target, the device absent.
+fn flow_view() -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    host.presence = Presence::Absent;
+    let mut flow = InstallFlow::new();
+    assert!(
+        flow.start(config::MicConfig::default().target(), false)
+            .is_some()
+    );
+    host.flow = Some(flow);
+    let view = view(&host);
+    (ctx, view, host)
+}
+
+fn flow_of(host: &mut FakeHost) -> &mut InstallFlow {
+    host.flow.as_mut().expect("a flow")
+}
+
+/// Two frames, so the panels are laid out.
+fn redraw(ctx: &egui::Context, view: &mut WindowView<FakeSpawner>, host: &mut FakeHost) {
+    frame(ctx, view, host, Vec::new());
+    frame(ctx, view, host, Vec::new());
+}
+
+/// The window's hide steps, then a reopen (two frames).
+fn hide_and_reopen(ctx: &egui::Context, view: &mut WindowView<FakeSpawner>, host: &mut FakeHost) {
+    view.stop_audition();
+    assert!(!view.end_capture(CaptureEnd::Cancel));
+    view.drop_drafts();
+    view.forget_async_tags();
+    redraw(ctx, view, host);
+}
+
+fn button_enabled(view: &WindowView<FakeSpawner>) -> Option<bool> {
+    view.last_install_button.map(|(_, enabled)| enabled)
+}
+
+#[test]
+fn the_slow_setup_warning_shows_survives_a_hide_and_clears_on_the_exit() {
+    for code in [0, 2] {
+        let (ctx, mut view, mut host) = flow_view();
+        let t0 = Instant::now();
+        flow_of(&mut host).event(
+            InstallEvent {
+                attempt: 1,
+                step: Step::Installing,
+            },
+            t0,
+        );
+        let slow_at = t0 + SETUP_SLOW_AFTER;
+
+        assert!(!flow_of(&mut host).tick(slow_at - Duration::from_nanos(1)));
+        redraw(&ctx, &mut view, &mut host);
+        assert_eq!(view.last_install_lines, [device_block::INSTALLING]);
+        assert_eq!(button_enabled(&view), Some(false));
+
+        assert!(flow_of(&mut host).tick(slow_at));
+        redraw(&ctx, &mut view, &mut host);
+        assert_eq!(view.last_install_lines, [device_block::SETUP_SLOW]);
+        assert_eq!(button_enabled(&view), Some(false));
+
+        // Hiding cancels nothing; the reopened window still warns.
+        hide_and_reopen(&ctx, &mut view, &mut host);
+        assert_eq!(view.last_install_lines, [device_block::SETUP_SLOW]);
+        assert_eq!(button_enabled(&view), Some(false));
+        assert_eq!(host.installs, 0);
+
+        // The setup's exit replaces the warning.
+        let exited = slow_at + Duration::from_secs(60);
+        flow_of(&mut host).event(
+            InstallEvent {
+                attempt: 1,
+                step: Step::Exited(code),
+            },
+            exited,
+        );
+        redraw(&ctx, &mut view, &mut host);
+        let expected: Vec<String> = device_block::install_lines(&flow_of(&mut host).view())
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect();
+        assert!(!expected.is_empty(), "{code}");
+        assert_eq!(view.last_install_lines, expected, "{code}");
+        assert!(
+            !view
+                .last_install_lines
+                .iter()
+                .any(|line| line == device_block::SETUP_SLOW),
+            "{code}"
+        );
+        if code == 0 {
+            assert_eq!(view.last_install_lines, [device_block::FINISHING]);
+        } else {
+            assert_eq!(
+                view.last_install_lines,
+                ["The installation failed: VB-CABLE setup exited with code 2"]
+            );
+        }
+    }
+}
+
+#[test]
+fn hiding_and_reopening_while_preparing_keeps_the_attempt() {
+    let (ctx, mut view, mut host) = flow_view();
+    redraw(&ctx, &mut view, &mut host);
+    assert_eq!(view.last_install_lines, [device_block::PREPARING]);
+    assert_eq!(button_enabled(&view), Some(false));
+
+    hide_and_reopen(&ctx, &mut view, &mut host);
+    assert_eq!(view.last_install_lines, [device_block::PREPARING]);
+    assert_eq!(button_enabled(&view), Some(false));
+    assert!(flow_of(&mut host).attempt_running());
+    assert_eq!(host.installs, 0);
+
+    // The same attempt goes on.
+    flow_of(&mut host).event(
+        InstallEvent {
+            attempt: 1,
+            step: Step::AwaitingApproval,
+        },
+        Instant::now(),
+    );
+    redraw(&ctx, &mut view, &mut host);
+    assert_eq!(
+        view.last_install_lines,
+        [
+            device_block::AWAITING_APPROVAL,
+            device_block::DEVICE_SOFTWARE_NOTE
+        ]
+    );
+}
+
+#[test]
+fn the_note_is_dismissed_and_gone_in_the_next_frame() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    host.note = Some(PostInstallNote::default());
+    let mut view = view(&host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    // The device is there: no block, only the note.
+    assert_eq!(view.last_block, None);
+    let (lines, rect) = view.last_note.clone().expect("the note was drawn");
+    assert_eq!(lines, [NOTE_TEXT]);
+    click_at(&ctx, &mut view, &mut host, rect.center());
+    assert_eq!(host.dismissals, 1);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(view.last_note, None);
+}
+
+#[test]
+fn a_failed_enable_shows_under_the_note() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    host.install = InstallView {
+        state: InstallState::Installed {
+            enable: Some(Err("the config is read-only".to_owned())),
+        },
+        running: false,
+    };
+    host.note = Some(PostInstallNote {
+        enable_error: Some("the config is read-only".to_owned()),
+        ..Default::default()
+    });
+    let mut view = view(&host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    let (lines, _) = view.last_note.clone().expect("the note was drawn");
+    assert_eq!(
+        lines,
+        [
+            NOTE_TEXT.to_owned(),
+            device_block::enable_failed_text("the config is read-only"),
+        ]
+    );
+    // Apart from the install's own result: no block, no failure line.
+    assert_eq!(view.last_block, None);
+    assert!(view.last_install_lines.is_empty());
+    assert_eq!(view.message, None);
+}
+
+#[test]
+fn the_block_shows_above_the_settings_page_too() {
+    let (ctx, mut view, mut host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, PLATFORM);
+    view.carry_out(Intent::SwitchPage, &mut host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(view.page, Page::Settings);
+    assert!(view.last_block.is_some());
+}
+
+/// The default config's view on the driver platform with `install` and
+/// the device `presence`, two frames drawn.
+fn driver_view(
+    install: InstallView,
+    presence: Presence,
+) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    host.presence = presence;
+    host.install = install;
+    let mut view = view_on(&host, DRIVER_PLATFORM);
+    redraw(&ctx, &mut view, &mut host);
+    (ctx, view, host)
+}
+
+fn lines_of(install: &InstallView) -> Vec<String> {
+    device_block::install_lines(install)
+        .lines
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
+}
+
+#[test]
+fn the_driver_block_with_its_button_starts_an_install() {
+    let (ctx, mut view, mut host) = driver_view(InstallView::default(), Presence::Absent);
+    let block = view.last_block.clone().expect("the block was drawn");
+    assert_eq!(block.offer(), Some(Offer::Button));
+    assert!(
+        block
+            .lines()
+            .contains(&Line::Text(device_block::DRIVER_APPROVAL.to_owned()))
+    );
+    assert!(view.last_block_links.is_empty());
+    assert_eq!(view.last_install_button_text, Some(DRIVER_INSTALL_BUTTON));
+    let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+    assert!(enabled);
+    click_at(&ctx, &mut view, &mut host, rect.center());
+    assert_eq!(host.installs, 1);
+    assert!(host.edits.is_empty());
+    assert!(host.urls.is_empty());
+}
+
+#[test]
+fn the_driver_block_without_a_payload_shows_the_hint_and_no_button() {
+    let platform = ViewPlatform {
+        offer: Offer::Link,
+        ..DRIVER_PLATFORM
+    };
+    let (_ctx, view, _host) = block_view(config::DEFAULT_CONFIG, Presence::Absent, platform);
+    let block = view.last_block.clone().expect("the block was drawn");
+    assert_eq!(block.offer(), None);
+    assert_eq!(
+        block.lines().last(),
+        Some(&Line::Text(
+            "Install the Sound-Babound Mic driver.".to_string()
+        ))
+    );
+    assert!(view.last_block_links.is_empty());
+    assert_eq!(view.last_install_button, None);
+    assert_eq!(view.last_install_button_text, None);
+}
+
+#[test]
+fn no_driver_block_while_the_device_is_present_and_nothing_runs() {
+    for presence in [Presence::Present, Presence::Unknown] {
+        let (_ctx, view, _host) = driver_view(InstallView::default(), presence);
+        assert_eq!(view.last_block, None, "{presence:?}");
+        assert_eq!(view.last_install_button, None, "{presence:?}");
+        assert!(view.last_install_lines.is_empty(), "{presence:?}");
+    }
+}
+
+/// Every driver state and note is drawn with its lines; the button is
+/// disabled while an attempt runs.
+#[test]
+fn every_driver_state_is_drawn_in_the_block() {
+    let until = Instant::now();
+    let cases: [(InstallState, bool); 11] = [
+        (InstallState::Authorizing, true),
+        (InstallState::ConfirmingRestart { until }, true),
+        (InstallState::DetectingDriver { until }, true),
+        (
+            InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+            false,
+        ),
+        (
+            InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+            false,
+        ),
+        (
+            InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
+            false,
+        ),
+        (
+            InstallState::Offer {
+                note: OfferNote::Denied,
+            },
+            false,
+        ),
+        (
+            InstallState::Offer {
+                note: OfferNote::Unknown("osascript exited with 1".to_owned()),
+            },
+            false,
+        ),
+        (
+            InstallState::Offer {
+                note: OfferNote::NotCommitted("signature".to_owned()),
+            },
+            false,
+        ),
+        (
+            InstallState::Offer {
+                note: OfferNote::NoPrivileges,
+            },
+            false,
+        ),
+        (
+            InstallState::Offer {
+                note: OfferNote::NothingInPlace,
+            },
+            false,
+        ),
+    ];
+    for (state, running) in cases {
+        let install = InstallView {
+            state: state.clone(),
+            running,
+        };
+        let presence = if running {
+            Presence::Unknown
+        } else {
+            Presence::Absent
+        };
+        let (_ctx, view, _host) = driver_view(install.clone(), presence);
+        assert!(view.last_block.is_some(), "{state:?}");
+        let expected = lines_of(&install);
+        assert_eq!(expected.len(), 1, "{state:?}");
+        assert_eq!(view.last_install_lines, expected, "{state:?}");
+        assert_eq!(button_enabled(&view), Some(!running), "{state:?}");
+        assert_eq!(view.last_install_button_text, Some(DRIVER_INSTALL_BUTTON));
+    }
+}
+
+#[test]
+fn the_driver_failure_lines_are_drawn() {
+    for (note, text) in [
+        (
+            OfferNote::NoPrivileges,
+            device_block::DRIVER_NO_PRIVILEGES_TEXT.to_owned(),
+        ),
+        (OfferNote::Denied, device_block::DENIED_TEXT.to_owned()),
+        (
+            OfferNote::NotCommitted("copy".to_owned()),
+            device_block::driver_failed_text("copy"),
+        ),
+        (
+            OfferNote::Unknown("no result".to_owned()),
+            device_block::commit_unknown_text("no result"),
+        ),
+        (
+            OfferNote::NothingInPlace,
+            device_block::NOTHING_IN_PLACE_TEXT.to_owned(),
+        ),
+    ] {
+        let install = InstallView {
+            state: InstallState::Offer { note: note.clone() },
+            running: false,
+        };
+        let (ctx, mut view, mut host) = driver_view(install, Presence::Absent);
+        assert_eq!(view.last_install_lines, [text], "{note:?}");
+        // The button stays for another try.
+        let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+        assert!(enabled, "{note:?}");
+        click_at(&ctx, &mut view, &mut host, rect.center());
+        assert_eq!(host.installs, 1, "{note:?}");
+    }
+}
+
+#[test]
+fn an_unconfirmed_driver_install_disables_the_button_unless_the_device_is_absent() {
+    let install = InstallView {
+        state: InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+        running: false,
+    };
+    let (ctx, mut view, mut host) = driver_view(install.clone(), Presence::Unknown);
+    assert!(view.last_block.is_some());
+    let (rect, enabled) = view.last_install_button.expect("the button was drawn");
+    assert!(!enabled);
+    click_at(&ctx, &mut view, &mut host, rect.center());
+    assert_eq!(host.installs, 0);
+
+    let (_ctx, view, _host) = driver_view(install, Presence::Absent);
+    assert_eq!(button_enabled(&view), Some(true));
+}
+
+/// A fake-clock driver flow through one attempt, drawn at each step:
+/// authorizing, confirming the restart, detecting the device, then the
+/// note once it is there.
+#[test]
+fn the_driver_statuses_follow_the_flow() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    host.presence = Presence::Absent;
+    let mut flow = DriverFlow::new();
+    assert!(
+        flow.start(
+            config::MicConfig::default().target(),
+            false,
+            Presence::Absent,
+            true
+        )
+        .is_some()
+    );
+    host.driver_flow = Some(flow);
+    let mut view = view_on(&host, DRIVER_PLATFORM);
+    fn flow_of(host: &mut FakeHost) -> &mut DriverFlow {
+        host.driver_flow.as_mut().expect("a driver flow")
+    }
+
+    redraw(&ctx, &mut view, &mut host);
+    assert_eq!(view.last_install_lines, [device_block::AUTHORIZING]);
+    assert_eq!(button_enabled(&view), Some(false));
+
+    let t0 = Instant::now();
+    let step = |step| DriverEvent { attempt: 1, step };
+    flow_of(&mut host).event(
+        step(DriverStep::Committed {
+            pid: Some(88),
+            restart: RestartRequest::Requested,
+            cleanup: Cleanup::LeftOver,
+        }),
+        t0,
+    );
+    flow_of(&mut host).event(step(DriverStep::Finished), t0);
+    redraw(&ctx, &mut view, &mut host);
+    assert_eq!(view.last_install_lines, [device_block::CONFIRMING_RESTART]);
+    assert_eq!(button_enabled(&view), Some(false));
+
+    flow_of(&mut host).event(step(DriverStep::ServerReplaced), t0);
+    host.presence = Presence::Unknown;
+    redraw(&ctx, &mut view, &mut host);
+    assert!(view.last_block.is_some());
+    assert_eq!(view.last_install_lines, [device_block::DETECTING_DRIVER]);
+    assert_eq!(button_enabled(&view), Some(false));
+
+    flow_of(&mut host).presence(Presence::Present, t0 + Duration::from_secs(1));
+    host.presence = Presence::Present;
+    host.note = Some(PostInstallNote::default());
+    redraw(&ctx, &mut view, &mut host);
+    assert_eq!(view.last_block, None);
+    let (lines, _) = view.last_note.clone().expect("the note was drawn");
+    assert_eq!(lines, [DRIVER_NOTE_TEXT]);
+}
+
+#[test]
+fn the_driver_note_with_a_denied_microphone() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    host.note = Some(PostInstallNote {
+        capture_denied: true,
+        ..Default::default()
+    });
+    let mut view = view_on(&host, DRIVER_PLATFORM);
+    redraw(&ctx, &mut view, &mut host);
+    let (lines, _) = view.last_note.clone().expect("the note was drawn");
+    assert_eq!(lines, [DRIVER_NOTE_TEXT, MIC_ACCESS_DENIED_NOTE]);
+    assert_eq!(view.last_block, None);
+
+    // With a failed auto-enable too, each on its own line.
+    host.note = Some(PostInstallNote {
+        capture_denied: true,
+        enable_error: Some("the config is read-only".to_owned()),
+    });
+    redraw(&ctx, &mut view, &mut host);
+    let (lines, rect) = view.last_note.clone().expect("the note was drawn");
+    assert_eq!(
+        lines,
+        [
+            DRIVER_NOTE_TEXT.to_owned(),
+            MIC_ACCESS_DENIED_NOTE.to_owned(),
+            device_block::enable_failed_text("the config is read-only"),
+        ]
+    );
+
+    click_at(&ctx, &mut view, &mut host, rect.center());
+    assert_eq!(host.dismissals, 1);
+
+    // VB-CABLE's note never shows the driver's text.
+    host.note = Some(PostInstallNote {
+        capture_denied: true,
+        ..Default::default()
+    });
+    let mut windows = view_on(&host, PLATFORM);
+    redraw(&ctx, &mut windows, &mut host);
+    let (lines, _) = windows.last_note.clone().expect("the note was drawn");
+    assert_eq!(lines, [NOTE_TEXT, MIC_ACCESS_DENIED_NOTE]);
+}
+
+/// The fonts `setup_context` leaves installed (the ones the app ships,
+/// with no font provider, as the painter sets them) cover every
+/// character of every fixed UI string in the family it is rendered in.
+#[test]
+fn the_shipped_fonts_cover_every_fixed_ui_string() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    ctx.set_font_providers(Vec::new());
+    // The fonts exist only after the first pass.
+    ctx.run_ui(input(Vec::new()), |_| {})
+        .drop_without_applying_deltas();
+    let mut missing = Vec::new();
+    for (text, family) in fixed_ui_strings() {
+        let font = FontId::new(14.0, family.clone());
+        let uncovered: String = ctx.fonts_mut(|fonts| {
+            text.chars()
+                .filter(|c| !c.is_whitespace() && !fonts.has_glyph(&font, *c))
+                .collect()
+        });
+        if !uncovered.is_empty() {
+            missing.push(format!("{text:?} ({family:?}) lacks {uncovered:?}"));
+        }
+    }
+    assert!(missing.is_empty(), "uncovered:\n{}", missing.join("\n"));
+    // The test really checks: the old glyph dot is not covered.
+    let font = FontId::proportional(14.0);
+    assert!(!ctx.fonts_mut(|fonts| fonts.has_glyph(&font, '●')));
+}
+
+/// Every circle in `shape`, flattened.
+fn circles(shape: &egui::Shape, found: &mut Vec<egui::epaint::CircleShape>) {
+    match shape {
+        egui::Shape::Circle(circle) => found.push(*circle),
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                circles(shape, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The chip paints its dot as a filled circle in the indicator's color,
+/// at the chip's left, for every state.
+#[test]
+fn the_chip_paints_its_dot_as_a_circle_in_the_indicator_color() {
+    let cases = [
+        (false, MicStatus::Off, IndicatorState::Off),
+        (true, MicStatus::Starting, IndicatorState::Starting),
+        (
+            true,
+            MicStatus::Active {
+                device: "Cable".to_string(),
+                capture: CaptureStatus::Running("Built-in".to_string()),
+            },
+            IndicatorState::On,
+        ),
+        (
+            true,
+            MicStatus::NotFound("Cable".to_string()),
+            IndicatorState::Problem,
+        ),
+    ];
+    for (enabled, status, state) in cases {
+        let text = if enabled {
+            "[mic]\nenabled = true\n"
+        } else {
+            "[mic]\nenabled = false\n"
+        };
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(text);
+        host.status = status;
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let mut output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+
+        let chip = view.last_chip.expect("the chip was drawn");
+        let color = indicator_color(&ctx.global_style().visuals, state);
+        let mut found = Vec::new();
+        for clipped in &shapes {
+            circles(&clipped.shape, &mut found);
+        }
+        let dot = found
+            .iter()
+            .find(|circle| circle.fill == color && chip.contains(circle.center))
+            .unwrap_or_else(|| panic!("no {state:?} dot in the chip"));
+        assert!((dot.radius - CHIP_DOT_SIZE / 2.0).abs() < 0.01);
+        assert!(dot.center.x < chip.center().x, "the dot is at the left");
+    }
+}
+
+/// The chip is one clickable response that toggles the report panel,
+/// shown selected while it is open.
+#[test]
+fn clicking_the_chip_toggles_the_report() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    for open in [true, false] {
+        let pos = view.last_chip.expect("the chip was drawn").center();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![Event::PointerMoved(pos), button(true)],
+        );
+        frame(&ctx, &mut view, &mut host, vec![button(false)]);
+        assert_eq!(view.report.is_open(), open);
+    }
+    assert_eq!(host.probes.len(), 1, "opening asks for one probe");
+}
