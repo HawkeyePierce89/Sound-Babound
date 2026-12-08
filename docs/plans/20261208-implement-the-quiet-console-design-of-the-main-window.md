@@ -346,15 +346,15 @@ The overloaded 460x380 case was decided earlier, as follows.
 
 ### Task 12: Verify acceptance criteria
 
-- [ ] Walk through the ticket's acceptance list and confirm that each item has its test: the token table; the contrast pairs; the visuals per theme; the clear colour; the colour-literal scan; the headless state coverage; the view-driven intent order; the slider tests; the fonts; the 460x380 passes.
-- [ ] Run the full test suite: `cargo test --workspace`.
-- [ ] Run the linters:
+- [x] Walk through the ticket's acceptance list and confirm that each item has its test: the token table; the contrast pairs; the visuals per theme; the clear colour; the colour-literal scan; the headless state coverage; the view-driven intent order; the slider tests; the fonts; the 460x380 passes. (token table and contrast: `tokens::tests::the_table_holds_every_token_in_both_themes`, `the_design_pairs_reach_wcag_aa_in_both_themes`; visuals: `theme::tests::the_installed_visuals_are_the_tokens`; clear colour: `the_clear_colour_of_bg_is_its_components_over_255`, `the_painter_clears_with_the_bg_token`; literal scan: `no_colour_literal_outside_the_conversion`; states: the chip, report, slider, toolbar, row, hotkey field, name field, card, banner, note, message bar and settings view tests; intent order: `a_click_after_typing_a_name_saves_the_rename_first`; sliders: the slider drag, commit, no-op and above-range tests; fonts: `the_shipped_fonts_cover_every_fixed_ui_string` and the "400%" check; 460x380: `everything_fits_and_scrolls_at_the_overloaded_minimum_size`)
+- [x] Run the full test suite: `cargo test --workspace`.
+- [x] Run the linters:
   - `cargo fmt --all -- --check`;
   - `cargo clippy --workspace --all-targets`;
   - `cargo check --workspace --target x86_64-pc-windows-msvc`;
   - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`;
   - the driver's loom and no-panic checks from "Verification".
-- [ ] Confirm that every new pure module (`tokens.rs`, `style.rs`, the new `layout.rs` and `device_block.rs` functions) has 80 %+ test coverage.
+- [x] Confirm that every new pure module (`tokens.rs`, `style.rs`, the new `layout.rs` and `device_block.rs` functions) has 80 %+ test coverage. (measured with `-C instrument-coverage` and Xcode's llvm-cov over the window tests, non-test lines only: `tokens.rs` 100 %, `style.rs` 100 %, `layout.rs` 100 %, `device_block.rs` 100 %)
 
 ### Task 13: Update documentation
 
