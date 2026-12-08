@@ -31,8 +31,7 @@ use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
     Align, Atom, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel,
-    RichText, ScrollArea, Slider, SliderClamping, TextEdit, TextStyle, ThemePreference, Ui, Vec2,
-    Visuals,
+    RichText, ScrollArea, Slider, SliderClamping, TextEdit, TextStyle, Ui, Vec2,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -53,8 +52,8 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, ITEM_GAP, MARGIN, ROW_PITCH, SCROLL_GUTTER, VolumeColumns,
-    columns, elide_end, elide_middle, notices_cap, volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, MARGIN, ROW_PITCH, SCROLL_GUTTER, VolumeColumns, columns,
+    elide_end, elide_middle, notices_cap, volume_columns,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
@@ -62,6 +61,8 @@ use crate::window::model::{
 };
 use crate::window::report::{ReportPanel, ReportText};
 use crate::window::style::CHIP_TOOLTIP;
+use crate::window::tokens::{self, Token};
+use theme::Tips as _;
 
 /// The window's title, also its heading.
 pub const TITLE: &str = "Sound-Babound";
@@ -867,9 +868,9 @@ impl<S: AuditionSpawner> WindowView<S> {
             let box_enabled = self.model.editable() && toggle.allowed;
             let mut mic_box = ui
                 .add_enabled(box_enabled, Checkbox::new(&mut on, MIC_BOX_LABEL))
-                .on_hover_text(MIC_BOX_TOOLTIP);
+                .tip(MIC_BOX_TOOLTIP);
             if let Some(reason) = toggle.refusal {
-                mic_box = mic_box.on_disabled_hover_text(reason);
+                mic_box = mic_box.disabled_tip(reason);
             }
             #[cfg(test)]
             {
@@ -880,7 +881,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             {
                 intents.push(Intent::Edit(edit));
             }
-            let color = indicator_color(ui.visuals(), indicator.state);
+            let color = indicator_color(ui.ctx(), indicator.state);
             // The dot is a painted circle, not a glyph: no shipped font is
             // needed for it.
             let dot = Atom::paint(Vec2::splat(CHIP_DOT_SIZE), move |ui, args| {
@@ -890,7 +891,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             let text = RichText::new(chip_text(&indicator)).color(color);
             let chip = ui
                 .add(Button::selectable(self.report.is_open(), (dot, text)))
-                .on_hover_text(CHIP_TOOLTIP);
+                .tip(CHIP_TOOLTIP);
             #[cfg(test)]
             {
                 self.last_chip = Some(chip.rect);
@@ -901,7 +902,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .selectable_label(self.page == Page::Settings, SETTINGS)
-                    .on_hover_text(SETTINGS_TOOLTIP)
+                    .tip(SETTINGS_TOOLTIP)
                     .clicked()
                 {
                     intents.push(Intent::SwitchPage);
@@ -949,7 +950,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     let elided = elide_middle(&path, width.max(0.0), measure(ui.ctx(), &font));
                     let label = ui.weak(elided.text);
                     if let Some(full) = elided.tooltip {
-                        label.on_hover_text(full);
+                        label.tip(&full);
                     }
                     if ui.button(RELOAD).clicked() {
                         intents.push(Intent::Reload);
@@ -1001,7 +1002,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     // The link on its own line, so it never wraps.
                     Line::TextWithLink { text, link, url } => {
                         ui.label(*text);
-                        let response = ui.link(*link).on_hover_text(*url);
+                        let response = ui.link(*link).tip(url);
                         #[cfg(test)]
                         self.last_block_links.push((*url, response.rect));
                         if response.clicked() {
@@ -1038,7 +1039,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 }
                 Some(Offer::Link) => {
-                    let response = ui.link(DOWNLOAD_LINK_TEXT).on_hover_text(VB_CABLE_URL);
+                    let response = ui.link(DOWNLOAD_LINK_TEXT).tip(VB_CABLE_URL);
                     #[cfg(test)]
                     self.last_block_links.push((VB_CABLE_URL, response.rect));
                     if response.clicked() {
@@ -1113,11 +1114,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             return;
         };
         ui.horizontal(|ui| {
-            if ui
-                .small_button(DISMISS_MARK)
-                .on_hover_text(DISMISS)
-                .clicked()
-            {
+            if ui.small_button(DISMISS_MARK).tip(DISMISS).clicked() {
                 intents.push(Intent::DismissMessage);
             }
             ui.colored_label(ui.visuals().error_fg_color, message);
@@ -1143,7 +1140,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                         self.model.editable() && !self.picker_open,
                         Button::new(ADD_SOUND),
                     )
-                    .on_hover_text(ADD_SOUND_TOOLTIP)
+                    .tip(ADD_SOUND_TOOLTIP)
                     .clicked()
                 {
                     intents.push(Intent::AddSound);
@@ -1176,7 +1173,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     let elided = elide_end(&row.name, columns.name, measure(ui.ctx(), &font));
                     let response = ui.label(elided.text);
                     if let Some(full) = elided.tooltip {
-                        response.on_hover_text(full);
+                        response.tip(&full);
                     }
                 }
             });
@@ -1186,8 +1183,8 @@ impl<S: AuditionSpawner> WindowView<S> {
                     .min_size(Vec2::new(columns.play, 0.0));
                 let response = ui.add_enabled(row.playable.is_ok(), button);
                 let response = match &row.playable {
-                    Ok(()) => response.on_hover_text(PLAY_TOOLTIP),
-                    Err(reason) => response.on_disabled_hover_text(reason),
+                    Ok(()) => response.tip(PLAY_TOOLTIP),
+                    Err(reason) => response.disabled_tip(reason),
                 };
                 if response.clicked() {
                     intents.push(Intent::Audition(row.id));
@@ -1209,7 +1206,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 if row.removable
                     && ui
                         .add(Button::new(REMOVE_MARK).min_size(Vec2::new(columns.remove, 0.0)))
-                        .on_hover_text(REMOVE_TOOLTIP)
+                        .tip(REMOVE_TOOLTIP)
                         .clicked()
                 {
                     intents.push(Intent::Remove(row.id));
@@ -1233,7 +1230,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         let mut minimize = self.model.minimize_to_tray();
         if ui
             .add_enabled(editable, Checkbox::new(&mut minimize, MINIMIZE_LABEL))
-            .on_hover_text(MINIMIZE_TOOLTIP)
+            .tip(MINIMIZE_TOOLTIP)
             .changed()
             && let Some(edit) = self.model.set_minimize_to_tray(minimize)
         {
@@ -1273,7 +1270,11 @@ impl<S: AuditionSpawner> WindowView<S> {
             ui.spacing_mut().item_spacing.x = COLUMN_GAP;
             self.volume_row(ui, VolumeControl::Sounds, columns, false, intents);
             ui.separator();
-            ui.label(RichText::new(MIC_BOX_LABEL).small().weak());
+            ui.label(
+                RichText::new(MIC_BOX_LABEL)
+                    .size(tokens::CAPTION_SIZE)
+                    .weak(),
+            );
             let weak = !self.model.mic_enabled();
             for control in [VolumeControl::CallSounds, VolumeControl::CallMic] {
                 self.volume_row(ui, control, columns, weak, intents);
@@ -1308,7 +1309,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         let editable = self.model.editable();
         ui.horizontal(|ui| {
             cell(ui, columns.label, |ui| {
-                ui.label(styled(label)).on_hover_text(tooltip);
+                ui.label(styled(label)).tip(tooltip);
             });
             cell(ui, columns.slider, |ui| {
                 ui.spacing_mut().slider_width = columns.slider;
@@ -1320,7 +1321,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     .step_by(0.01)
                     .clamping(SliderClamping::Edits)
                     .show_value(false);
-                let response = ui.add_enabled(editable, slider).on_hover_text(tooltip);
+                let response = ui.add_enabled(editable, slider).tip(tooltip);
                 #[cfg(test)]
                 self.last_sliders.push(SliderRecord {
                     control,
@@ -1388,30 +1389,16 @@ impl<S: AuditionSpawner> WindowView<S> {
                 .selected(capturing)
                 .min_size(Vec2::new(width, 0.0)),
         )
-        .on_hover_text(HOTKEY_TOOLTIP)
+        .tip(HOTKEY_TOOLTIP)
         .clicked()
     }
 }
 
-/// Sets up the context's look: the system theme, and the spacing and type
-/// sizes the layout assumes. Call once per context.
+/// Sets up the context's look: the system theme, the visuals of both
+/// themes from the design tokens, and the spacing and type sizes the
+/// layout assumes. Call once per context.
 pub fn setup_context(ctx: &egui::Context) {
-    ctx.set_theme(ThemePreference::System);
-    ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(COLUMN_GAP, ITEM_GAP);
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.interact_size.y = CONTROL_HEIGHT;
-        let sizes = [
-            (TextStyle::Heading, FontId::proportional(20.0)),
-            (TextStyle::Body, FontId::proportional(14.0)),
-            (TextStyle::Button, FontId::proportional(14.0)),
-            (TextStyle::Monospace, FontId::monospace(12.5)),
-            (TextStyle::Small, FontId::proportional(11.0)),
-        ];
-        for (style_name, font) in sizes {
-            style.text_styles.insert(style_name, font);
-        }
-    });
+    theme::setup(ctx);
 }
 
 /// The label and the tooltip of `control`'s row. Pure.
@@ -1432,13 +1419,14 @@ pub fn chip_text(indicator: &Indicator) -> &str {
 }
 
 /// The indicator chip's color (its dot and its text) for `state`.
-fn indicator_color(visuals: &Visuals, state: IndicatorState) -> Color32 {
-    match state {
-        IndicatorState::Off => visuals.weak_text_color(),
-        IndicatorState::Starting => visuals.warn_fg_color,
-        IndicatorState::On => Color32::from_rgb(0x2e, 0xa0, 0x43),
-        IndicatorState::Problem => visuals.error_fg_color,
-    }
+fn indicator_color(ctx: &egui::Context, state: IndicatorState) -> Color32 {
+    let token = match state {
+        IndicatorState::Off => Token::TextMuted,
+        IndicatorState::Starting => Token::Warn,
+        IndicatorState::On => Token::SuccessDot,
+        IndicatorState::Problem => Token::Danger,
+    };
+    theme::color(theme::active_theme(ctx), token)
 }
 
 /// A fixed-width cell of a row, its content centered vertically.
@@ -1515,6 +1503,8 @@ where
         .spawn(move || deliver(block_on(future)))
         .map(|_| ())
 }
+
+pub mod theme;
 
 #[cfg(test)]
 mod tests;

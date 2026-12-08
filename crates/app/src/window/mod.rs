@@ -14,8 +14,9 @@ pub mod report;
 // the tests and the device block read most of them.
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod style;
-// The view's theme and painted widgets take these up; until then only the
-// tests read them.
+// The theme uses the colours and the type scale; the painted widgets take
+// up the radii and the captions' spacing (Task 6 on), and only the tests
+// read the contrast helpers.
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod tokens;
 pub mod view;

@@ -2527,7 +2527,7 @@ fn the_chip_paints_its_dot_as_a_circle_in_the_indicator_color() {
         output.drop_without_applying_deltas();
 
         let chip = view.last_chip.expect("the chip was drawn");
-        let color = indicator_color(&ctx.global_style().visuals, state);
+        let color = indicator_color(&ctx, state);
         let mut found = Vec::new();
         for clipped in &shapes {
             circles(&clipped.shape, &mut found);

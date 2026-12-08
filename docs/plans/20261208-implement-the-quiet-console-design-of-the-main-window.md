@@ -165,7 +165,7 @@ The overloaded 460x380 case was decided earlier, as follows.
 - Create: `crates/app/src/window/view/theme.rs`
 - Modify: `crates/app/src/window/view/mod.rs` (`setup_context`), `crates/app/src/window/painter.rs`
 
-- [ ] `theme.rs` holds:
+- [x] `theme.rs` holds:
   - the one conversion `color(theme, Token) -> Color32`;
   - `theme_of(egui::Theme) -> tokens::Theme`;
   - `visuals_for(Theme) -> Visuals`, built from the tokens:
@@ -178,16 +178,16 @@ The overloaded 460x380 case was decided earlier, as follows.
     - selection: fill accent-soft, stroke accent;
     - hyperlink accent-text, warn, error;
     - `slider_trailing_fill` off.
-- [ ] `setup_context` keeps `ThemePreference::System`. It installs `visuals_for(Light)` and `visuals_for(Dark)` with `set_visuals_of`, the type scale from `tokens`, the spacing (item spacing 8 x 6, interact height, scroll bar width 4 in a gutter of 10), and a caption text style.
-- [ ] Add tooltip helpers `tip(response, text)` and `disabled_tip(response, text)`. They draw the text in the `bg` token on the inverted frame. Every `on_hover_text` and `on_disabled_hover_text` in the view goes through them.
-- [ ] The painter clears with `tokens::clear_color(bg of the context's active theme)`, instead of `Rgba::from(panel_fill)`.
-- [ ] Tests:
+- [x] `setup_context` keeps `ThemePreference::System`. It installs `visuals_for(Light)` and `visuals_for(Dark)` with `set_visuals_of`, the type scale from `tokens`, the spacing (item spacing 8 x 6, interact height, scroll bar width 4 in a gutter of 10), and a caption text style.
+- [x] Add tooltip helpers `tip(response, text)` and `disabled_tip(response, text)`. They draw the text in the `bg` token on the inverted frame. Every `on_hover_text` and `on_disabled_hover_text` in the view goes through them.
+- [x] The painter clears with `tokens::clear_color(bg of the context's active theme)`, instead of `Rgba::from(panel_fill)`.
+- [x] Tests:
   - for Light and Dark, the installed visuals' fills, strokes and text colours equal the token conversions (read back from a context after `setup_context`);
   - the text-level test reads the source of `view/` and `painter.rs`:
     - no `Color32::from_rgb*`, `from_gray`, `from_rgba*`, `Rgba::from_*`, hex literal or named `Color32::` constant outside `theme::color`;
     - `Color32::TRANSPARENT`, and `Color32::PLACEHOLDER` in the measuring helper, are allowed;
   - the painter's clear goes through `clear_color` (pure part in Task 2).
-- [ ] Run the gates; they must pass before Task 6.
+- [x] Run the gates; they must pass before Task 6.
 
 ### Task 6: Painted widgets and icons
 
