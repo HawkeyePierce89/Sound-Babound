@@ -329,19 +329,20 @@ The overloaded 460x380 case was decided earlier, as follows.
 **Files:**
 - Modify: view tests
 
-- [ ] At 460x380, in each theme, run headless passes on the list page and on the settings page, with a report longer than its cap, the Wayland notice, the device block, the post-install note and a message of several kilobytes. Assert that:
+- [x] At 460x380, in each theme, run headless passes on the list page and on the settings page, with a report longer than its cap, the Wayland notice, the device block, the post-install note and a message of several kilobytes. Assert that:
   - the header row, the volume panel (list page), the toolbar and the message bar lie wholly inside the window;
   - every scroll area's viewport lies inside the window;
   - nothing overflows horizontally;
   - the list never scrolls horizontally;
   - the slider is at least `MIN_SLIDER_WIDTH` wide;
   - every scrolled item is reachable by scrolling.
-- [ ] The existing test with the block and the note keeps the list viewport at least two row pitches high. In the overloaded case the list viewport stays inside the window (the earlier answer).
-- [ ] "400%" fits `PERCENT_WIDTH` in the monospace font.
-- [ ] The font coverage table:
+- [x] The existing test with the block and the note keeps the list viewport at least two row pitches high. In the overloaded case the list viewport stays inside the window (the earlier answer).
+- [x] "400%" fits `PERCENT_WIDTH` in the monospace font.
+- [x] The font coverage table:
   - lists every new fixed text ("SOUNDS", "SETTINGS", "off", the Stop all help line, the upper-cased "MIC TO CALL");
   - checks hotkey labels, percent readouts, a mic report and a path in the monospace family.
-- [ ] Run the gates; they must pass before Task 12.
+- [x] Run the gates; they must pass before Task 12.
+- Found by the pass and fixed: the report's cap left the notices and the list no room, and egui's 64-point default minimum for scroll areas then pushed the toolbar and the list past the window. Now `report_cap` also leaves the page `PAGE_RESERVE_ROWS` (2) row pitches; `notices_cap` halves what is left after the parts below the notices (the gap and the toolbar); the notices, the list and the settings scroll areas have no minimum height; the report's accounting counts the inset's stroke; the toolbar is one item gap above the list (the extra `add_space` is gone). In the overloaded case the notices and the list keep about 16 points each and scroll; an item taller than that shows its top and then its bottom edge.
 
 ### Task 12: Verify acceptance criteria
 

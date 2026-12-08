@@ -76,6 +76,11 @@ const NOTICES_RESERVE_ROWS: f32 = 4.0;
 /// The share of the window's height the mic report may take at most (see
 /// [`report_cap`]).
 const REPORT_SHARE: f32 = 0.3;
+/// The report leaves the page under the fixed parts (the notices and the
+/// list, or the settings) about this many row pitches, so each of the
+/// page's scroll areas keeps a viewport that scrolls (see
+/// [`report_cap`]).
+const PAGE_RESERVE_ROWS: f32 = 2.0;
 
 /// The ellipsis that replaces elided text.
 pub const ELLIPSIS: char = '…';
@@ -178,25 +183,28 @@ pub fn list_width(window_width: f32) -> f32 {
 
 /// The most height the notices (the broken-config banner, the
 /// missing-device block and the post-install note) may take of the
-/// `available` height of the page, when the page also shows a toolbar
-/// `toolbar_height` points high (0 for none): what is left after the
-/// toolbar and [`NOTICES_RESERVE_ROWS`] row pitches, but never less than
-/// half of it, so in a short window the notices and the page under them
-/// both stay reachable.
-pub fn notices_cap(available: f32, toolbar_height: f32) -> f32 {
-    let reserve = toolbar_height + NOTICES_RESERVE_ROWS * ROW_PITCH;
-    (available - reserve).max(available / 2.0)
+/// `available` height of the page, when `below` points of it go to what
+/// sits between the notices and the page's scroll area (the gaps and, on
+/// the list page, the toolbar): what is left after `below` and
+/// [`NOTICES_RESERVE_ROWS`] row pitches, but never less than half of what
+/// is left after `below`, so in a short window the notices and the page
+/// under them both stay reachable.
+pub fn notices_cap(available: f32, below: f32) -> f32 {
+    let page = (available - below).max(0.0);
+    (page - NOTICES_RESERVE_ROWS * ROW_PITCH).max(page / 2.0)
 }
 
 /// The most height the mic report may take in a window `window_height`
 /// points high, where `other_fixed` is what the other fixed parts take
 /// (the header row, the Wayland notice, the volume panel, the toolbar, the
 /// message bar and the margins): [`REPORT_SHARE`] of the window, or what
-/// the other parts leave if that is less, but never less than one
-/// `line_height`, so the report can always scroll.
+/// the other parts and the page's [`PAGE_RESERVE_ROWS`] row pitches leave
+/// if that is less, but never less than one `line_height`, so the report
+/// can always scroll.
 pub fn report_cap(window_height: f32, other_fixed: f32, line_height: f32) -> f32 {
+    let reserve = PAGE_RESERVE_ROWS * ROW_PITCH;
     (REPORT_SHARE * window_height)
-        .min(window_height - other_fixed)
+        .min(window_height - other_fixed - reserve)
         .max(line_height)
 }
 
@@ -421,11 +429,14 @@ mod tests {
         assert_eq!(notices_cap(600.0, 0.0), 480.0);
         assert_eq!(notices_cap(600.0, 30.0), 450.0);
         // At the boundary both rules give the same height.
-        assert_eq!(notices_cap(300.0, 30.0), 150.0);
+        assert_eq!(notices_cap(270.0, 30.0), 120.0);
         assert_eq!(notices_cap(240.0, 0.0), 120.0);
-        // Short: half the page.
-        assert_eq!(notices_cap(200.0, 30.0), 100.0);
+        // Short: half of what the toolbar leaves.
+        assert_eq!(notices_cap(200.0, 30.0), 85.0);
         assert_eq!(notices_cap(100.0, 0.0), 50.0);
+        assert_eq!(notices_cap(60.0, 30.0), 15.0);
+        // Less than the toolbar: nothing, never a negative height.
+        assert_eq!(notices_cap(20.0, 30.0), 0.0);
         assert_eq!(notices_cap(0.0, 30.0), 0.0);
     }
 
@@ -433,15 +444,18 @@ mod tests {
     fn the_report_takes_a_share_of_the_window_or_what_is_left_but_one_line() {
         // A tall window: 30 % of it.
         assert_eq!(report_cap(1000.0, 300.0, 15.0), 300.0);
-        // What the other parts leave is less than 30 %.
-        assert_eq!(report_cap(1000.0, 800.0, 15.0), 200.0);
+        // What the other parts and the page's two row pitches leave is
+        // less than 30 %.
+        assert_eq!(report_cap(1000.0, 800.0, 15.0), 140.0);
         // At the boundary both give the same.
-        assert_eq!(report_cap(1000.0, 700.0, 15.0), 300.0);
+        assert_eq!(report_cap(1000.0, 640.0, 15.0), 300.0);
         // Nothing left (or less than nothing): one line, so it can scroll.
-        assert_eq!(report_cap(380.0, 380.0, 15.0), 15.0);
+        assert_eq!(report_cap(380.0, 320.0, 15.0), 15.0);
         assert_eq!(report_cap(380.0, 500.0, 15.0), 15.0);
-        assert_eq!(report_cap(380.0, 370.0, 15.0), 15.0);
-        assert_eq!(report_cap(380.0, 360.0, 15.0), 20.0);
+        assert_eq!(report_cap(380.0, 310.0, 15.0), 15.0);
+        assert_eq!(report_cap(380.0, 300.0, 15.0), 20.0);
+        // The page's reserve is two row pitches.
+        assert_eq!(report_cap(380.0, 360.0 - 2.0 * ROW_PITCH, 15.0), 20.0);
         // The floor also holds for a tiny window.
         assert_eq!(report_cap(10.0, 0.0, 15.0), 15.0);
     }
@@ -490,9 +504,10 @@ mod tests {
         let toolbar = CONTROL_HEIGHT;
         // The central panel's margins.
         let available = MIN_SIZE.height - surface_block - 2.0 * MARGIN;
-        let notices = notices_cap(available, toolbar);
         // The notices, the toolbar and the list are one gap apart.
-        let list = available - notices - toolbar - 2.0 * ITEM_GAP;
+        let below = toolbar + 2.0 * ITEM_GAP;
+        let notices = notices_cap(available, below);
+        let list = available - notices - below;
         assert!(list >= 2.0 * ROW_PITCH, "list {list} of {available}");
     }
 

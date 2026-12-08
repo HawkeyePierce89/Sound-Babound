@@ -422,6 +422,9 @@ pub struct WindowView<S> {
     /// The list's scroll area (its viewport) in the last frame.
     #[cfg(test)]
     last_list_rect: Option<egui::Rect>,
+    /// The volume panel where the last frame drew it (the list page only).
+    #[cfg(test)]
+    last_volume_rect: Option<egui::Rect>,
     /// The volume sliders the last frame drew, in order.
     #[cfg(test)]
     last_sliders: Vec<SliderRecord>,
@@ -594,6 +597,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_notices_rect: None,
             #[cfg(test)]
             last_list_rect: None,
+            #[cfg(test)]
+            last_volume_rect: None,
             #[cfg(test)]
             last_sliders: Vec::new(),
             #[cfg(test)]
@@ -773,7 +778,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         } else {
             0.0
         };
-        // The list's toolbar, with the gap under it.
+        // The list's toolbar, with the item spacing under it.
         let toolbar_height = if list_page {
             CONTROL_HEIGHT + ITEM_GAP
         } else {
@@ -796,6 +801,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         #[cfg(test)]
         {
             self.last_header = Some(_header.response.rect);
+            self.last_volume_rect = None;
             self.last_sliders.clear();
             self.last_readouts.clear();
         }
@@ -807,12 +813,17 @@ impl<S: AuditionSpawner> WindowView<S> {
                 .frame(surface_frame)
                 .show(ui, |ui| self.volumes(ui, &mut intents));
             self.volume_height = Some(volume.response.rect.height());
+            #[cfg(test)]
+            {
+                self.last_volume_rect = Some(volume.response.rect);
+            }
         }
         #[cfg(test)]
         {
             self.last_message = None;
             self.last_message_bar = None;
             self.last_settings = None;
+            self.last_toolbar = None;
         }
         if self.message.is_some() {
             // Full width, danger-soft, with a danger hairline along its top.
@@ -858,10 +869,16 @@ impl<S: AuditionSpawner> WindowView<S> {
                 }
                 if self.model.banner().is_some() || block.is_some() || note.is_some() {
                     let height = ui.available_height();
-                    let cap = notices_cap(height, toolbar_height);
+                    // The item spacing under the notices, and the toolbar.
+                    let below = ui.spacing().item_spacing.y + toolbar_height;
+                    let cap = notices_cap(height, below);
+                    // No minimum height: in an overloaded window the
+                    // notices take only what is left, rather than push the
+                    // page out of the window.
                     let _notices = ScrollArea::vertical()
                         .id_salt("notices")
                         .max_height(cap)
+                        .min_scrolled_height(0.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             self.banner(ui, &mut intents);
@@ -1155,9 +1172,11 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
         // What this panel takes besides the report: its padding, the
         // header row and the notice as drawn above, the gap before the
-        // report, the inset's padding and the hairline under the panel.
+        // report, the inset's padding and stroke, and the hairline under
+        // the panel.
         let above = ui.min_rect().height() + ui.spacing().item_spacing.y;
-        let inside = 2.0 * PANEL_PADDING + above + 2.0 * REPORT_PADDING + HAIRLINE;
+        let inset = 2.0 * (REPORT_PADDING + HAIRLINE);
+        let inside = 2.0 * PANEL_PADDING + above + inset + HAIRLINE;
         let mono = TextStyle::Monospace.resolve(ui.style());
         let line = ui.fonts_mut(|fonts| fonts.row_height(&mono));
         let cap = report_cap(window_height, inside + outside, line);
@@ -1494,7 +1513,6 @@ impl<S: AuditionSpawner> WindowView<S> {
                 });
             },
         );
-        ui.add_space(ITEM_GAP);
         #[cfg(test)]
         {
             self.last_toolbar = Some((_bar.response.rect, count));
@@ -1511,8 +1529,11 @@ impl<S: AuditionSpawner> WindowView<S> {
         let rows = self.model.rows();
         #[cfg(test)]
         self.last_rows.clear();
+        // No minimum height: in an overloaded window the list takes only
+        // what is left, and still scrolls.
         let _output = ScrollArea::vertical()
             .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, 0.0);
                 for row in &rows {
@@ -1712,6 +1733,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         let _scroll = ScrollArea::vertical()
             .id_salt("settings")
             .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
             .show(ui, |ui| {
                 let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
                 ui.set_width(width);

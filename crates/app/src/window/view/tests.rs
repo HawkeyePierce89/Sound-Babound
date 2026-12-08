@@ -27,7 +27,7 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
 use crate::window::layout::{
-    DEFAULT_SIZE, MIN_SIZE, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
+    DEFAULT_SIZE, MIN_SIZE, MIN_SLIDER_WIDTH, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
 };
 use crate::window::style::{ButtonLook, CHIP_TOOLTIP, ChipDot, ControlState};
 
@@ -1539,14 +1539,47 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
     for text in [
         LIST_CAPTION.to_uppercase(),
         SETTINGS.to_uppercase(),
+        MIC_BOX_LABEL.to_uppercase(),
         "0123456789".to_owned(),
     ] {
         strings.push((text, FontFamily::Proportional));
     }
+    // The monospace texts: the volume readouts, the mic report (with this
+    // platform's missing-device hint), the banner's error and paths, whole
+    // and elided.
+    for gain in [0.0, 0.05, 0.5, 1.0, 1.35, SLIDER_MAX, 4.0] {
+        strings.push((percent_text(gain), FontFamily::Monospace));
+    }
+    for hint in [
+        PLATFORM.missing_hint,
+        DRIVER_PLATFORM.missing_hint,
+        crate::platform::virtual_device_missing_hint(),
+    ] {
+        let report = crate::mic_report::format_mic_check(&probe_result(0, 3).check, hint);
+        strings.push((report.text, FontFamily::Monospace));
+    }
+    strings.push((
+        "TOML parse error at line 3, column 7\n  |\n3 | name = \"Rimshot\n  |       ^\n\
+         invalid basic string, expected `\"`"
+            .to_owned(),
+        FontFamily::Monospace,
+    ));
+    for path in [
+        "/home/someone/.config/sound-babound/config.toml",
+        "/Users/someone/Library/Application Support/sound-babound/config.toml",
+        "C:\\Users\\someone\\AppData\\Roaming\\sound-babound\\config\\config.toml",
+    ] {
+        strings.push((path.to_owned(), FontFamily::Monospace));
+        let elided = elide_middle(path, 120.0, |text: &str| 7.0 * text.chars().count() as f32);
+        assert!(elided.tooltip.is_some(), "{path} was cut");
+        strings.push((elided.text, FontFamily::Monospace));
+    }
     for indicator in every_indicator() {
         strings.push((chip_text(&indicator).to_owned(), FontFamily::Proportional));
     }
+    // Hotkey labels show in the monospace field, and in problem lines.
     for label in every_hotkey_label() {
+        strings.push((label.clone(), FontFamily::Monospace));
         strings.push((label, FontFamily::Proportional));
     }
     for state in every_install_state() {
@@ -4392,5 +4425,283 @@ fn the_settings_scroll_in_a_short_window() {
             settings.content_height > settings.viewport.height(),
             "{settings:?}"
         );
+    }
+}
+
+/// Which page an overloaded pass draws.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PassPage {
+    List,
+    Settings,
+}
+
+/// A view at the minimum size in `theme` on `page`, with everything at
+/// once: the open report longer than its cap, the Wayland notice, the
+/// missing-device block, the post-install note and a message of several
+/// kilobytes.
+fn overloaded_view(
+    theme: egui::Theme,
+    page: PassPage,
+) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+    let ctx = themed(theme);
+    let mut host = FakeHost::of(VOLUMES);
+    host.presence = Presence::Absent;
+    host.note = Some(PostInstallNote::default());
+    let wayland = ViewPlatform {
+        hotkeys_supported: false,
+        ..PLATFORM
+    };
+    let mut view = view_on(&host, wayland);
+    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    if page == PassPage::Settings {
+        view.carry_out(Intent::SwitchPage, &mut host);
+    }
+    view.carry_out(Intent::ToggleReport, &mut host);
+    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    assert!(view.probe_finished(probe_result(0, 60), Instant::now()));
+    view.message = Some("could not decode the file ".repeat(200));
+    for _ in 0..3 {
+        frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    }
+    (ctx, view, host)
+}
+
+/// Scrolls the scroll area under `pos` down by `step` points per frame
+/// for `frames` frames, then lets it settle.
+fn scroll_down_at(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    pos: egui::Pos2,
+    step: f32,
+    frames: usize,
+) {
+    for _ in 0..frames {
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -step),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_sized(
+            ctx,
+            view,
+            host,
+            MIN_SIZE,
+            vec![Event::PointerMoved(pos), wheel],
+        );
+    }
+    for _ in 0..3 {
+        frame_sized(ctx, view, host, MIN_SIZE, Vec::new());
+    }
+}
+
+/// Which edges of an item a scroll showed inside its viewport.
+#[derive(Debug, Default)]
+struct EdgesSeen {
+    top: bool,
+    bottom: bool,
+}
+
+impl EdgesSeen {
+    /// Notes the edges of `item` that lie in `viewport`.
+    fn see(&mut self, item: egui::Rect, viewport: egui::Rect) {
+        let range = viewport.y_range().expand(0.5);
+        self.top |= range.contains(item.top());
+        self.bottom |= range.contains(item.bottom());
+    }
+
+    fn both(&self) -> bool {
+        self.top && self.bottom
+    }
+}
+
+/// The overloaded minimum size, in each theme, on the list page and on the
+/// settings page: the header, the volume panel, the toolbar and the
+/// message bar lie wholly inside the window; every scroll area's viewport
+/// does too; nothing reaches past the window's width; the list never
+/// scrolls horizontally; the sliders keep their minimum width; and the
+/// report, the notices, the list and the settings each scroll to their
+/// last item.
+#[test]
+fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
+    let window =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(MIN_SIZE.width, MIN_SIZE.height));
+    let inside = |rect: egui::Rect| window.expand(0.5).contains_rect(rect);
+    for theme in THEMES {
+        for page in [PassPage::List, PassPage::Settings] {
+            let at = format!("{theme:?} {page:?}");
+            let (ctx, mut view, mut host) = overloaded_view(theme, page);
+            let shapes = painted_frame(&ctx, &mut view, &mut host, MIN_SIZE);
+
+            // The fixed parts.
+            let header = view.last_header.expect("the header was drawn");
+            assert!(inside(header), "{at}: header {header:?}");
+            assert!(view.last_wayland.is_some(), "{at}");
+            let bar = view.last_message_bar.expect("the message bar was drawn");
+            assert!(inside(bar), "{at}: message bar {bar:?}");
+            match page {
+                PassPage::List => {
+                    let volume = view.last_volume_rect.expect("the volumes were drawn");
+                    assert!(inside(volume), "{at}: volumes {volume:?}");
+                    assert!(volume.top() >= header.bottom() - 0.5, "{at}");
+                    let (toolbar, _) = view.last_toolbar.clone().expect("the toolbar");
+                    assert!(inside(toolbar), "{at}: toolbar {toolbar:?}");
+                    assert!(toolbar.top() >= volume.bottom(), "{at}");
+                    assert!(toolbar.bottom() <= bar.top(), "{at}");
+                    assert_eq!(view.last_sliders.len(), 3, "{at}");
+                    for record in &view.last_sliders {
+                        assert!(volume.contains_rect(record.rect), "{at}: {record:?}");
+                        assert!(
+                            record.rect.width() >= MIN_SLIDER_WIDTH,
+                            "{at}: {:?} is {} wide",
+                            record.control,
+                            record.rect.width()
+                        );
+                    }
+                }
+                PassPage::Settings => {
+                    assert!(view.last_volume_rect.is_none(), "{at}");
+                    assert!(view.last_toolbar.is_none(), "{at}");
+                    assert!(view.last_sliders.is_empty(), "{at}");
+                }
+            }
+
+            // Every scroll area's viewport, under the fixed parts.
+            let report = view.last_report.clone().expect("the report was drawn");
+            assert!(!report.checking, "{at}");
+            assert!(report.content_height > report.cap, "{at}: {report:?}");
+            let notices = view.last_notices_rect.expect("the notices were drawn");
+            let page_rect = match page {
+                PassPage::List => view.last_list_rect.expect("the list was drawn"),
+                PassPage::Settings => view.last_settings.as_ref().expect("settings").viewport,
+            };
+            for (name, viewport) in [
+                ("report", report.viewport),
+                ("notices", notices),
+                ("page", page_rect),
+            ] {
+                assert!(inside(viewport), "{at}: {name} at {viewport:?}");
+                assert!(viewport.bottom() <= bar.top() + 0.5, "{at}: {name}");
+            }
+            // The notices and the page keep a viewport, however short.
+            assert!(notices.height() > 0.0, "{at}: notices {notices:?}");
+            assert!(page_rect.height() > 0.0, "{at}: page {page_rect:?}");
+            assert!(header.contains_rect(report.viewport), "{at}");
+            assert!(notices.top() >= header.bottom() - 0.5, "{at}");
+            assert!(page_rect.top() >= notices.bottom() - 0.5, "{at}");
+
+            // Nothing reaches past the window's width: no painted widget
+            // and no text.
+            for record in widgets::records() {
+                assert!(
+                    record.rect.left() >= -0.5 && record.rect.right() <= MIN_SIZE.width + 0.5,
+                    "{at}: {:?} at {:?}",
+                    record.label,
+                    record.rect
+                );
+            }
+            for (clip, shape) in &shapes {
+                if let egui::Shape::Text(text) = shape {
+                    let rect = text.visual_bounding_rect().intersect(*clip);
+                    if rect.is_positive() {
+                        assert!(
+                            rect.right() <= MIN_SIZE.width + 0.5,
+                            "{at}: {:?} at {rect:?}",
+                            text.galley.text()
+                        );
+                    }
+                    let unclipped = text.visual_bounding_rect();
+                    assert!(
+                        unclipped.right() <= MIN_SIZE.width + 0.5,
+                        "{at}: {:?} ends at {}",
+                        text.galley.text(),
+                        unclipped.right()
+                    );
+                }
+            }
+
+            // The list never scrolls horizontally: its columns fit its
+            // width, and every row lies within the viewport's width.
+            if page == PassPage::List {
+                let columns = view.last_columns.expect("the columns");
+                assert!(
+                    columns.total() <= page_rect.width() + 0.5,
+                    "{at}: {columns:?} in {page_rect:?}"
+                );
+                assert_eq!(view.last_rows.len(), view.model.rows().len(), "{at}");
+                for row in &view.last_rows {
+                    assert!(
+                        row.line.left() >= page_rect.left() - 0.5
+                            && row.line.right() <= page_rect.right() + 0.5,
+                        "{at}: {row:?} in {page_rect:?}"
+                    );
+                }
+            }
+
+            // Every scrolled item is reachable: scrolled to its end, each
+            // area shows its last item; an item taller than its viewport
+            // shows its top and then its bottom edge.
+            scroll_down_at(
+                &ctx,
+                &mut view,
+                &mut host,
+                report.viewport.center(),
+                200.0,
+                20,
+            );
+            let report = view.last_report.clone().expect("the report");
+            let end = report.content_height - report.viewport.height();
+            assert!(
+                (report.offset - end).abs() < 1.0,
+                "{at}: the report scrolled to {} of {end}",
+                report.offset
+            );
+
+            let mut button_seen = EdgesSeen::default();
+            let mut dismiss_seen = EdgesSeen::default();
+            for _ in 0..200 {
+                let notices = view.last_notices_rect.expect("the notices");
+                let (button, _) = view.last_install_button.expect("the button");
+                let (_, dismiss) = view.last_note.clone().expect("the note");
+                button_seen.see(button, notices);
+                dismiss_seen.see(dismiss, notices);
+                scroll_down_at(&ctx, &mut view, &mut host, notices.center(), 5.0, 1);
+            }
+            assert!(
+                button_seen.both(),
+                "{at}: the install button came into view"
+            );
+            assert!(
+                dismiss_seen.both(),
+                "{at}: the note's Dismiss came into view"
+            );
+
+            match page {
+                PassPage::List => {
+                    let list = view.last_list_rect.expect("the list");
+                    scroll_down_at(&ctx, &mut view, &mut host, list.center(), 200.0, 40);
+                    let list = view.last_list_rect.expect("the list");
+                    let last = view.last_rows.last().expect("rows").line;
+                    assert!(
+                        last.bottom() <= list.bottom() + HAIRLINE + 0.5
+                            && last.bottom() >= list.top(),
+                        "{at}: the last row at {last:?} in {list:?}"
+                    );
+                }
+                PassPage::Settings => {
+                    let viewport = view.last_settings.as_ref().expect("settings").viewport;
+                    scroll_down_at(&ctx, &mut view, &mut host, viewport.center(), 200.0, 40);
+                    let settings = view.last_settings.clone().expect("settings");
+                    assert!(
+                        settings.card.bottom() <= settings.viewport.bottom() + 0.5,
+                        "{at}: the card at {:?} in {:?}",
+                        settings.card,
+                        settings.viewport
+                    );
+                }
+            }
+        }
     }
 }
