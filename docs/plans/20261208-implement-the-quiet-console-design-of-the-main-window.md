@@ -135,7 +135,7 @@ The overloaded 460x380 case was decided earlier, as follows.
 - Create: `crates/app/src/window/style.rs`
 - Modify: `crates/app/src/window/device_block.rs`, `crates/app/src/window/mod.rs`
 
-- [ ] In `style.rs`, write the pure functions, each returning `Token`s and shape enums (no egui):
+- [x] In `style.rs`, write the pure functions, each returning `Token`s and shape enums (no egui):
   - `ButtonLook::of(kind: Primary|Secondary|SettingsSwitch{active}|Play{playing}, state{enabled, hovered, pressed, focused})`: fill, stroke, text, and an accent outline on focus;
   - `CheckboxLook::of(on, enabled, focused)`;
   - `chip_look(IndicatorState, report_open) -> ChipLook { fill, text, dot: Solid(SuccessDot|Danger) | HalfRing | EmptyRing, chevron: Up|Down }`;
@@ -147,17 +147,17 @@ The overloaded 460x380 case was decided earlier, as follows.
   - `problem_dot(Problem | Refused)`;
   - `CardTone::{Danger, Warn, Accent, Success}` to its bar token;
   - `status_line_look(LineKind)`: spinner, muted dot, warn dot or danger dot, and the text token.
-- [ ] In `device_block.rs`:
+- [x] In `device_block.rs`:
   - add `LineKind::{Progress, Info, Warning, Problem}` to `StatusLine`, decided beside the existing text and `problem` flag (`problem` ⇔ `Problem`; the texts do not change);
   - in `AwaitingApproval`, `AWAITING_APPROVAL` is Progress and `DEVICE_SOFTWARE_NOTE` is Info;
   - Preparing, Installing, Finishing, Authorizing, ConfirmingRestart and DetectingDriver are Progress;
   - SetupSlow, RestartNeeded, every `DriverNotConfirmed` and AlreadyRunning are Warning;
   - add `InstallLines::tone()`: Danger if any line is a Problem, else Warn if any is a Warning, else Accent.
-- [ ] Tests:
+- [x] Tests:
   - every function over every input combination, including the hotkey field's precedence (armed beats problem, requested beats problem, problem beats binding, a refused binding looks like a binding);
   - the line kind and the card tone for every VB-CABLE and every driver `InstallState`/`OfferNote`;
   - the existing `device_block` tests keep passing.
-- [ ] Run the gates; they must pass before Task 5.
+- [x] Run the gates; they must pass before Task 5.
 
 ### Task 5: Theme installation and the painter's clear colour
 

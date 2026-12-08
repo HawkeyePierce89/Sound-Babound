@@ -61,6 +61,7 @@ use crate::window::model::{
     WindowModel, percent_text,
 };
 use crate::window::report::{ReportPanel, ReportText};
+use crate::window::style::CHIP_TOOLTIP;
 
 /// The window's title, also its heading.
 pub const TITLE: &str = "Sound-Babound";
@@ -106,9 +107,6 @@ const MIC_BOX_LABEL: &str = "Mic to call";
 
 /// The "Mic to call" box's tooltip.
 const MIC_BOX_TOOLTIP: &str = "Sends the sounds, and your microphone, into the call";
-
-/// The indicator chip's tooltip.
-const CHIP_TOOLTIP: &str = "Shows the full virtual mic report";
 
 /// The settings view's heading, also the header's switch to it.
 const SETTINGS: &str = "Settings";

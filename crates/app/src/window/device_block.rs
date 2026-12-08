@@ -11,6 +11,7 @@ use crate::config::DeviceTarget;
 use crate::install::flow::{InstallState, InstallView, OfferNote, Unconfirmed};
 use crate::platform::DeviceSetup;
 use crate::presence::Presence;
+use crate::window::style::CardTone;
 
 /// What every platform block starts with: what is missing and why.
 pub const INTRO: &str = "Mic to call needs a virtual audio cable: the app plays into it, and \
@@ -223,12 +224,39 @@ pub struct PostInstallNote {
     pub capture_denied: bool,
 }
 
+/// What a status line of the block is, which decides its marker and colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    /// The one line that names the step now running.
+    Progress,
+    /// A line that accompanies the step, such as the device-software note.
+    Info,
+    /// A warning: the slow setup, a restart needed, a driver not confirmed,
+    /// an install already running.
+    Warning,
+    /// A failure.
+    Problem,
+}
+
 /// A line the block shows of the install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusLine {
     pub text: String,
-    /// Drawn as a problem (a failure).
+    /// Drawn as a problem (a failure): exactly when `kind` is
+    /// [`LineKind::Problem`].
     pub problem: bool,
+    pub kind: LineKind,
+}
+
+impl StatusLine {
+    /// A line of `kind`, with the problem flag that goes with it.
+    pub fn new(text: impl Into<String>, kind: LineKind) -> Self {
+        StatusLine {
+            text: text.into(),
+            problem: kind == LineKind::Problem,
+            kind,
+        }
+    }
 }
 
 /// What the block shows of an install, above its button.
@@ -239,16 +267,30 @@ pub struct InstallLines {
     pub button_enabled: bool,
 }
 
+impl InstallLines {
+    /// The tone of the block's card: danger while a line shows a failure,
+    /// otherwise warn while one shows a warning, otherwise accent (the
+    /// offer, a link-only, hint-only or custom block, an install in
+    /// progress).
+    // The view's notice cards take it up; until then only the tests read it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tone(&self) -> CardTone {
+        let has = |kind| self.lines.iter().any(|line| line.kind == kind);
+        if has(LineKind::Problem) {
+            CardTone::Danger
+        } else if has(LineKind::Warning) {
+            CardTone::Warn
+        } else {
+            CardTone::Accent
+        }
+    }
+}
+
 /// The install's lines for `view`.
 pub fn install_lines(view: &InstallView) -> InstallLines {
-    let line = |text: &str| StatusLine {
-        text: text.to_owned(),
-        problem: false,
-    };
-    let problem = |text: String| StatusLine {
-        text,
-        problem: true,
-    };
+    let progress = |text: &str| StatusLine::new(text, LineKind::Progress);
+    let warning = |text: &str| StatusLine::new(text, LineKind::Warning);
+    let problem = |text: String| StatusLine::new(text, LineKind::Problem);
     let lines = match &view.state {
         InstallState::Offer {
             note: OfferNote::None,
@@ -256,28 +298,25 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
         | InstallState::Installed { .. } => Vec::new(),
         InstallState::Offer {
             note: OfferNote::Failed(reason),
-        } => vec![StatusLine {
-            text: failed_text(reason),
-            problem: true,
-        }],
+        } => vec![problem(failed_text(reason))],
         InstallState::Offer {
             note: OfferNote::Exited(code),
         }
-        | InstallState::Exited { code, .. } => vec![StatusLine {
-            text: failed_text(&format!("VB-CABLE setup exited with code {code}")),
-            problem: true,
-        }],
+        | InstallState::Exited { code, .. } => vec![problem(failed_text(&format!(
+            "VB-CABLE setup exited with code {code}"
+        )))],
         InstallState::Offer {
             note: OfferNote::AlreadyRunning,
-        } => vec![line(ALREADY_RUNNING)],
-        InstallState::Preparing => vec![line(PREPARING)],
-        InstallState::AwaitingApproval => {
-            vec![line(AWAITING_APPROVAL), line(DEVICE_SOFTWARE_NOTE)]
-        }
-        InstallState::Installing { .. } => vec![line(INSTALLING)],
-        InstallState::SetupSlow => vec![line(SETUP_SLOW)],
-        InstallState::WaitingForDevice { .. } => vec![line(FINISHING)],
-        InstallState::RestartNeeded => vec![line(RESTART_NEEDED)],
+        } => vec![warning(ALREADY_RUNNING)],
+        InstallState::Preparing => vec![progress(PREPARING)],
+        InstallState::AwaitingApproval => vec![
+            progress(AWAITING_APPROVAL),
+            StatusLine::new(DEVICE_SOFTWARE_NOTE, LineKind::Info),
+        ],
+        InstallState::Installing { .. } => vec![progress(INSTALLING)],
+        InstallState::SetupSlow => vec![warning(SETUP_SLOW)],
+        InstallState::WaitingForDevice { .. } => vec![progress(FINISHING)],
+        InstallState::RestartNeeded => vec![warning(RESTART_NEEDED)],
         InstallState::Offer {
             note: OfferNote::Denied,
         } => vec![problem(DENIED_TEXT.to_owned())],
@@ -293,10 +332,10 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
         InstallState::Offer {
             note: OfferNote::NothingInPlace,
         } => vec![problem(NOTHING_IN_PLACE_TEXT.to_owned())],
-        InstallState::Authorizing => vec![line(AUTHORIZING)],
-        InstallState::ConfirmingRestart { .. } => vec![line(CONFIRMING_RESTART)],
-        InstallState::DetectingDriver { .. } => vec![line(DETECTING_DRIVER)],
-        InstallState::DriverNotConfirmed(unconfirmed) => vec![line(match unconfirmed {
+        InstallState::Authorizing => vec![progress(AUTHORIZING)],
+        InstallState::ConfirmingRestart { .. } => vec![progress(CONFIRMING_RESTART)],
+        InstallState::DetectingDriver { .. } => vec![progress(DETECTING_DRIVER)],
+        InstallState::DriverNotConfirmed(unconfirmed) => vec![warning(match unconfirmed {
             Unconfirmed::RestartFailed => RESTART_FAILED_TEXT,
             Unconfirmed::ReplacementUnconfirmed => REPLACEMENT_UNCONFIRMED_TEXT,
             Unconfirmed::DeviceNotDetected => DEVICE_NOT_DETECTED_TEXT,
@@ -763,6 +802,7 @@ mod tests {
             [StatusLine {
                 text: "The installation failed: VB-CABLE setup exited with code 3".to_owned(),
                 problem: true,
+                kind: LineKind::Problem,
             }]
         );
         assert!(lines.button_enabled);
@@ -786,6 +826,7 @@ mod tests {
                 [StatusLine {
                     text: "The installation failed: VB-CABLE setup exited with code 3".to_owned(),
                     problem: true,
+                    kind: LineKind::Problem,
                 }],
                 "{state:?}"
             );
@@ -803,6 +844,7 @@ mod tests {
                        finish."
                     .to_owned(),
                 problem: false,
+                kind: LineKind::Warning,
             }]
         );
         assert!(!lines.button_enabled);
@@ -1070,6 +1112,165 @@ mod tests {
         }
     }
 
+    /// Every VB-CABLE and driver state, with its lines' kinds and the
+    /// card's tone. The texts are the existing ones; only the kinds are new.
+    #[test]
+    fn every_install_state_has_its_line_kinds_and_card_tone() {
+        use LineKind::{Info, Problem, Progress, Warning};
+        let now = std::time::Instant::now();
+        let offer = |note| InstallState::Offer { note };
+        let cases: Vec<(InstallState, Vec<LineKind>, CardTone)> = vec![
+            // VB-CABLE.
+            (offer(OfferNote::None), vec![], CardTone::Accent),
+            (InstallState::Preparing, vec![Progress], CardTone::Accent),
+            (
+                InstallState::AwaitingApproval,
+                vec![Progress, Info],
+                CardTone::Accent,
+            ),
+            (
+                InstallState::Installing { slow_at: now },
+                vec![Progress],
+                CardTone::Accent,
+            ),
+            (InstallState::SetupSlow, vec![Warning], CardTone::Warn),
+            (
+                InstallState::WaitingForDevice { until: now },
+                vec![Progress],
+                CardTone::Accent,
+            ),
+            (
+                InstallState::Exited {
+                    code: 3,
+                    until: now,
+                },
+                vec![Problem],
+                CardTone::Danger,
+            ),
+            (
+                InstallState::Installed { enable: None },
+                vec![],
+                CardTone::Accent,
+            ),
+            (InstallState::RestartNeeded, vec![Warning], CardTone::Warn),
+            (
+                offer(OfferNote::Failed("disk full".to_owned())),
+                vec![Problem],
+                CardTone::Danger,
+            ),
+            (offer(OfferNote::Exited(3)), vec![Problem], CardTone::Danger),
+            (
+                offer(OfferNote::AlreadyRunning),
+                vec![Warning],
+                CardTone::Warn,
+            ),
+            // The driver.
+            (InstallState::Authorizing, vec![Progress], CardTone::Accent),
+            (
+                InstallState::ConfirmingRestart { until: now },
+                vec![Progress],
+                CardTone::Accent,
+            ),
+            (
+                InstallState::DetectingDriver { until: now },
+                vec![Progress],
+                CardTone::Accent,
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+                vec![Warning],
+                CardTone::Warn,
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+                vec![Warning],
+                CardTone::Warn,
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
+                vec![Warning],
+                CardTone::Warn,
+            ),
+            (offer(OfferNote::Denied), vec![Problem], CardTone::Danger),
+            (
+                offer(OfferNote::Unknown("exit 1".to_owned())),
+                vec![Problem],
+                CardTone::Danger,
+            ),
+            (
+                offer(OfferNote::NotCommitted("copy".to_owned())),
+                vec![Problem],
+                CardTone::Danger,
+            ),
+            (
+                offer(OfferNote::NoPrivileges),
+                vec![Problem],
+                CardTone::Danger,
+            ),
+            (
+                offer(OfferNote::NothingInPlace),
+                vec![Problem],
+                CardTone::Danger,
+            ),
+        ];
+        for (state, kinds, tone) in cases {
+            for running in [false, true] {
+                let lines = install_lines(&view_of(state.clone(), running));
+                let got: Vec<LineKind> = lines.lines.iter().map(|line| line.kind).collect();
+                assert_eq!(got, kinds, "{state:?}");
+                assert_eq!(lines.tone(), tone, "{state:?}");
+                for line in &lines.lines {
+                    assert_eq!(line.problem, line.kind == Problem, "{state:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_awaiting_approval_lines_are_the_step_then_the_note() {
+        let lines = install_lines(&view_of(InstallState::AwaitingApproval, true));
+        assert_eq!(
+            lines.lines,
+            [
+                StatusLine::new(AWAITING_APPROVAL, LineKind::Progress),
+                StatusLine::new(DEVICE_SOFTWARE_NOTE, LineKind::Info),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_card_tone_takes_the_worst_line() {
+        let tone = |kinds: &[LineKind]| {
+            InstallLines {
+                lines: kinds
+                    .iter()
+                    .map(|kind| StatusLine::new("x", *kind))
+                    .collect(),
+                button_enabled: true,
+            }
+            .tone()
+        };
+        assert_eq!(tone(&[]), CardTone::Accent);
+        assert_eq!(
+            tone(&[LineKind::Progress, LineKind::Info]),
+            CardTone::Accent
+        );
+        assert_eq!(tone(&[LineKind::Info, LineKind::Warning]), CardTone::Warn);
+        assert_eq!(
+            tone(&[LineKind::Warning, LineKind::Problem, LineKind::Progress]),
+            CardTone::Danger
+        );
+        for kind in [
+            LineKind::Progress,
+            LineKind::Info,
+            LineKind::Warning,
+            LineKind::Problem,
+        ] {
+            let line = StatusLine::new("x", kind);
+            assert_eq!(line.problem, kind == LineKind::Problem);
+        }
+    }
+
     #[test]
     fn every_driver_note_is_a_problem_line() {
         let cases = [
@@ -1094,7 +1295,8 @@ mod tests {
                 lines.lines,
                 [StatusLine {
                     text,
-                    problem: true
+                    problem: true,
+                    kind: LineKind::Problem,
                 }],
                 "{note:?}"
             );
