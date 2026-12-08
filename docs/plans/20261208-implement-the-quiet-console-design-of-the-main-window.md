@@ -86,24 +86,24 @@ The overloaded 460x380 case was decided earlier, as follows.
 - Create: `crates/app/src/window/tokens.rs`
 - Modify: `crates/app/src/window/mod.rs`
 
-- [ ] Define the colour types:
+- [x] Define the colour types:
   - `Rgb { r, g, b }` (u8) and `Rgba` for the shadow (black at 18 %);
   - `Theme::{Light, Dark}`;
   - a `Token` enum with every row of the table (Bg, Surface, Surface2, Border, BorderStrong, Track, Text, TextMuted, TextFaint, Accent, AccentHover, AccentText, AccentSoft, OnAccent, Success, SuccessDot, SuccessSoft, Warn, WarnSoft, Danger, DangerSoft, Shadow);
   - `Token::ALL`;
   - `tokens::color(theme, token) -> Rgba`, a single match holding the ticket's table.
-- [ ] Define the type scale as constants:
+- [x] Define the type scale as constants:
   - title 20, body 14, block text 13, small 12, caption 11 with letter spacing 0.8, monospace 12.5;
   - `CAPTION_LETTER_SPACING`.
-- [ ] Define the radii as constants: checkbox 4, field 5, button 6, card 8, chip 12, tooltip 6.
-- [ ] Define the tooltip shadow: offset 0/2, blur 8.
-- [ ] Add `contrast_ratio(a, b)`, the WCAG relative luminance with sRGB linearisation.
-- [ ] Add `clear_color(Rgb) -> [f32; 4]`, gamma-normalised components (`c / 255`, alpha 1), which is what `egui_glow`'s `clear` needs to show the token exactly.
-- [ ] Tests:
+- [x] Define the radii as constants: checkbox 4, field 5, button 6, card 8, chip 12, tooltip 6.
+- [x] Define the tooltip shadow: offset 0/2, blur 8.
+- [x] Add `contrast_ratio(a, b)`, the WCAG relative luminance with sRGB linearisation.
+- [x] Add `clear_color(Rgb) -> [f32; 4]`, gamma-normalised components (`c / 255`, alpha 1), which is what `egui_glow`'s `clear` needs to show the token exactly.
+- [x] Tests:
   - the full table, light and dark, equals the ticket for every token;
   - every pair in the acceptance list reaches at least 4.5:1 in both themes;
   - `clear_color` of `bg` gives each theme's components / 255.
-- [ ] Run the gates; they must pass before Task 3.
+- [x] Run the gates; they must pass before Task 3.
 
 ### Task 3: Pure layout changes
 
