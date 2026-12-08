@@ -154,18 +154,18 @@ Fix the five defects that the acceptance review of the redesigned main window fo
 - Modify: `crates/app/src/window/view/widgets.rs`
 - Modify: `crates/app/src/window/view/tests.rs` (if a view-level check is needed)
 
-- [ ] in `chip`:
+- [x] in `chip`:
   - allocate `min(fixed + text width, max_width.max(0.0))`
   - when the room after the fixed parts (padding, dot, the two gaps, chevron) cannot hold the elided text, which happens when `elide_end` returns a lone ellipsis wider than the room, leave the text out and report the chip as elided, so `chip_tooltip` carries the full status text
   - paint the fill, dot, text and chevron with a painter clipped to the allocated rect intersected with the current clip rect, so fixed parts that do not fit are clipped
   - the focus outline keeps its `FOCUS_GAP` outside the rect, as on every painted control
-- [ ] add widget tests in both themes, for a room between the fixed width and the fixed width plus the ellipsis, and for a room smaller than the fixed width (including 0):
+- [x] add widget tests in both themes, for a room between the fixed width and the fixed width plus the ellipsis, and for a room smaller than the fixed width (including 0):
   - the response's rect width is at most the room
   - every painted shape's visual bounds, intersected with its clip rect, lie inside the response's rect (within 0.01)
   - no text is painted
   - the record says `elided: true`
-- [ ] keep `the_chip_elides_its_text_to_its_width` and the view's chip tests unchanged, and add a view-level assertion that the chip tooltip is `chip_tooltip(full, true)` when the chip is given too little room, if the existing view tests do not already cover that path
-- [ ] run `cargo test -p sound-babound` and make sure it passes before Task 6
+- [x] keep `the_chip_elides_its_text_to_its_width` and the view's chip tests unchanged, and add a view-level assertion that the chip tooltip is `chip_tooltip(full, true)` when the chip is given too little room, if the existing view tests do not already cover that path
+- [x] run `cargo test -p sound-babound` and make sure it passes before Task 6
 
 ### Task 6: Verify acceptance criteria
 

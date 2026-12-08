@@ -2927,6 +2927,58 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
     }
 }
 
+/// A window too narrow to leave the chip room for even an ellipsis: the
+/// chip shows no text, reports it as elided, and its tooltip leads with
+/// the full status text.
+#[test]
+fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of("[mic]\nenabled = true\n");
+        host.status = MicStatus::Active {
+            device: "Cable".to_string(),
+            capture: CaptureStatus::Disabled,
+        };
+        let full = mic_indicator(true, &host.status).text;
+        let mut view = view(&host);
+        let narrow = Size {
+            width: 300.0,
+            height: MIN_SIZE.height,
+        };
+        frame_sized(&ctx, &mut view, &mut host, narrow, Vec::new());
+        let shapes = painted_frame(&ctx, &mut view, &mut host, narrow);
+        let chip = widgets::records()
+            .into_iter()
+            .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
+            .expect("the chip was recorded");
+        assert!(
+            matches!(chip.look, widgets::Look::Chip { elided: true, .. }),
+            "{theme:?}: {chip:?}"
+        );
+        assert_eq!(
+            view.last_chip_tooltip.as_deref(),
+            Some(chip_tooltip(&full, true).as_str()),
+            "{theme:?}"
+        );
+        // No text of the chip's is painted: its room held not even the
+        // ellipsis.
+        let rect = view.last_chip.expect("the chip was drawn");
+        let inside: Vec<_> = shapes
+            .iter()
+            .filter_map(|(_, shape)| match shape {
+                egui::Shape::Text(text) if rect.contains(text.pos) => {
+                    Some(text.galley.job.text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            inside.is_empty(),
+            "{theme:?}: {inside:?} in the chip at {rect:?}"
+        );
+    }
+}
+
 /// The open report: "Checking…" with the spinner until the probe comes
 /// back, then the report in monospace in a surface-2 inset under the
 /// header row, inside the header panel.

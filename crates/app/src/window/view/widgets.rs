@@ -585,22 +585,41 @@ impl Widget for HotkeyField<'_> {
 /// The indicator chip: its dot, `text` elided at the end so the whole chip
 /// fits `max_width`, and the chevron. Returns the response and whether the
 /// text was elided.
+///
+/// The chip never takes more than `max_width` (a negative one counts as 0).
+/// When the room the fixed parts (the padding, the dot, the two gaps and
+/// the chevron) leave cannot hold even the ellipsis, the text is left out
+/// and the chip reports it as elided, so its tooltip carries the full
+/// text. The fill, the dot, the text and the chevron are painted clipped
+/// to the chip's rect, so fixed parts that do not fit are cut off; the
+/// focus outline keeps its gap outside the rect, as on every control.
 pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Response, bool) {
     let theme = theme_of(ui);
     let font = TextStyle::Button.resolve(ui.style());
     let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+    let max_width = max_width.max(0.0);
     let room = (max_width - fixed).max(0.0);
     let elided = elide_end(text, room, measure(ui, &font));
-    let was_elided = elided.tooltip.is_some();
-    let galley = galley(ui, &elided.text, font);
-    let width = fixed + galley.size().x;
+    let mut was_elided = elided.tooltip.is_some();
+    let laid_out = galley(ui, &elided.text, font);
+    // `elide_end` keeps at least the ellipsis, which may be wider than the
+    // room: then no text is shown at all.
+    let shown = if laid_out.size().x <= room {
+        Some(laid_out)
+    } else {
+        was_elided = true;
+        None
+    };
+    let text_width = shown.as_ref().map_or(0.0, |galley| galley.size().x);
+    let width = (fixed + text_width).min(max_width);
     let response = ui.allocate_response(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
     let focus = (enabled && response.has_focus()).then_some(FOCUS_OUTLINE);
     let rect = response.rect;
     if ui.is_rect_visible(rect) {
-        let painter = painter_of(ui);
+        let outer = painter_of(ui);
+        let painter = outer.with_clip_rect(rect);
         paint_frame(
             &painter,
             theme,
@@ -621,18 +640,20 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
         };
         paint_icon(&painter, icon, dot, dot_color);
         let x = dot.right() + ICON_GAP;
-        let size = galley.size();
-        painter.galley(Pos2::new(x, rect.center().y - size.y / 2.0), galley, ink);
+        if let Some(shown) = shown {
+            let y = rect.center().y - shown.size().y / 2.0;
+            painter.galley(Pos2::new(x, y), shown, ink);
+        }
         let chevron = match look.chevron {
             Chevron::Up => Icon::ChevronUp,
             Chevron::Down => Icon::ChevronDown,
         };
         let at = Rect::from_min_size(
-            Pos2::new(x + size.x + ICON_GAP, rect.center().y - ICON_SIZE / 2.0),
+            Pos2::new(x + text_width + ICON_GAP, rect.center().y - ICON_SIZE / 2.0),
             Vec2::splat(ICON_SIZE),
         );
         paint_icon(&painter, chevron, at, ink);
-        paint_focus(&painter, theme, rect, tokens::CHIP_RADIUS, focus);
+        paint_focus(&outer, theme, rect, tokens::CHIP_RADIUS, focus);
     }
     #[cfg(test)]
     record(
@@ -1702,6 +1723,88 @@ mod tests {
         );
         // The label stays the full text.
         assert_eq!(only(&records).label, text);
+    }
+
+    /// A chip given less room than its fixed parts and the ellipsis
+    /// stays inside that room, paints nothing outside its rect and leaves
+    /// the text out, reporting it as elided.
+    #[test]
+    fn a_chip_with_too_little_room_stays_inside_it() {
+        let text = "Mic on: Sound-Babound Mic, microphone MacBook Pro Microphone";
+        let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+        for theme in THEMES {
+            let ctx = context(theme);
+            let (_, background) = run(&ctx, Vec::new(), |_| {});
+            let mut ellipsis = 0.0;
+            run(&ctx, Vec::new(), |ui| {
+                let font = TextStyle::Button.resolve(ui.style());
+                ellipsis = measure(ui, &font)("\u{2026}");
+            });
+            assert!(ellipsis > 1.0, "{theme:?}: ellipsis {ellipsis}");
+            let rooms = [
+                0.0,
+                1.0,
+                fixed / 2.0,
+                fixed - 1.0,
+                fixed,
+                fixed + ellipsis / 2.0,
+                fixed + ellipsis - 0.5,
+            ];
+            for room in rooms {
+                for state in [IndicatorState::On, IndicatorState::Starting] {
+                    let look = chip_look(state, false);
+                    let mut result = None;
+                    let (records, shapes) = run(&ctx, Vec::new(), |ui| {
+                        result = Some(chip(ui, look, text, room));
+                    });
+                    let (response, was) = result.expect("the chip ran");
+                    let rect = response.rect;
+                    assert!(
+                        rect.width() <= room + 0.01,
+                        "{theme:?} room {room}: {rect:?}"
+                    );
+                    assert!(was, "{theme:?} room {room}");
+                    assert_eq!(
+                        only(&records).look,
+                        Look::Chip { look, elided: true },
+                        "{theme:?} room {room}"
+                    );
+                    let ours = &shapes[background.len()..];
+                    assert!(!ours.is_empty() || room == 0.0, "{theme:?} room {room}");
+                    for clipped in ours {
+                        assert!(
+                            !matches!(clipped.shape, Shape::Text(_)),
+                            "{theme:?} room {room}: text painted {clipped:?}"
+                        );
+                        let visible = clipped
+                            .shape
+                            .visual_bounding_rect()
+                            .intersect(clipped.clip_rect);
+                        if visible.is_negative() {
+                            continue;
+                        }
+                        assert!(
+                            rect.expand(0.01).contains_rect(visible),
+                            "{theme:?} room {room}: {visible:?} outside {rect:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A negative room counts as none: the chip takes no width.
+    #[test]
+    fn a_chip_with_a_negative_room_takes_no_width() {
+        let ctx = context(egui::Theme::Light);
+        let look = chip_look(IndicatorState::Off, false);
+        let mut result = None;
+        run(&ctx, Vec::new(), |ui| {
+            result = Some(chip(ui, look, "Mic off", -20.0));
+        });
+        let (response, was) = result.expect("the chip ran");
+        assert!(response.rect.width() <= 0.01, "{:?}", response.rect);
+        assert!(was);
     }
 
     #[test]
