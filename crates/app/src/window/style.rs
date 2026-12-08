@@ -110,13 +110,17 @@ pub enum ButtonIcon {
     Cross,
 }
 
-/// How a button is drawn. The icon is painted in the text's colour.
+/// How a button is drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ButtonLook {
     pub fill: Option<Token>,
     pub stroke: Option<Outline>,
     pub text: Token,
     pub icon: Option<ButtonIcon>,
+    /// The colour of the icon the button paints (its own, or one the view
+    /// passes, such as "Add sound…"'s plus): the accent on an enabled
+    /// outlined button (Play, a secondary button), otherwise the text's.
+    pub icon_color: Token,
     pub focus: Option<Outline>,
 }
 
@@ -131,11 +135,11 @@ impl ButtonLook {
         };
         let focus = focus_of(state.enabled, state.focused);
         if !state.enabled {
-            // An unplayable row's Play keeps no frame, only its faint
-            // triangle and text, and a bare cross keeps none either; every
-            // other disabled button sits on surface-2.
+            // A bare cross keeps no frame; every other disabled button,
+            // an unplayable row's Play included, sits on surface-2 with
+            // faint content.
             let fill = match kind {
-                ButtonKind::Play { .. } | ButtonKind::Bare => None,
+                ButtonKind::Bare => None,
                 _ => Some(Token::Surface2),
             };
             return ButtonLook {
@@ -143,6 +147,7 @@ impl ButtonLook {
                 stroke: None,
                 text: Token::TextFaint,
                 icon,
+                icon_color: Token::TextFaint,
                 focus,
             };
         }
@@ -170,11 +175,18 @@ impl ButtonLook {
             ),
             ButtonKind::Bare => (lit.then_some(Token::Surface2), None, Token::TextMuted),
         };
+        let icon_color = match kind {
+            ButtonKind::Secondary
+            | ButtonKind::SettingsSwitch { active: false }
+            | ButtonKind::Play { playing: false } => Token::Accent,
+            _ => text,
+        };
         ButtonLook {
             fill,
             stroke,
             text,
             icon,
+            icon_color,
             focus,
         }
     }
@@ -540,7 +552,7 @@ pub struct StatusLineLook {
 /// The look of a status line of `kind`.
 pub fn status_line_look(kind: LineKind) -> StatusLineLook {
     let (marker, text) = match kind {
-        LineKind::Progress => (LineMarker::Spinner(Token::Accent), Token::TextMuted),
+        LineKind::Progress => (LineMarker::Spinner(Token::Accent), Token::Text),
         LineKind::Info => (LineMarker::Dot(Token::TextMuted), Token::TextMuted),
         LineKind::Warning => (LineMarker::Dot(Token::Warn), Token::Warn),
         LineKind::Problem => (LineMarker::Dot(Token::Danger), Token::Danger),
@@ -593,6 +605,7 @@ mod tests {
                 stroke: None,
                 text: Token::OnAccent,
                 icon: None,
+                icon_color: Token::OnAccent,
                 focus: None,
             }
         );
@@ -618,6 +631,7 @@ mod tests {
                 stroke: Some(Outline::plain(Token::BorderStrong)),
                 text: Token::Text,
                 icon: None,
+                icon_color: Token::Accent,
                 focus: None,
             }
         );
@@ -649,6 +663,7 @@ mod tests {
                 stroke: None,
                 text: Token::TextMuted,
                 icon: Some(ButtonIcon::Cross),
+                icon_color: Token::TextMuted,
                 focus: None,
             }
         );
@@ -683,11 +698,13 @@ mod tests {
         assert_eq!(play.fill, Some(Token::Surface));
         assert_eq!(play.stroke, Some(Outline::plain(Token::BorderStrong)));
         assert_eq!(play.text, Token::Text);
+        assert_eq!(play.icon_color, Token::Accent);
         let stop = ButtonLook::of(ButtonKind::Play { playing: true }, ControlState::idle());
         assert_eq!(stop.icon, Some(ButtonIcon::Stop));
         assert_eq!(stop.fill, Some(Token::Accent));
         assert_eq!(stop.stroke, None);
         assert_eq!(stop.text, Token::OnAccent);
+        assert_eq!(stop.icon_color, Token::OnAccent);
     }
 
     #[test]
@@ -696,10 +713,11 @@ mod tests {
             for state in states().into_iter().filter(|state| !state.enabled) {
                 let look = ButtonLook::of(kind, state);
                 assert_eq!(look.text, Token::TextFaint, "{kind:?} {state:?}");
+                assert_eq!(look.icon_color, Token::TextFaint, "{kind:?} {state:?}");
                 assert_eq!(look.stroke, None, "{kind:?} {state:?}");
                 assert_eq!(look.focus, None, "{kind:?} {state:?}");
                 let expected_fill = match kind {
-                    ButtonKind::Play { .. } | ButtonKind::Bare => None,
+                    ButtonKind::Bare => None,
                     _ => Some(Token::Surface2),
                 };
                 assert_eq!(look.fill, expected_fill, "{kind:?} {state:?}");
@@ -1001,7 +1019,7 @@ mod tests {
             status_line_look(LineKind::Progress),
             StatusLineLook {
                 marker: LineMarker::Spinner(Token::Accent),
-                text: Token::TextMuted,
+                text: Token::Text,
             }
         );
         assert_eq!(

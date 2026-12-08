@@ -294,6 +294,14 @@ mod tests {
             (Warn, WarnSoft),
             (Danger, DangerSoft),
             (AccentText, AccentSoft),
+            // The message bar's text and a blank name field's text.
+            (Text, DangerSoft),
+            // The playing row: its name, a "None" hotkey field and the
+            // lines under it.
+            (Text, AccentSoft),
+            (TextMuted, AccentSoft),
+            (Danger, AccentSoft),
+            (Warn, AccentSoft),
             // The inverted tooltip: `bg` text on a `text` fill.
             (Bg, Text),
         ]);

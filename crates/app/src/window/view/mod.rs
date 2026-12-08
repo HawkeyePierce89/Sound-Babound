@@ -30,8 +30,8 @@ use std::time::Instant;
 use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
-    Align, CentralPanel, Color32, Event, FontId, Frame, Label, Layout, Margin, Panel, Rect,
-    RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, TextStyle, Ui, UiBuilder, Vec2,
+    Align, CentralPanel, Color32, Event, Frame, Label, Layout, Margin, Panel, Rect, RichText,
+    ScrollArea, Sense, Shape, Stroke, TextEdit, TextStyle, Ui, UiBuilder, Vec2,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -864,9 +864,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 // window the install button, the note's Dismiss and the
                 // list all stay reachable under the volume panel.
                 #[cfg(test)]
-                {
-                    self.last_notices_rect = None;
-                }
+                self.forget_notice_records();
                 if self.model.banner().is_some() || block.is_some() || note.is_some() {
                     let height = ui.available_height();
                     // The item spacing under the notices, and the toolbar.
@@ -889,9 +887,6 @@ impl<S: AuditionSpawner> WindowView<S> {
                     {
                         self.last_notices_rect = Some(_notices.inner_rect);
                     }
-                } else {
-                    self.device_block(ui, None, &install, presence, &mut intents);
-                    self.install_note(ui, None, &mut intents);
                 }
                 match self.page {
                     Page::List => {
@@ -1222,15 +1217,27 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
     }
 
+    /// Forgets what the last frame recorded of the notices, before this
+    /// frame draws the ones it shows.
+    #[cfg(test)]
+    fn forget_notice_records(&mut self) {
+        self.last_notices_rect = None;
+        self.last_banner = None;
+        self.last_block_rect = None;
+        self.last_block = None;
+        self.last_block_links.clear();
+        self.last_install_button = None;
+        self.last_install_button_text = None;
+        self.last_install_lines.clear();
+        self.last_note = None;
+        self.last_note_rect = None;
+    }
+
     /// The banner of a config file that did not load (a danger card): the
     /// broken-config text, the error in monospace on a danger-soft inset,
     /// then the path in muted monospace, elided in the middle, with Reload
     /// at the right.
     fn banner(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
-        #[cfg(test)]
-        {
-            self.last_banner = None;
-        }
         let Some(banner) = self.model.banner() else {
             return;
         };
@@ -1259,7 +1266,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     // path is the tooltip when it is cut.
                     let reload = widgets::button(ButtonKind::Secondary, None, RELOAD);
                     let room = ui.available_width() - reload.width(ui) - COLUMN_GAP;
-                    let elided = elide_middle(&path, room.max(0.0), measure(ui.ctx(), &mono));
+                    let elided = elide_middle(&path, room.max(0.0), widgets::measure(ui, &mono));
                     let muted = token_color(ui, Token::TextMuted);
                     let shown = RichText::new(&elided.text).font(mono.clone()).color(muted);
                     let label = ui.add(Label::new(shown).truncate());
@@ -1304,15 +1311,6 @@ impl<S: AuditionSpawner> WindowView<S> {
         presence: Presence,
         intents: &mut Vec<Intent>,
     ) {
-        #[cfg(test)]
-        {
-            self.last_block_rect = None;
-            self.last_block = None;
-            self.last_block_links.clear();
-            self.last_install_button = None;
-            self.last_install_button_text = None;
-            self.last_install_lines.clear();
-        }
         let Some(block) = block else {
             return;
         };
@@ -1341,7 +1339,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     Line::TextWithLink { text, link, url } => {
                         let line = RichText::new(*text).color(muted);
                         ui.label(line.text_style(block_style.clone()));
-                        let link = widgets::link(link).text_style(block_style.clone());
+                        let link = widgets::link(link);
                         let response = ui.add(link).tip(url);
                         #[cfg(test)]
                         self.last_block_links.push((*url, response.rect));
@@ -1374,7 +1372,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 }
                 Some(Offer::Link) => {
-                    let link = widgets::link(DOWNLOAD_LINK_TEXT).text_style(block_style.clone());
+                    let link = widgets::link(DOWNLOAD_LINK_TEXT);
                     let response = ui.add(link).tip(VB_CABLE_URL);
                     #[cfg(test)]
                     self.last_block_links.push((VB_CABLE_URL, response.rect));
@@ -1402,11 +1400,6 @@ impl<S: AuditionSpawner> WindowView<S> {
         note: Option<PostInstallNote>,
         intents: &mut Vec<Intent>,
     ) {
-        #[cfg(test)]
-        {
-            self.last_note = None;
-            self.last_note_rect = None;
-        }
         let Some(note) = note else {
             return;
         };
@@ -1491,7 +1484,9 @@ impl<S: AuditionSpawner> WindowView<S> {
     /// every row's, so a frame's intents keep the order they had when the
     /// button sat under the rows.
     fn toolbar(&mut self, ui: &mut Ui) -> Option<Intent> {
-        let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
+        // The whole width: "Add sound…" reaches the window margin, while
+        // the rows under it stop at the scroll gutter.
+        let width = ui.available_width().max(0.0);
         let count = self.model.rows().len().to_string();
         let mut add = None;
         let _bar = ui.allocate_ui_with_layout(
@@ -1637,7 +1632,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             }
             NameLook::Label => {
                 let font = TextStyle::Body.resolve(ui.style());
-                let elided = elide_end(&row.name, columns.name, measure(ui.ctx(), &font));
+                let elided = elide_end(&row.name, columns.name, widgets::measure(ui, &font));
                 let ink = token_color(ui, Token::Text);
                 let response = ui.add(Label::new(RichText::new(elided.text).color(ink)).truncate());
                 if let Some(full) = elided.tooltip {
@@ -2038,20 +2033,6 @@ fn sized_cell(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui)) {
 /// `token` in the theme `ui` shows.
 fn token_color(ui: &Ui, token: Token) -> Color32 {
     theme::color(theme::active_theme(ui.ctx()), token)
-}
-
-/// Measures text in `font`, for the elision helpers.
-fn measure(ctx: &egui::Context, font: &FontId) -> impl Fn(&str) -> f32 {
-    let ctx = ctx.clone();
-    let font = font.clone();
-    move |text: &str| {
-        ctx.fonts_mut(|fonts| {
-            fonts
-                .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
-                .size()
-                .x
-        })
-    }
 }
 
 /// The "Add sound…" picker: one audio file. The shell sets the window as

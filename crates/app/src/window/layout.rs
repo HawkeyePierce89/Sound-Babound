@@ -49,7 +49,6 @@ pub const CONTROL_HEIGHT: f32 = 22.0;
 /// The room kept free at the right of a scrolling list for its scroll bar.
 pub const SCROLL_GUTTER: f32 = 10.0;
 /// The width of a scroll bar's thumb, inside its gutter.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const SCROLL_THUMB: f32 = 4.0;
 
 /// The inner margin of the header and volume panels, on each side.
@@ -59,7 +58,7 @@ pub const VOLUME_ROW_GAP: f32 = 4.0;
 /// The message bar's padding above and below its text.
 pub const MESSAGE_BAR_PADDING: f32 = 8.0;
 /// The most lines the message bar shows; longer text is elided.
-pub const MESSAGE_BAR_LINES: f32 = 2.0;
+pub const MESSAGE_BAR_LINES: usize = 2;
 
 /// The volume panel's label column ("Sounds", "Sounds in call", "My mic
 /// in call").
@@ -212,7 +211,7 @@ pub fn report_cap(window_height: f32, other_fixed: f32, line_height: f32) -> f32
 /// high: at most [`MESSAGE_BAR_LINES`] lines, its padding and the hairline
 /// along its top.
 pub fn message_bar_height(line_height: f32) -> f32 {
-    MESSAGE_BAR_LINES * line_height + 2.0 * MESSAGE_BAR_PADDING + HAIRLINE
+    MESSAGE_BAR_LINES as f32 * line_height + 2.0 * MESSAGE_BAR_PADDING + HAIRLINE
 }
 
 /// The x of a slider handle's centre for `position` on a slider over

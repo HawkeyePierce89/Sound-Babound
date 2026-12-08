@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use babound_engine::{BuildErrorKind, CaptureStatus};
-use egui::FontFamily;
+use egui::{FontFamily, FontId};
 
 use super::*;
 use crate::actions::Soundboard;
@@ -30,6 +30,20 @@ use crate::window::layout::{
     DEFAULT_SIZE, MIN_SIZE, MIN_SLIDER_WIDTH, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
 };
 use crate::window::style::{ButtonLook, CHIP_TOOLTIP, ChipDot, ControlState};
+
+/// Measures text in `font` outside a frame, as the view's elision does.
+fn measure(ctx: &egui::Context, font: &FontId) -> impl Fn(&str) -> f32 {
+    let ctx = ctx.clone();
+    let font = font.clone();
+    move |text: &str| {
+        ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        })
+    }
+}
 
 /// Every egui key either maps to a config key name that a hotkey can use
 /// or is listed as unsupported, so a key egui renames or adds shows up
@@ -3348,12 +3362,20 @@ fn the_toolbar_shows_the_count_and_add_sound_above_the_list() {
         let add = painted(ADD_SOUND);
         assert!(add.enabled);
         assert!(toolbar.contains_rect(add.rect), "{:?}", add.rect);
+        // The button reaches the window margin; the rows stop at the
+        // scroll gutter.
         let last = view.last_rows.last().expect("rows were drawn");
-        assert!((add.rect.right() - last.line.right()).abs() < 1.0);
+        assert!(
+            (add.rect.right() - (last.line.right() + SCROLL_GUTTER)).abs() < 1.0,
+            "{:?} against {:?}",
+            add.rect,
+            last.line
+        );
+        assert!((toolbar.right() - add.rect.right()).abs() < 1.0);
         assert!(matches!(
             add.look,
-            widgets::Look::Button(look) if look.fill == Some(Token::Surface)
-                || look.stroke.is_some()
+            widgets::Look::Button(look)
+                if look == ButtonLook::of(ButtonKind::Secondary, ControlState::idle())
         ));
 
         // While a picker is open, the button takes no click.
@@ -3471,6 +3493,44 @@ fn the_playing_row_shows_stop_on_an_accent_soft_background() {
                 if rect.fill == fill && rect.rect.min == row.line.min)
         });
         assert!(found, "the accent-soft background was painted");
+    }
+}
+
+/// A playing row's background covers the lines under it too, down to
+/// its hairline.
+#[test]
+fn the_playing_row_background_covers_the_lines_under_it() {
+    const CLASH: &str = "[[sound]]\nname = \"Bound\"\npath = \"builtin:demo\"\n\
+        hotkey = \"CmdOrCtrl+Shift+5\"\n\
+        [[sound]]\nname = \"Clash\"\npath = \"builtin:demo\"\n\
+        hotkey = \"CmdOrCtrl+Shift+5\"\n";
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let (ctx, mut view, mut host) = list_view(CLASH, theme);
+        let clash = row_id(&view, "Clash");
+        view.carry_out(Intent::Audition(clash), &mut host);
+        assert_eq!(view.auditions.playing(), Some(clash), "{theme:?}");
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let row = drawn_row(&view, clash);
+        assert_eq!(row.background, Some(Token::AccentSoft));
+        assert_eq!(row.under.len(), 1, "{:?}", row.under);
+        let under_bottom = row.under[0].2.bottom();
+        let fill = theme::color(theme::theme_of(theme), Token::AccentSoft);
+        let output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
+        let background = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == fill && rect.rect.min == row.line.min => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("the accent-soft background was painted");
+        assert!(
+            background.bottom() >= under_bottom - 0.01,
+            "{background:?} stops above the line under the row at {under_bottom}"
+        );
+        assert!((background.right() - row.line.right()).abs() < 0.01);
     }
 }
 
@@ -4703,5 +4763,94 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                 }
             }
         }
+    }
+}
+
+/// At the overloaded minimum size with a broken config and the macOS
+/// driver block (the longest), the banner's Reload, the install button
+/// and the note's Dismiss each come wholly into view as the notices
+/// scroll.
+#[test]
+fn the_banner_and_the_driver_block_stay_reachable_at_the_minimum_size() {
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(VOLUMES);
+        host.presence = Presence::Absent;
+        host.note = Some(PostInstallNote::default());
+        let platform = ViewPlatform {
+            hotkeys_supported: false,
+            ..DRIVER_PLATFORM
+        };
+        let mut view = view_on(&host, platform);
+        frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        host.next_reload = Some(Err(format!(
+            "TOML parse error at line 3, column 7\n{}",
+            "expected `=`, found a newline\n".repeat(6)
+        )));
+        view.carry_out(Intent::Reload, &mut host);
+        view.message = Some("could not decode the file ".repeat(200));
+        for _ in 0..3 {
+            frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        }
+        assert!(view.last_banner.is_some(), "{theme:?}: the banner shows");
+        assert_eq!(
+            view.last_install_button_text,
+            Some(DRIVER_INSTALL_BUTTON),
+            "{theme:?}"
+        );
+
+        let mut reload_seen = EdgesSeen::default();
+        let mut button_seen = EdgesSeen::default();
+        let mut dismiss_seen = EdgesSeen::default();
+        for _ in 0..300 {
+            let notices = view.last_notices_rect.expect("the notices");
+            assert!(notices.height() > 0.0, "{theme:?}: {notices:?}");
+            let reload = view.last_banner.as_ref().expect("the banner").reload;
+            let (button, _) = view.last_install_button.expect("the button");
+            let (_, dismiss) = view.last_note.clone().expect("the note");
+            reload_seen.see(reload, notices);
+            button_seen.see(button, notices);
+            dismiss_seen.see(dismiss, notices);
+            scroll_down_at(&ctx, &mut view, &mut host, notices.center(), 5.0, 1);
+        }
+        assert!(reload_seen.both(), "{theme:?}: Reload came into view");
+        assert!(
+            button_seen.both(),
+            "{theme:?}: the install button came into view"
+        );
+        assert!(dismiss_seen.both(), "{theme:?}: Dismiss came into view");
+    }
+}
+
+/// Tab moves the keyboard focus through a row in its drawing order: Play,
+/// the name field, the hotkey field, then remove.
+#[test]
+fn tab_moves_through_a_row_play_name_hotkey_remove() {
+    let (ctx, mut view, mut host) = list_view(WITH_MINE, egui::Theme::Light);
+    let mine = row_id(&view, "Mine");
+    let row = drawn_row(&view, mine);
+    let id_at = |rect: egui::Rect| {
+        widgets::records()
+            .into_iter()
+            .find(|record| rect.contains(record.rect.center()))
+            .map(|record| record.id)
+    };
+    let play = id_at(row.play).expect("Play was drawn");
+    let hotkey = id_at(row.hotkey).expect("the hotkey field was drawn");
+    let remove = id_at(row.remove.expect("Mine is removable")).expect("remove was drawn");
+    let name = egui::Id::unique(("sound-name", mine));
+
+    ctx.memory_mut(|memory| memory.request_focus(play));
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(play));
+    for expected in [name, hotkey, remove] {
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(expected));
     }
 }

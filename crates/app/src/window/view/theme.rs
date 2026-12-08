@@ -231,33 +231,26 @@ fn tip_text(theme: Theme, text: &str) -> RichText {
         .color(color(theme, Token::Bg))
 }
 
-/// Shows `text` as `response`'s tooltip while it is hovered and enabled.
-pub fn tip(response: Response, text: &str) -> Response {
-    let text = tip_text(active_theme(&response.ctx), text);
-    response.on_hover_text(text)
-}
-
-/// Shows `text` as `response`'s tooltip while it is hovered and disabled.
-pub fn disabled_tip(response: Response, text: &str) -> Response {
-    let text = tip_text(active_theme(&response.ctx), text);
-    response.on_disabled_hover_text(text)
-}
-
-/// [`tip`] and [`disabled_tip`] as methods, so they chain like egui's own.
+/// The window's tooltips, as methods, so they chain like egui's own: the
+/// text small, in the `bg` token, on the inverted frame.
 pub trait Tips {
-    /// [`tip`].
+    /// Shows `text` as the tooltip while the response is hovered and
+    /// enabled.
     fn tip(self, text: &str) -> Self;
-    /// [`disabled_tip`].
+    /// Shows `text` as the tooltip while the response is hovered and
+    /// disabled.
     fn disabled_tip(self, text: &str) -> Self;
 }
 
 impl Tips for Response {
     fn tip(self, text: &str) -> Self {
-        tip(self, text)
+        let text = tip_text(active_theme(&self.ctx), text);
+        self.on_hover_text(text)
     }
 
     fn disabled_tip(self, text: &str) -> Self {
-        disabled_tip(self, text)
+        let text = tip_text(active_theme(&self.ctx), text);
+        self.on_disabled_hover_text(text)
     }
 }
 

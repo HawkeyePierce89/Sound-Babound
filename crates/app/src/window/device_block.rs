@@ -272,8 +272,6 @@ impl InstallLines {
     /// otherwise warn while one shows a warning, otherwise accent (the
     /// offer, a link-only, hint-only or custom block, an install in
     /// progress).
-    // The view's notice cards take it up; until then only the tests read it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn tone(&self) -> CardTone {
         let has = |kind| self.lines.iter().any(|line| line.kind == kind);
         if has(LineKind::Problem) {

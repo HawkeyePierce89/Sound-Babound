@@ -30,7 +30,9 @@ use egui::{
 };
 
 use super::theme::{self, color};
-use crate::window::layout::{CONTROL_HEIGHT, ELLIPSIS, HAIRLINE, elide_end, slider_handle_x};
+use crate::window::layout::{
+    CONTROL_HEIGHT, ELLIPSIS, HAIRLINE, MESSAGE_BAR_LINES, elide_end, slider_handle_x,
+};
 use crate::window::style::{
     ButtonIcon, ButtonKind, ButtonLook, CardTone, CheckboxLook, Chevron, ChipDot, ChipLook,
     ControlState, Dash, FOCUS_OUTLINE, FieldFont, HotkeyFieldLook, LineMarker, Outline,
@@ -89,9 +91,6 @@ pub const CARD_PADDING: f32 = 12.0;
 
 /// The width of the tone bar down a notice card's left edge, in points.
 pub const CARD_BAR_WIDTH: f32 = 3.0;
-
-/// The rows the message bar's text takes at most.
-pub const MESSAGE_ROWS: usize = 2;
 
 /// A dashed outline's dash and gap, in points.
 const DASH: (f32, f32) = (3.0, 2.0);
@@ -308,7 +307,7 @@ fn galley(ui: &Ui, text: &str, font: FontId) -> Arc<Galley> {
 }
 
 /// Measures text in `font`, for the elision helpers.
-fn measure(ui: &Ui, font: &FontId) -> impl Fn(&str) -> f32 {
+pub(super) fn measure(ui: &Ui, font: &FontId) -> impl Fn(&str) -> f32 {
     let painter = ui.painter().clone();
     let font = font.clone();
     move |text: &str| galley_width(&painter, text, &font)
@@ -435,7 +434,7 @@ impl Widget for PaintedButton<'_> {
                     Pos2::new(x, rect.center().y - ICON_SIZE / 2.0),
                     Vec2::splat(ICON_SIZE),
                 );
-                paint_icon(&painter, icon, at, ink);
+                paint_icon(&painter, icon, at, color(theme, look.icon_color));
                 x += icon_width;
             }
             if let Some(text) = text {
@@ -641,33 +640,21 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
     (response, was_elided)
 }
 
-/// A link: `text` in accent-text, underlined while hovered, with the
-/// pointing hand.
+/// A link: `text` in accent-text and the block font (the lines it sits
+/// among), underlined while hovered, with the pointing hand.
 pub struct Link<'a> {
     text: &'a str,
-    style: TextStyle,
 }
 
-/// A link reading `text`, in the body font.
+/// A link reading `text`.
 pub fn link(text: &str) -> Link<'_> {
-    Link {
-        text,
-        style: TextStyle::Body,
-    }
-}
-
-impl Link<'_> {
-    /// In `style`'s font rather than the body's.
-    pub fn text_style(mut self, style: TextStyle) -> Self {
-        self.style = style;
-        self
-    }
+    Link { text }
 }
 
 impl Widget for Link<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let theme = theme_of(ui);
-        let font = self.style.resolve(ui.style());
+        let font = TextStyle::Name(theme::BLOCK_STYLE.into()).resolve(ui.style());
         let text = galley(ui, self.text, font);
         let response = ui.allocate_response(text.size(), Sense::click());
         let enabled = ui.is_enabled();
@@ -912,7 +899,7 @@ pub fn card<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> Inne
 }
 
 /// The message bar's text: `text` in the text colour and the body font,
-/// wrapped to `width`, at most [`MESSAGE_ROWS`] rows and elided at the end
+/// wrapped to `width`, at most [`MESSAGE_BAR_LINES`] rows and elided at the end
 /// past them. Returns the response and whether the text was elided.
 pub fn message_text(ui: &mut Ui, text: &str, width: f32) -> (Response, bool) {
     let theme = theme_of(ui);
@@ -922,7 +909,7 @@ pub fn message_text(ui: &mut Ui, text: &str, width: f32) -> (Response, bool) {
     let mut job = LayoutJob::simple(text.to_owned(), font, ink, width);
     job.wrap = TextWrapping {
         max_width: width,
-        max_rows: MESSAGE_ROWS,
+        max_rows: MESSAGE_BAR_LINES,
         break_anywhere: false,
         overflow_character: Some(ELLIPSIS),
     };
@@ -1130,6 +1117,40 @@ mod tests {
         let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         (records(), shapes)
+    }
+
+    /// A disabled button paints its look's colours as they are: egui's
+    /// disabled fade, which would wash the faint text out further, is
+    /// undone by `painter_of`.
+    #[test]
+    fn a_disabled_button_paints_its_look_at_full_opacity() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            let (records, shapes) = run(&ctx, Vec::new(), |ui| {
+                ui.add_enabled(false, button(ButtonKind::Secondary, None, "Reload"));
+            });
+            let rect = only(&records).rect;
+            let ours = theme::theme_of(theme);
+            let surface = color(ours, Token::Surface2);
+            let faint = color(ours, Token::TextFaint);
+            let mut fill_found = false;
+            let mut text_found = false;
+            for clipped in &shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.rect == rect => {
+                        assert_eq!(shape.fill, surface, "{theme:?}");
+                        fill_found = true;
+                    }
+                    egui::Shape::Text(text) if rect.contains(text.pos) => {
+                        assert_eq!(text.opacity_factor, 1.0, "{theme:?}");
+                        assert_eq!(text.fallback_color, faint, "{theme:?}");
+                        text_found = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(fill_found && text_found, "{theme:?}: {shapes:?}");
+        }
     }
 
     fn only(records: &[Record]) -> &Record {
