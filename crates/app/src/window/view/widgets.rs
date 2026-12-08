@@ -21,17 +21,20 @@ use std::sync::Arc;
 
 use egui::epaint::{CircleShape, PathShape};
 use egui::style::HandleShape;
+use egui::text::TextWrapping;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontId, Galley, Painter, Pos2, Rect, Response, Role, Sense,
-    Shape, Slider, SliderClamping, Stroke, StrokeKind, TextStyle, Ui, Vec2, Widget, WidgetInfo,
+    Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, InnerResponse, Margin, Painter, Pos2,
+    Rect, Response, Role, Sense, Shape, Slider, SliderClamping, Stroke, StrokeKind, TextStyle, Ui,
+    Vec2, Widget, WidgetInfo,
 };
 
 use super::theme::{self, color};
-use crate::window::layout::{CONTROL_HEIGHT, elide_end, slider_handle_x};
+use crate::window::layout::{CONTROL_HEIGHT, ELLIPSIS, HAIRLINE, elide_end, slider_handle_x};
 use crate::window::style::{
-    ButtonIcon, ButtonKind, ButtonLook, CheckboxLook, Chevron, ChipDot, ChipLook, ControlState,
-    Dash, FOCUS_OUTLINE, FieldFont, HotkeyFieldLook, Outline, STRONG_OUTLINE_WIDTH, SliderLook,
+    ButtonIcon, ButtonKind, ButtonLook, CardTone, CheckboxLook, Chevron, ChipDot, ChipLook,
+    ControlState, Dash, FOCUS_OUTLINE, FieldFont, HotkeyFieldLook, LineMarker, Outline,
+    STRONG_OUTLINE_WIDTH, SliderLook, StatusLineLook,
 };
 use crate::window::tokens::{self, Theme, Token};
 
@@ -73,6 +76,18 @@ const LINE_PADDING: f32 = 2.0;
 
 /// The gap between a caption and its suffix, in points.
 const CAPTION_SUFFIX_GAP: f32 = 10.0;
+
+/// The side of a status line's mark (its spinner), in points.
+const STATUS_MARK_SIZE: f32 = 12.0;
+
+/// A notice card's padding, in points.
+const CARD_PADDING: f32 = 12.0;
+
+/// The width of the tone bar down a notice card's left edge, in points.
+pub const CARD_BAR_WIDTH: f32 = 3.0;
+
+/// The rows the message bar's text takes at most.
+pub const MESSAGE_ROWS: usize = 2;
 
 /// A dashed outline's dash and gap, in points.
 const DASH: (f32, f32) = (3.0, 2.0);
@@ -626,17 +641,29 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
 /// pointing hand.
 pub struct Link<'a> {
     text: &'a str,
+    style: TextStyle,
 }
 
-/// A link reading `text`.
+/// A link reading `text`, in the body font.
 pub fn link(text: &str) -> Link<'_> {
-    Link { text }
+    Link {
+        text,
+        style: TextStyle::Body,
+    }
+}
+
+impl Link<'_> {
+    /// In `style`'s font rather than the body's.
+    pub fn text_style(mut self, style: TextStyle) -> Self {
+        self.style = style;
+        self
+    }
 }
 
 impl Widget for Link<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let theme = theme_of(ui);
-        let font = TextStyle::Body.resolve(ui.style());
+        let font = self.style.resolve(ui.style());
         let text = galley(ui, self.text, font);
         let response = ui.allocate_response(text.size(), Sense::click());
         let enabled = ui.is_enabled();
@@ -738,11 +765,49 @@ pub fn icon(ui: &mut Ui, icon: Icon, token: Token) -> Response {
 /// small dot in the same tone centred on its first row: a problem or the
 /// "saved but unavailable" note under a row.
 pub fn dot_line(ui: &mut Ui, tone: Token, text: &str, width: f32) -> Response {
-    let theme = theme_of(ui);
-    let ink = color(theme, tone);
     let font = TextStyle::Small.resolve(ui.style());
+    let marker = LineMarker::Dot(tone);
+    let response = marked_line(ui, marker, FIELD_DOT_SIZE, tone, font, text, width);
+    #[cfg(test)]
+    record(text, &response, Look::DotLine(tone));
+    response
+}
+
+/// A status line of a notice card, `width` points wide, wrapped, in the
+/// block font: its look's mark (the spinner or a dot) centred on its first
+/// row, then `text` in its look's colour.
+pub fn status_line(ui: &mut Ui, look: StatusLineLook, text: &str, width: f32) -> Response {
+    let font = TextStyle::Name(theme::BLOCK_STYLE.into()).resolve(ui.style());
+    let response = marked_line(
+        ui,
+        look.marker,
+        STATUS_MARK_SIZE,
+        look.text,
+        font,
+        text,
+        width,
+    );
+    #[cfg(test)]
+    record(text, &response, Look::StatusLine(look));
+    response
+}
+
+/// A line of `text` in `ink` and `font`, `width` points wide, wrapped,
+/// after `marker` in a column `mark_width` points wide, centred on its
+/// first row. A spinner asks for the next frame while it shows.
+fn marked_line(
+    ui: &mut Ui,
+    marker: LineMarker,
+    mark_width: f32,
+    ink: Token,
+    font: FontId,
+    text: &str,
+    width: f32,
+) -> Response {
+    let theme = theme_of(ui);
+    let ink = color(theme, ink);
     let first_row = ui.fonts_mut(|fonts| fonts.row_height(&font));
-    let indent = FIELD_DOT_SIZE + ICON_GAP;
+    let indent = mark_width + ICON_GAP;
     let wrap = (width - indent).max(0.0);
     let galley = ui.painter().layout(text.to_owned(), font, ink, wrap);
     let height = galley.size().y.max(first_row) + 2.0 * LINE_PADDING;
@@ -751,16 +816,102 @@ pub fn dot_line(ui: &mut Ui, tone: Token, text: &str, width: f32) -> Response {
     if ui.is_rect_visible(rect) {
         let painter = painter_of(ui);
         let top = rect.top() + LINE_PADDING;
-        let dot = Rect::from_center_size(
-            Pos2::new(rect.left() + FIELD_DOT_SIZE / 2.0, top + first_row / 2.0),
-            Vec2::splat(FIELD_DOT_SIZE),
-        );
-        paint_icon(&painter, Icon::Dot, dot, ink);
+        let centre = Pos2::new(rect.left() + mark_width / 2.0, top + first_row / 2.0);
+        match marker {
+            LineMarker::Dot(token) => {
+                let dot = Rect::from_center_size(centre, Vec2::splat(FIELD_DOT_SIZE));
+                paint_icon(&painter, Icon::Dot, dot, color(theme, token));
+            }
+            LineMarker::Spinner(token) => {
+                let mark = Rect::from_center_size(centre, Vec2::splat(mark_width));
+                let angle = spinner_angle(ui.input(|input| input.time));
+                paint_spinner(&painter, mark, angle, color(theme, token));
+                ui.ctx().request_repaint();
+            }
+        }
         painter.galley(Pos2::new(rect.left() + indent, top), galley, ink);
     }
-    #[cfg(test)]
-    record(text, &response, Look::DotLine(tone));
     response
+}
+
+/// A notice card labelled `label` (for accesskit and the tests): `add`'s
+/// content on a surface fill with a border hairline, radius 8, and a bar
+/// [`CARD_BAR_WIDTH`] points wide down its left edge in `tone`'s colour.
+/// The card takes the whole width it is given.
+pub fn notice_card<R>(
+    ui: &mut Ui,
+    label: &str,
+    tone: CardTone,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<R> {
+    let theme = theme_of(ui);
+    let padding = CARD_PADDING as i8;
+    let margin = Margin {
+        left: (CARD_PADDING + CARD_BAR_WIDTH) as i8,
+        right: padding,
+        top: padding,
+        bottom: padding,
+    };
+    let shown = Frame::new()
+        .fill(color(theme, Token::Surface))
+        .stroke(Stroke::new(HAIRLINE, color(theme, Token::Border)))
+        .corner_radius(tokens::CARD_RADIUS)
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        });
+    let rect = shown.response.rect;
+    shown
+        .response
+        .widget_info(|| WidgetInfo::labeled(Role::Group, true, label));
+    if ui.is_rect_visible(rect) {
+        // The card's rounded shape, clipped to its left edge: the bar
+        // follows the card's corners.
+        let edge = Rect::from_min_max(
+            rect.left_top(),
+            Pos2::new(rect.left() + CARD_BAR_WIDTH, rect.bottom()),
+        );
+        let painter = painter_of(ui).with_clip_rect(edge.intersect(ui.clip_rect()));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(tokens::CARD_RADIUS),
+            color(theme, tone.bar()),
+        );
+    }
+    #[cfg(test)]
+    record(label, &shown.response, Look::Card(tone));
+    shown
+}
+
+/// The message bar's text: `text` in the text colour and the body font,
+/// wrapped to `width`, at most [`MESSAGE_ROWS`] rows and elided at the end
+/// past them. Returns the response and whether the text was elided.
+pub fn message_text(ui: &mut Ui, text: &str, width: f32) -> (Response, bool) {
+    let theme = theme_of(ui);
+    let ink = color(theme, Token::Text);
+    let font = TextStyle::Body.resolve(ui.style());
+    let width = width.max(0.0);
+    let mut job = LayoutJob::simple(text.to_owned(), font, ink, width);
+    job.wrap = TextWrapping {
+        max_width: width,
+        max_rows: MESSAGE_ROWS,
+        break_anywhere: false,
+        overflow_character: Some(ELLIPSIS),
+    };
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    #[cfg(test)]
+    let rows = galley.rows.len();
+    let response = ui.allocate_response(Vec2::new(width, galley.size().y), Sense::hover());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, enabled, text));
+    if ui.is_rect_visible(response.rect) {
+        painter_of(ui).galley(response.rect.min, galley, ink);
+    }
+    #[cfg(test)]
+    record(text, &response, Look::Message { elided, rows });
+    (response, elided)
 }
 
 /// Makes egui's own slider drawing invisible: its rail, fill and handle.
@@ -860,6 +1011,16 @@ pub enum Look {
     },
     /// A line under a row, with its tone.
     DotLine(Token),
+    /// A status line of a notice card.
+    StatusLine(StatusLineLook),
+    /// A notice card, with its tone.
+    Card(CardTone),
+    /// The message bar's text: whether it was elided and how many rows it
+    /// took.
+    Message {
+        elided: bool,
+        rows: usize,
+    },
 }
 
 /// One painted widget as a frame drew it, for the tests.

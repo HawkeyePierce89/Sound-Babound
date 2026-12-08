@@ -285,26 +285,26 @@ The overloaded 460x380 case was decided earlier, as follows.
 **Files:**
 - Modify: `crates/app/src/window/view/mod.rs`, view tests
 
-- [ ] A notice card is a `Frame`: surface fill, radius 8, border stroke, and a 3-wide bar down its left edge in the card's tone.
-- [ ] The banner (danger card):
+- [x] A notice card is a `Frame`: surface fill, radius 8, border stroke, and a 3-wide bar down its left edge in the card's tone.
+- [x] The banner (danger card):
   - `BROKEN_TEXT`;
   - the error text in monospace on a danger-soft inset;
   - the path in muted monospace, `elide_middle` measured with the monospace font;
   - Reload (secondary) at the bottom right.
-- [ ] The missing-device block, toned by `InstallLines::tone()`:
+- [x] The missing-device block, toned by `InstallLines::tone()`:
   - its lines at 13, the links in accent-text;
   - the status lines with their kind's icon and colour;
   - the install button (primary) at the bottom left.
-- [ ] The post-install note (success card), with Dismiss (secondary, outlined) at the bottom right and its warn and danger lines as now.
-- [ ] The notices scroll area uses `layout::notices_cap` with the toolbar's height on the list page.
-- [ ] The message bar: a bottom panel, full width, danger-soft with a danger top border, the painted `!` circle, the text limited to two rows and elided at the end (`TextWrapping { max_rows: 2, overflow_character: '…' }`, with the full text as its tooltip when elided), and the painted cross to dismiss (tooltip "Dismiss").
-- [ ] Tests:
+- [x] The post-install note (success card), with Dismiss (secondary, outlined) at the bottom right and its warn and danger lines as now.
+- [x] The notices scroll area uses `layout::notices_cap` with the toolbar's height on the list page.
+- [x] The message bar: a bottom panel, full width, danger-soft with a danger top border, the painted `!` circle, the text limited to two rows and elided at the end (`TextWrapping { max_rows: 2, overflow_character: '…' }`, with the full text as its tooltip when elided), and the painted cross to dismiss (tooltip "Dismiss").
+- [x] Tests:
   - every card tone, and every status line kind and its icon, for the VB-CABLE states and the driver states (recorded looks);
   - the banner's monospace error and its elided path;
   - the note's Dismiss button;
   - the message bar: a short message, and a several-kilobyte message (two rows, elided, the tooltip recorded);
   - the existing block, note and link tests updated only where they asserted the old frame or colours.
-- [ ] Run the gates; they must pass before Task 10.
+- [x] Run the gates; they must pass before Task 10.
 
 ### Task 10: Settings page
 

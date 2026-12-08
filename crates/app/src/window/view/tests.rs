@@ -29,7 +29,7 @@ use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
 use crate::window::layout::{
     DEFAULT_SIZE, MIN_SIZE, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
 };
-use crate::window::style::{CHIP_TOOLTIP, ChipDot};
+use crate::window::style::{ButtonLook, CHIP_TOOLTIP, ChipDot, ControlState};
 
 /// Every egui key either maps to a config key name that a hotkey can use
 /// or is listed as unsupported, so a key egui renames or adds shows up
@@ -3679,4 +3679,443 @@ fn a_click_after_typing_a_name_saves_the_rename_first() {
     click_pos(&ctx, &mut view, &mut host, add);
     assert_eq!(host.edits, vec![rename(&original)]);
     assert_eq!(*host.log.borrow(), ["edit", "picker"]);
+}
+
+/// Every shape of `shapes`, nested ones included, with its clip rect.
+fn flat_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, egui::Shape)> {
+    fn walk(clip: egui::Rect, shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Shape)>) {
+        if let egui::Shape::Vec(shapes) = shape {
+            for shape in shapes {
+                walk(clip, shape, out);
+            }
+        } else {
+            out.push((clip, shape.clone()));
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        walk(clipped.clip_rect, &clipped.shape, &mut out);
+    }
+    out
+}
+
+/// Runs one frame of `view` and returns what it painted.
+fn painted_frame(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+) -> Vec<(egui::Rect, egui::Shape)> {
+    let mut output = ctx.run_ui(input_sized(size, Vec::new()), |ui| view.ui(ui, host));
+    let shapes = std::mem::take(&mut output.shapes);
+    output.drop_without_applying_deltas();
+    flat_shapes(&shapes)
+}
+
+/// The texts painted in `shapes`, each with its first section's font and
+/// colour.
+fn painted_texts(shapes: &[(egui::Rect, egui::Shape)]) -> Vec<(String, FontId, Color32)> {
+    shapes
+        .iter()
+        .filter_map(|(_, shape)| match shape {
+            egui::Shape::Text(text) => {
+                let format = &text.galley.job.sections.first()?.format;
+                // A galley laid out in the placeholder colour takes the
+                // painter's.
+                let color = match text.override_text_color {
+                    Some(color) => color,
+                    None if format.color == Color32::PLACEHOLDER => text.fallback_color,
+                    None => format.color,
+                };
+                Some((text.galley.job.text.clone(), format.font_id.clone(), color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The card labelled `label` the last frame drew, with its tone.
+fn card(label: &str) -> (CardTone, egui::Rect) {
+    let record = painted(label);
+    match record.look {
+        widgets::Look::Card(tone) => (tone, record.rect),
+        look => panic!("{label} is a {look:?}"),
+    }
+}
+
+/// A card's frame and its bar as painted: the surface fill with the border
+/// stroke and radius 8 over the card's rect, and the tone's fill clipped to
+/// the 3 points down its left edge.
+fn assert_card_painted(
+    shapes: &[(egui::Rect, egui::Shape)],
+    theme: egui::Theme,
+    rect: egui::Rect,
+    tone: CardTone,
+) {
+    let theme = theme::theme_of(theme);
+    let frame = shapes.iter().any(|(_, shape)| match shape {
+        egui::Shape::Rect(shape) => {
+            shape.rect == rect
+                && shape.fill == theme::color(theme, Token::Surface)
+                && shape.stroke == Stroke::new(HAIRLINE, theme::color(theme, Token::Border))
+                && shape.corner_radius == egui::CornerRadius::same(tokens::CARD_RADIUS)
+        }
+        _ => false,
+    });
+    assert!(frame, "the card's frame at {rect:?}");
+    let bar = shapes.iter().any(|(clip, shape)| match shape {
+        egui::Shape::Rect(shape) => {
+            shape.fill == theme::color(theme, tone.bar())
+                && (clip.left() - rect.left()).abs() < 0.01
+                && (clip.width() - widgets::CARD_BAR_WIDTH).abs() < 0.01
+        }
+        _ => false,
+    });
+    assert!(bar, "the {tone:?} bar down {rect:?}");
+}
+
+/// The status lines the last frame drew, with their looks.
+fn status_lines() -> Vec<(String, StatusLineLookOf)> {
+    widgets::records()
+        .into_iter()
+        .filter_map(|record| match record.look {
+            widgets::Look::StatusLine(look) => Some((record.label, look)),
+            _ => None,
+        })
+        .collect()
+}
+
+type StatusLineLookOf = crate::window::style::StatusLineLook;
+
+/// Every VB-CABLE and driver install state draws its block as a card in
+/// the install lines' tone, each status line with its kind's mark and
+/// colour, in both themes.
+#[test]
+fn every_install_state_draws_its_card_tone_and_line_kinds() {
+    let mut tones = HashSet::new();
+    let mut kinds = HashSet::new();
+    for theme in THEMES {
+        for (platform, state) in every_install_state()
+            .into_iter()
+            .map(|state| (PLATFORM, state))
+            .chain(
+                every_install_state()
+                    .into_iter()
+                    .map(|state| (DRIVER_PLATFORM, state)),
+            )
+        {
+            if matches!(state, InstallState::Installed { .. }) {
+                continue;
+            }
+            let running = device_block::activity(&state) == InstallActivity::Running;
+            let install = InstallView {
+                state: state.clone(),
+                running,
+            };
+            let presence = if running {
+                Presence::Unknown
+            } else {
+                Presence::Absent
+            };
+            let ctx = themed(theme);
+            let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+            host.presence = presence;
+            host.install = install.clone();
+            let mut view = view_on(&host, platform);
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
+            let lines = device_block::install_lines(&install);
+            let (tone, rect) = card(BLOCK_LABEL);
+            assert_eq!(tone, lines.tone(), "{state:?}");
+            assert_eq!(Some(rect), view.last_block_rect);
+            assert_card_painted(&shapes, theme, rect, tone);
+            let expected: Vec<_> = lines
+                .lines
+                .iter()
+                .map(|line| (line.text.clone(), status_line_look(line.kind)))
+                .collect();
+            assert_eq!(status_lines(), expected, "{state:?}");
+            for line in &lines.lines {
+                kinds.insert(format!("{:?}", line.kind));
+                // The line's text is painted in its look's colour.
+                let look = status_line_look(line.kind);
+                let ink = theme::color(theme::theme_of(theme), look.text);
+                assert!(
+                    painted_texts(&shapes)
+                        .iter()
+                        .any(|(text, _, color)| *text == line.text && *color == ink),
+                    "{state:?}: {}",
+                    line.text
+                );
+            }
+            tones.insert(format!("{tone:?}"));
+        }
+    }
+    for tone in ["Danger", "Warn", "Accent"] {
+        assert!(tones.contains(tone), "{tone} in {tones:?}");
+    }
+    for kind in ["Progress", "Info", "Warning", "Problem"] {
+        assert!(kinds.contains(kind), "{kind} in {kinds:?}");
+    }
+}
+
+/// The block's links are painted in accent-text at the block's size.
+#[test]
+fn the_block_links_are_accent_text_at_the_block_size() {
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.presence = Presence::Absent;
+        let platform = ViewPlatform {
+            offer: Offer::Link,
+            ..PLATFORM
+        };
+        let mut view = view_on(&host, platform);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
+        let links: Vec<_> = widgets::records()
+            .into_iter()
+            .filter(|record| record.look == widgets::Look::Link)
+            .collect();
+        assert_eq!(links.len(), 2, "{links:?}");
+        let ink = theme::color(theme::theme_of(theme), Token::AccentText);
+        for link in links {
+            let (_, font, color) = painted_texts(&shapes)
+                .into_iter()
+                .find(|(text, _, _)| *text == link.label)
+                .expect("the link's text was painted");
+            assert_eq!(color, ink);
+            assert_eq!(font.size, tokens::BLOCK_SIZE);
+        }
+    }
+}
+
+/// A broken config shows the banner as a danger card: its error in
+/// monospace danger text on the danger-soft inset, the path in muted
+/// monospace elided in the middle (the full path as its tooltip) and
+/// Reload, a secondary button, at the right inside the card.
+#[test]
+fn the_banner_shows_its_monospace_error_and_its_elided_path() {
+    let long = format!("/Users/someone/{}/config.toml", "deep/".repeat(40));
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.state = ConfigState::Broken {
+            error: "TOML parse error at line 14".to_owned(),
+            path: PathBuf::from(&long),
+        };
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
+        let banner = view.last_banner.clone().expect("the banner was drawn");
+        let (tone, rect) = card(BANNER_LABEL);
+        assert_eq!(tone, CardTone::Danger);
+        assert_eq!(rect, banner.card);
+        assert_card_painted(&shapes, theme, rect, tone);
+        assert!(rect.contains_rect(banner.inset));
+        assert!(rect.contains_rect(banner.reload));
+
+        let themed = theme::theme_of(theme);
+        let inset = shapes.iter().any(|(_, shape)| match shape {
+            egui::Shape::Rect(shape) => {
+                shape.rect == banner.inset && shape.fill == theme::color(themed, Token::DangerSoft)
+            }
+            _ => false,
+        });
+        assert!(inset, "the danger-soft inset");
+        let texts = painted_texts(&shapes);
+        let (_, font, color) = texts
+            .iter()
+            .find(|(text, _, _)| text == "TOML parse error at line 14")
+            .expect("the error was painted");
+        assert_eq!(font.family, FontFamily::Monospace);
+        assert_eq!(*color, theme::color(themed, Token::Danger));
+
+        assert_ne!(banner.path, long);
+        assert!(
+            banner.path.contains(crate::window::layout::ELLIPSIS),
+            "{}",
+            banner.path
+        );
+        assert!(banner.path.ends_with("config.toml"), "{}", banner.path);
+        assert_eq!(banner.path_tooltip.as_deref(), Some(long.as_str()));
+        let (_, font, color) = texts
+            .iter()
+            .find(|(text, _, _)| *text == banner.path)
+            .expect("the path was painted");
+        assert_eq!(font.family, FontFamily::Monospace);
+        assert_eq!(*color, theme::color(themed, Token::TextMuted));
+        let width = measure(&ctx, font)(&banner.path);
+        assert!(
+            width <= banner.path_room + 0.01,
+            "{width} > {}",
+            banner.path_room
+        );
+
+        let reload = painted(RELOAD);
+        assert_eq!(reload.rect, banner.reload);
+        assert!(matches!(
+            reload.look,
+            widgets::Look::Button(look) if look == ButtonLook::of(ButtonKind::Secondary, ControlState::idle())
+        ));
+        // At the right of the card, inside its padding.
+        assert!(
+            rect.right() - banner.reload.right() <= 13.0,
+            "{:?}",
+            banner.reload
+        );
+    }
+}
+
+/// The note is a success card with its warn and danger lines as status
+/// lines and Dismiss, a secondary button, at the bottom right; Dismiss
+/// dismisses it.
+#[test]
+fn the_note_is_a_success_card_with_dismiss_at_the_bottom_right() {
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.note = Some(PostInstallNote {
+            enable_error: Some("the config is read-only".to_owned()),
+            capture_denied: true,
+        });
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
+        let (tone, rect) = card(NOTE_LABEL);
+        assert_eq!(tone, CardTone::Success);
+        assert_eq!(Some(rect), view.last_note_rect);
+        assert_card_painted(&shapes, theme, rect, tone);
+        assert_eq!(
+            status_lines(),
+            [
+                (
+                    MIC_ACCESS_DENIED_NOTE.to_owned(),
+                    status_line_look(LineKind::Warning)
+                ),
+                (
+                    device_block::enable_failed_text("the config is read-only"),
+                    status_line_look(LineKind::Problem)
+                ),
+            ]
+        );
+        let (_, dismiss) = view.last_note.clone().expect("the note was drawn");
+        let record = painted(DISMISS);
+        assert_eq!(record.rect, dismiss);
+        assert!(matches!(
+            record.look,
+            widgets::Look::Button(look) if look == ButtonLook::of(ButtonKind::Secondary, ControlState::idle())
+        ));
+        assert!(rect.contains_rect(dismiss));
+        assert!(
+            rect.right() - dismiss.right() <= 13.0,
+            "{dismiss:?} in {rect:?}"
+        );
+        assert!(
+            rect.bottom() - dismiss.bottom() <= 13.0,
+            "{dismiss:?} in {rect:?}"
+        );
+        for (_, line) in widgets::records()
+            .iter()
+            .filter(|record| matches!(record.look, widgets::Look::StatusLine(_)))
+            .map(|record| (record.label.clone(), record.rect))
+        {
+            assert!(line.bottom() <= dismiss.top(), "{line:?} above {dismiss:?}");
+        }
+        click_at(&ctx, &mut view, &mut host, dismiss.center());
+        assert_eq!(host.dismissals, 1);
+    }
+}
+
+/// The message bar spans the window's bottom edge on a danger-soft fill
+/// with a danger hairline along its top; a short message takes one row,
+/// without a tooltip, and the painted cross dismisses it.
+#[test]
+fn a_short_message_shows_in_the_bar_and_the_cross_dismisses_it() {
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        view.message = Some("disk full".to_owned());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
+        let bar = view.last_message_bar.expect("the bar was drawn");
+        assert_eq!(bar.left(), 0.0);
+        assert_eq!(bar.right(), DEFAULT_SIZE.width);
+        assert_eq!(bar.bottom(), DEFAULT_SIZE.height);
+        let themed = theme::theme_of(theme);
+        let fill = shapes.iter().any(|(_, shape)| match shape {
+            egui::Shape::Rect(shape) => {
+                shape.rect == bar && shape.fill == theme::color(themed, Token::DangerSoft)
+            }
+            _ => false,
+        });
+        let fills: Vec<_> = shapes
+            .iter()
+            .filter_map(|(_, shape)| match shape {
+                egui::Shape::Rect(shape) => Some((shape.rect, shape.fill)),
+                _ => None,
+            })
+            .collect();
+        assert!(fill, "the danger-soft bar at {bar:?} in {fills:?}");
+        let danger = Stroke::new(HAIRLINE, theme::color(themed, Token::Danger));
+        let top = shapes.iter().any(|(_, shape)| match shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                *stroke == danger && (points[0].y - bar.top()).abs() <= HAIRLINE
+            }
+            _ => false,
+        });
+        assert!(top, "the danger hairline along the top");
+        assert_eq!(
+            painted("disk full").look,
+            widgets::Look::Message {
+                elided: false,
+                rows: 1
+            }
+        );
+        let message = view.last_message.clone().expect("the message was drawn");
+        assert_eq!(message.tooltip, None);
+        assert!(bar.contains_rect(message.dismiss));
+        click_at(&ctx, &mut view, &mut host, message.dismiss.center());
+        assert_eq!(view.message, None);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(view.last_message_bar, None);
+    }
+}
+
+/// A message of several kilobytes takes two rows, elided at the end, with
+/// the full text as its tooltip, and the bar stays at its two-line height.
+#[test]
+fn a_long_message_is_cut_to_two_rows_with_its_full_text_as_the_tooltip() {
+    let long = "could not decode the file ".repeat(200);
+    assert!(long.len() > 4096);
+    for size in [DEFAULT_SIZE, MIN_SIZE] {
+        let ctx = themed(egui::Theme::Light);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        view.message = Some(long.clone());
+        for _ in 0..2 {
+            frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+        }
+        assert_eq!(
+            painted(&long).look,
+            widgets::Look::Message {
+                elided: true,
+                rows: 2
+            }
+        );
+        let message = view.last_message.clone().expect("the message was drawn");
+        assert_eq!(message.tooltip.as_deref(), Some(long.as_str()));
+        let bar = view.last_message_bar.expect("the bar was drawn");
+        let body = egui::TextStyle::Body.resolve(&ctx.global_style());
+        let row = ctx.fonts_mut(|fonts| fonts.row_height(&body));
+        let expected = crate::window::layout::message_bar_height(row);
+        assert!(
+            (bar.height() - expected).abs() < 1.0,
+            "{} vs {expected}",
+            bar.height()
+        );
+        assert!(bar.contains_rect(message.dismiss));
+        assert_eq!(bar.right(), size.width);
+    }
 }

@@ -47,14 +47,14 @@ use crate::sound_list::SoundId;
 use crate::tray::{Indicator, mic_indicator};
 use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, ExitReport};
 use crate::window::device_block::{
-    self, BlockView, DOWNLOAD_LINK_TEXT, Line, MIC_ACCESS_DENIED_NOTE, Offer, PostInstallNote,
-    VB_CABLE_URL,
+    self, BlockView, DOWNLOAD_LINK_TEXT, Line, LineKind, MIC_ACCESS_DENIED_NOTE, Offer,
+    PostInstallNote, VB_CABLE_URL,
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, ITEM_GAP, MARGIN, PANEL_PADDING, REMOVE_WIDTH,
-    ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, columns, elide_end, elide_middle,
-    message_bar_height, notices_cap, report_cap, volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, ITEM_GAP, MARGIN, MESSAGE_BAR_PADDING,
+    PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, columns,
+    elide_end, elide_middle, message_bar_height, notices_cap, report_cap, volume_columns,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
@@ -62,8 +62,9 @@ use crate::window::model::{
 };
 use crate::window::report::{ReportPanel, ReportText};
 use crate::window::style::{
-    ButtonKind, FieldCapture, HotkeyFieldLook, NameLook, SliderLook, UnderRow, chip_look,
+    ButtonKind, CardTone, FieldCapture, HotkeyFieldLook, NameLook, SliderLook, UnderRow, chip_look,
     chip_tooltip, hotkey_field_look, name_field_look, problem_dot, row_background,
+    status_line_look,
 };
 use crate::window::tokens::{self, Token};
 use theme::Tips as _;
@@ -101,8 +102,13 @@ const CALL_MIC_TOOLTIP: &str = "How loud your microphone is in the call; \
 const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
      clicking the field again or elsewhere cancels.";
 
-/// The room the banner keeps for its Reload button, beside the path.
-const RELOAD_WIDTH: f32 = 72.0;
+/// The padding of the banner's error inset, on each side.
+const INSET_PADDING: f32 = 8.0;
+
+/// The notice cards' accesskit labels (never drawn).
+const BANNER_LABEL: &str = "Config error";
+const BLOCK_LABEL: &str = "Virtual audio cable";
+const NOTE_LABEL: &str = "Installed";
 
 /// The Play button's tooltip.
 const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
@@ -424,6 +430,39 @@ pub struct WindowView<S> {
     /// The list's rows the last frame drew, in order.
     #[cfg(test)]
     last_rows: Vec<RowRecord>,
+    /// The broken-config banner the last frame drew.
+    #[cfg(test)]
+    last_banner: Option<BannerRecord>,
+    /// The message bar the last frame drew: the panel and its content.
+    #[cfg(test)]
+    last_message_bar: Option<egui::Rect>,
+    #[cfg(test)]
+    last_message: Option<MessageRecord>,
+}
+
+/// The broken-config banner as a frame drew it, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+struct BannerRecord {
+    card: egui::Rect,
+    /// The error's danger-soft inset.
+    inset: egui::Rect,
+    /// The path as shown, its tooltip (the full path when it was cut) and
+    /// the room it was elided to.
+    path: String,
+    path_tooltip: Option<String>,
+    path_room: f32,
+    reload: egui::Rect,
+}
+
+/// The message bar's content as a frame drew it, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+struct MessageRecord {
+    /// The tooltip: the full text when it was elided.
+    tooltip: Option<String>,
+    /// The dismiss cross.
+    dismiss: egui::Rect,
 }
 
 /// A list row as a frame drew it, for the tests.
@@ -531,6 +570,12 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_toolbar: None,
             #[cfg(test)]
             last_rows: Vec::new(),
+            #[cfg(test)]
+            last_banner: None,
+            #[cfg(test)]
+            last_message_bar: None,
+            #[cfg(test)]
+            last_message: None,
         }
     }
 
@@ -727,10 +772,40 @@ impl<S: AuditionSpawner> WindowView<S> {
                 .show(ui, |ui| self.volumes(ui, &mut intents));
             self.volume_height = Some(volume.response.rect.height());
         }
+        #[cfg(test)]
+        {
+            self.last_message = None;
+            self.last_message_bar = None;
+        }
         if self.message.is_some() {
-            Panel::bottom("message")
-                .frame(Frame::side_top_panel(ui.style()).inner_margin(MARGIN))
+            // Full width, danger-soft, with a danger hairline along its top.
+            let padding = MESSAGE_BAR_PADDING as i8;
+            let margin = Margin {
+                left: MARGIN as i8,
+                right: MARGIN as i8,
+                top: padding + HAIRLINE as i8,
+                bottom: padding,
+            };
+            let bar = Panel::bottom("message")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(token_color(ui, Token::DangerSoft))
+                        .inner_margin(margin),
+                )
                 .show(ui, |ui| self.message_line(ui, &mut intents));
+            let rect = bar.response.rect;
+            let y = rect.top() + HAIRLINE / 2.0;
+            ui.painter().hline(
+                rect.x_range(),
+                y,
+                Stroke::new(HAIRLINE, token_color(ui, Token::Danger)),
+            );
+            #[cfg(test)]
+            {
+                self.last_message_bar = Some(rect);
+            }
         }
         CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
@@ -1091,43 +1166,80 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
     }
 
-    /// The banner of a config file that did not load, with Reload.
-    fn banner(&self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+    /// The banner of a config file that did not load (a danger card): the
+    /// broken-config text, the error in monospace on a danger-soft inset,
+    /// then the path in muted monospace, elided in the middle, with Reload
+    /// at the right.
+    fn banner(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        #[cfg(test)]
+        {
+            self.last_banner = None;
+        }
         let Some(banner) = self.model.banner() else {
             return;
         };
-        let error = ui.visuals().error_fg_color;
-        Frame::group(ui.style())
-            .stroke((1.0, error))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.colored_label(error, BROKEN_TEXT);
-                ui.label(banner.error);
-                ui.horizontal(|ui| {
+        let text = token_color(ui, Token::Text);
+        let error = banner.error.to_owned();
+        let path = banner.path.display().to_string();
+        let _card = widgets::notice_card(ui, BANNER_LABEL, CardTone::Danger, |ui| {
+            ui.label(RichText::new(BROKEN_TEXT).color(text));
+            let mono = TextStyle::Monospace.resolve(ui.style());
+            let _inset = Frame::new()
+                .fill(token_color(ui, Token::DangerSoft))
+                .corner_radius(tokens::FIELD_RADIUS)
+                .inner_margin(INSET_PADDING)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let error = RichText::new(&error)
+                        .font(mono.clone())
+                        .color(token_color(ui, Token::Danger));
+                    ui.add(Label::new(error).wrap());
+                });
+            let row = ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), CONTROL_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
                     // The path's start and its file name stay; the full
                     // path is the tooltip when it is cut.
-                    let font = TextStyle::Body.resolve(ui.style());
-                    let width = ui.available_width() - RELOAD_WIDTH - COLUMN_GAP;
-                    let path = banner.path.display().to_string();
-                    let elided = elide_middle(&path, width.max(0.0), measure(ui.ctx(), &font));
-                    let label = ui.weak(elided.text);
-                    if let Some(full) = elided.tooltip {
-                        label.tip(&full);
+                    let reload = widgets::button(ButtonKind::Secondary, None, RELOAD);
+                    let room = ui.available_width() - reload.width(ui) - COLUMN_GAP;
+                    let elided = elide_middle(&path, room.max(0.0), measure(ui.ctx(), &mono));
+                    let muted = token_color(ui, Token::TextMuted);
+                    let shown = RichText::new(&elided.text).font(mono.clone()).color(muted);
+                    let label = ui.add(Label::new(shown).truncate());
+                    if let Some(full) = &elided.tooltip {
+                        label.tip(full);
                     }
-                    if ui
-                        .add(widgets::button(ButtonKind::Secondary, None, RELOAD))
-                        .clicked()
-                    {
+                    let clicked = ui
+                        .with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(reload))
+                        .inner;
+                    if clicked.clicked() {
                         intents.push(Intent::Reload);
                     }
-                });
+                    (elided, room, clicked.rect)
+                },
+            );
+            (_inset.response.rect, row.inner)
+        });
+        #[cfg(test)]
+        {
+            let (inset, (elided, room, reload)) = _card.inner;
+            self.last_banner = Some(BannerRecord {
+                card: _card.response.rect,
+                inset,
+                path: elided.text,
+                path_tooltip: elided.tooltip,
+                path_room: room,
+                reload,
             });
+        }
         ui.add_space(COLUMN_GAP);
     }
 
-    /// The missing-device block, above the list and the settings page: what
-    /// is missing and why, and the platform's way to get it, with where an
-    /// install from the window stands above its button.
+    /// The missing-device block, above the list and the settings page (a
+    /// card toned by the install's lines): what is missing and why, and the
+    /// platform's way to get it, with where an install from the window
+    /// stands above its button.
     fn device_block(
         &mut self,
         ui: &mut Ui,
@@ -1152,22 +1264,29 @@ impl<S: AuditionSpawner> WindowView<S> {
         {
             self.last_block = Some(block.clone());
         }
-        let warn = ui.visuals().warn_fg_color;
-        let _frame = Frame::group(ui.style()).stroke((1.0, warn)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        // An install's status shows in any block: the target may have
+        // changed while its setup still runs.
+        let lines = device_block::install_lines(install);
+        let block_style = TextStyle::Name(theme::BLOCK_STYLE.into());
+        let _frame = widgets::notice_card(ui, BLOCK_LABEL, lines.tone(), |ui| {
+            let text = token_color(ui, Token::Text);
+            let muted = token_color(ui, Token::TextMuted);
             for (index, line) in block.lines().iter().enumerate() {
                 match line {
                     // The first line says what is missing.
-                    Line::Text(text) if index == 0 => {
-                        ui.colored_label(warn, text);
+                    Line::Text(line) if index == 0 => {
+                        ui.label(RichText::new(line.as_str()).color(text));
                     }
-                    Line::Text(text) => {
-                        ui.label(text);
+                    Line::Text(line) => {
+                        let line = RichText::new(line.as_str()).color(muted);
+                        ui.label(line.text_style(block_style.clone()));
                     }
                     // The link on its own line, so it never wraps.
                     Line::TextWithLink { text, link, url } => {
-                        ui.label(*text);
-                        let response = ui.add(widgets::link(link)).tip(url);
+                        let line = RichText::new(*text).color(muted);
+                        ui.label(line.text_style(block_style.clone()));
+                        let link = widgets::link(link).text_style(block_style.clone());
+                        let response = ui.add(link).tip(url);
                         #[cfg(test)]
                         self.last_block_links.push((*url, response.rect));
                         if response.clicked() {
@@ -1176,15 +1295,9 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 }
             }
-            // An install's status shows in any block: the target may have
-            // changed while its setup still runs.
-            let lines = device_block::install_lines(install);
             for line in &lines.lines {
-                if line.problem {
-                    ui.colored_label(ui.visuals().error_fg_color, &line.text);
-                } else {
-                    ui.label(&line.text);
-                }
+                let look = status_line_look(line.kind);
+                widgets::status_line(ui, look, &line.text, ui.available_width());
                 #[cfg(test)]
                 self.last_install_lines.push(line.text.clone());
             }
@@ -1205,7 +1318,8 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 }
                 Some(Offer::Link) => {
-                    let response = ui.add(widgets::link(DOWNLOAD_LINK_TEXT)).tip(VB_CABLE_URL);
+                    let link = widgets::link(DOWNLOAD_LINK_TEXT).text_style(block_style.clone());
+                    let response = ui.add(link).tip(VB_CABLE_URL);
                     #[cfg(test)]
                     self.last_block_links.push((VB_CABLE_URL, response.rect));
                     if response.clicked() {
@@ -1222,9 +1336,10 @@ impl<S: AuditionSpawner> WindowView<S> {
         ui.add_space(COLUMN_GAP);
     }
 
-    /// The post-install note: how to use the installed device, with a
-    /// Dismiss button, a denied microphone access and a failed auto-enable
-    /// each on its own line under it.
+    /// The post-install note (a success card): how to use the installed
+    /// device, a denied microphone access (a warning) and a failed
+    /// auto-enable (a problem) each on its own line under it, and Dismiss
+    /// at the bottom right.
     fn install_note(
         &mut self,
         ui: &mut Ui,
@@ -1239,22 +1354,29 @@ impl<S: AuditionSpawner> WindowView<S> {
         let Some(note) = note else {
             return;
         };
-        let _frame = Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        let _frame = widgets::notice_card(ui, NOTE_LABEL, CardTone::Success, |ui| {
             let text = device_block::note_text(self.platform.setup);
-            ui.label(text);
+            ui.label(RichText::new(text).color(token_color(ui, Token::Text)));
             let denied = note.capture_denied.then_some(MIC_ACCESS_DENIED_NOTE);
             if let Some(denied) = denied {
-                ui.colored_label(ui.visuals().warn_fg_color, denied);
+                let look = status_line_look(LineKind::Warning);
+                widgets::status_line(ui, look, denied, ui.available_width());
             }
             let failed = note
                 .enable_error
                 .as_deref()
                 .map(device_block::enable_failed_text);
             if let Some(text) = &failed {
-                ui.colored_label(ui.visuals().error_fg_color, text);
+                let look = status_line_look(LineKind::Problem);
+                widgets::status_line(ui, look, text, ui.available_width());
             }
-            let response = ui.add(widgets::button(ButtonKind::Secondary, None, DISMISS));
+            let response = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), CONTROL_HEIGHT),
+                    Layout::right_to_left(Align::Center),
+                    |ui| ui.add(widgets::button(ButtonKind::Secondary, None, DISMISS)),
+                )
+                .inner;
             #[cfg(test)]
             {
                 let lines = std::iter::once(text.to_owned())
@@ -1274,22 +1396,36 @@ impl<S: AuditionSpawner> WindowView<S> {
         ui.add_space(COLUMN_GAP);
     }
 
-    /// The last error, with a button to dismiss it.
-    fn message_line(&self, ui: &mut Ui, intents: &mut Vec<Intent>) {
-        let Some(message) = &self.message else {
+    /// The message bar's content: the painted `!` circle, the last error
+    /// (at most two rows, elided at the end, the full text as its tooltip
+    /// when cut) and the painted cross that dismisses it.
+    fn message_line(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        let Some(message) = self.message.clone() else {
             return;
         };
-        ui.horizontal(|ui| {
-            if ui
-                .add(widgets::cross_button(DISMISS).min_width(REMOVE_WIDTH))
-                .tip(DISMISS)
-                .clicked()
-            {
+        let _row = ui.horizontal(|ui| {
+            widgets::icon(ui, Icon::Alert, Token::Danger);
+            let dismiss = widgets::cross_button(DISMISS).min_width(REMOVE_WIDTH);
+            let gaps = 2.0 * ui.spacing().item_spacing.x;
+            let room = ui.available_width() - dismiss.width(ui) - gaps;
+            let (text, elided) = widgets::message_text(ui, &message, room);
+            if elided {
+                text.tip(&message);
+            }
+            let dismiss = ui.add(dismiss).tip(DISMISS);
+            if dismiss.clicked() {
                 intents.push(Intent::DismissMessage);
             }
-            widgets::icon(ui, Icon::Alert, Token::Danger);
-            ui.colored_label(ui.visuals().error_fg_color, message);
+            (elided, dismiss.rect)
         });
+        #[cfg(test)]
+        {
+            let (elided, dismiss) = _row.inner;
+            self.last_message = Some(MessageRecord {
+                tooltip: elided.then_some(message),
+                dismiss,
+            });
+        }
     }
 
     /// The list's toolbar, above the list's scroll area: the "Sounds"
