@@ -30,8 +30,8 @@ use std::time::Instant;
 use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
-    Align, CentralPanel, Color32, Event, FontId, Frame, Label, Layout, Panel, RichText, ScrollArea,
-    Stroke, TextEdit, TextStyle, Ui, Vec2,
+    Align, CentralPanel, Color32, Event, FontId, Frame, Label, Layout, Margin, Panel, Rect,
+    RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, TextStyle, Ui, UiBuilder, Vec2,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -52,8 +52,8 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, MARGIN, PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH,
-    SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, columns, elide_end, elide_middle,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, ITEM_GAP, MARGIN, PANEL_PADDING, REMOVE_WIDTH,
+    ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, columns, elide_end, elide_middle,
     message_bar_height, notices_cap, report_cap, volume_columns,
 };
 use crate::window::model::{
@@ -62,8 +62,8 @@ use crate::window::model::{
 };
 use crate::window::report::{ReportPanel, ReportText};
 use crate::window::style::{
-    ButtonKind, FieldCapture, HotkeyFieldLook, SliderLook, chip_look, chip_tooltip,
-    hotkey_field_look,
+    ButtonKind, FieldCapture, HotkeyFieldLook, NameLook, SliderLook, UnderRow, chip_look,
+    chip_tooltip, hotkey_field_look, name_field_look, problem_dot, row_background,
 };
 use crate::window::tokens::{self, Token};
 use theme::Tips as _;
@@ -141,6 +141,12 @@ const DISMISS: &str = "Dismiss";
 
 /// The "Add sound…" button.
 const ADD_SOUND: &str = "Add sound…";
+
+/// The list toolbar's caption (shown upper-cased, with the row count).
+const LIST_CAPTION: &str = "Sounds";
+
+/// The name field's horizontal padding, in points.
+const NAME_PADDING: i8 = 6;
 
 /// The "Add sound…" button's tooltip.
 const ADD_SOUND_TOOLTIP: &str = "Adds an audio file (WAV, FLAC, OGG or MP3) as a new sound";
@@ -412,6 +418,31 @@ pub struct WindowView<S> {
     /// The list's vertical scroll offset in the last frame.
     #[cfg(test)]
     last_list_offset: f32,
+    /// The list's toolbar in the last frame, with the count it showed.
+    #[cfg(test)]
+    last_toolbar: Option<(egui::Rect, String)>,
+    /// The list's rows the last frame drew, in order.
+    #[cfg(test)]
+    last_rows: Vec<RowRecord>,
+}
+
+/// A list row as a frame drew it, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+struct RowRecord {
+    id: SoundId,
+    /// The row's line (its pitch without the hairline).
+    line: egui::Rect,
+    /// The background painted behind the row, if any.
+    background: Option<Token>,
+    /// The cells.
+    play: egui::Rect,
+    name: egui::Rect,
+    name_look: NameLook,
+    hotkey: egui::Rect,
+    remove: Option<egui::Rect>,
+    /// The lines under the row: their tone, text and rect.
+    under: Vec<(Token, String, egui::Rect)>,
 }
 
 /// The report panel as a frame drew it, for the tests.
@@ -496,6 +527,10 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_readouts: Vec::new(),
             #[cfg(test)]
             last_list_offset: 0.0,
+            #[cfg(test)]
+            last_toolbar: None,
+            #[cfg(test)]
+            last_rows: Vec::new(),
         }
     }
 
@@ -657,8 +692,12 @@ impl<S: AuditionSpawner> WindowView<S> {
         } else {
             0.0
         };
-        // The list's toolbar comes in a later change; it takes no height yet.
-        let toolbar_height = 0.0;
+        // The list's toolbar, with the gap under it.
+        let toolbar_height = if list_page {
+            CONTROL_HEIGHT + ITEM_GAP
+        } else {
+            0.0
+        };
         let message_height = if self.message.is_some() {
             let font = TextStyle::Body.resolve(ui.style());
             message_bar_height(ui.fonts_mut(|fonts| fonts.row_height(&font)))
@@ -707,7 +746,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 }
                 if self.model.banner().is_some() || block.is_some() || note.is_some() {
                     let height = ui.available_height();
-                    let cap = notices_cap(height, 0.0);
+                    let cap = notices_cap(height, toolbar_height);
                     let _notices = ScrollArea::vertical()
                         .id_salt("notices")
                         .max_height(cap)
@@ -726,7 +765,14 @@ impl<S: AuditionSpawner> WindowView<S> {
                     self.install_note(ui, None, &mut intents);
                 }
                 match self.page {
-                    Page::List => self.list(ui, &mut intents),
+                    Page::List => {
+                        // "Add sound…" sits in the toolbar above the list,
+                        // but its intent goes after every row's, as it did
+                        // when it sat under them.
+                        let add = self.toolbar(ui);
+                        self.list(ui, &mut intents);
+                        intents.extend(add);
+                    }
                     Page::Settings => self.settings(ui, &mut intents),
                 }
             });
@@ -1246,29 +1292,58 @@ impl<S: AuditionSpawner> WindowView<S> {
         });
     }
 
-    /// The sound list and "Add sound…".
+    /// The list's toolbar, above the list's scroll area: the "Sounds"
+    /// caption with the row count (muted) at the left, "Add sound…" at the
+    /// right, enabled exactly when the config can be edited and no picker
+    /// is open. Returns the button's intent, which the caller pushes after
+    /// every row's, so a frame's intents keep the order they had when the
+    /// button sat under the rows.
+    fn toolbar(&mut self, ui: &mut Ui) -> Option<Intent> {
+        let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
+        let count = self.model.rows().len().to_string();
+        let mut add = None;
+        let _bar = ui.allocate_ui_with_layout(
+            Vec2::new(width, CONTROL_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_width(width);
+                widgets::caption(ui, LIST_CAPTION, Some(&count), false);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button =
+                        widgets::button(ButtonKind::Secondary, Some(Icon::Plus), ADD_SOUND);
+                    if ui
+                        .add_enabled(self.model.editable() && !self.picker_open, button)
+                        .tip(ADD_SOUND_TOOLTIP)
+                        .clicked()
+                    {
+                        add = Some(Intent::AddSound);
+                    }
+                });
+            },
+        );
+        ui.add_space(ITEM_GAP);
+        #[cfg(test)]
+        {
+            self.last_toolbar = Some((_bar.response.rect, count));
+        }
+        add
+    }
+
+    /// The sound list, in a vertical scroll area with the scroll gutter on
+    /// its right; it never scrolls horizontally.
     fn list(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
         let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
         let columns = columns(width);
         self.last_columns = Some(columns);
         let rows = self.model.rows();
+        #[cfg(test)]
+        self.last_rows.clear();
         let _output = ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+                ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, 0.0);
                 for row in &rows {
-                    self.row(ui, row, columns, intents);
-                }
-                ui.add_space(COLUMN_GAP);
-                if ui
-                    .add_enabled(
-                        self.model.editable() && !self.picker_open,
-                        widgets::button(ButtonKind::Secondary, Some(Icon::Plus), ADD_SOUND),
-                    )
-                    .tip(ADD_SOUND_TOOLTIP)
-                    .clicked()
-                {
-                    intents.push(Intent::AddSound);
+                    self.row(ui, row, width, columns, intents);
                 }
             });
         #[cfg(test)]
@@ -1278,70 +1353,179 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
     }
 
-    /// One row: name, Play/Stop, the hotkey field and remove, then its
-    /// problems.
-    fn row(&self, ui: &mut Ui, row: &RowView, columns: Columns, intents: &mut Vec<Intent>) {
-        ui.horizontal(|ui| {
-            cell(ui, columns.name, |ui| {
-                if row.name_editable {
-                    let mut text = row.name.clone();
-                    let response =
-                        ui.add(TextEdit::singleline(&mut text).desired_width(columns.name));
-                    if response.changed() {
-                        intents.push(Intent::SetName(row.id, text));
-                    }
-                    if response.lost_focus() {
-                        intents.push(Intent::CommitName(row.id));
-                    }
-                } else {
-                    let font = TextStyle::Body.resolve(ui.style());
-                    let elided = elide_end(&row.name, columns.name, measure(ui.ctx(), &font));
-                    let response = ui.label(elided.text);
-                    if let Some(full) = elided.tooltip {
-                        response.tip(&full);
-                    }
-                }
-            });
-            cell(ui, columns.play, |ui| {
-                let playing = self.auditions.playing() == Some(row.id);
-                let button = widgets::play_button(playing).min_width(columns.play);
-                let response = ui.add_enabled(row.playable.is_ok(), button);
-                let response = match &row.playable {
-                    Ok(()) => response.tip(PLAY_TOOLTIP),
-                    Err(reason) => response.disabled_tip(reason),
-                };
-                if response.clicked() {
-                    intents.push(Intent::Audition(row.id));
-                }
-            });
-            cell(ui, columns.hotkey, |ui| {
-                let target = CaptureTarget::Sound(row.id);
-                let has_problem = row.hotkey_draft
-                    || row
-                        .problems
-                        .iter()
-                        .any(|problem| matches!(problem, Problem::Hotkey(_)));
-                if self.hotkey_field(ui, target, &row.hotkey_label, has_problem, columns.hotkey) {
-                    intents.push(Intent::Capture(target));
-                }
-            });
-            cell(ui, columns.remove, |ui| {
-                if row.removable
-                    && ui
-                        .add(widgets::cross_button(REMOVE).min_width(columns.remove))
-                        .tip(REMOVE_TOOLTIP)
-                        .clicked()
-                {
-                    intents.push(Intent::Remove(row.id));
-                }
-            });
+    /// One row, `width` points wide: Play, the name, the hotkey field and
+    /// remove (only where the row is removable), each at the control
+    /// height in a row pitch; then the row's problems and the "saved but
+    /// unavailable" note, from the name column to the row's right edge;
+    /// then a hairline. The playing row has an accent-soft background.
+    ///
+    /// The cells are drawn left to right (so the keyboard focus moves
+    /// that way), but the row's intents are pushed in the order they had
+    /// when the name came first: the name's, Play's, the hotkey field's,
+    /// remove's. So a click on Play or remove that takes the focus from an
+    /// edited name commits the rename first.
+    fn row(
+        &mut self,
+        ui: &mut Ui,
+        row: &RowView,
+        width: f32,
+        columns: Columns,
+        intents: &mut Vec<Intent>,
+    ) {
+        let playing = self.auditions.playing() == Some(row.id);
+        let background = ui.painter().add(Shape::Noop);
+        let (line, _) =
+            ui.allocate_exact_size(Vec2::new(width, ROW_PITCH - HAIRLINE), Sense::hover());
+        let left = line.left();
+        let offsets = columns.offsets();
+        let cell_rect = |offset: f32, cell: f32| {
+            Rect::from_min_size(
+                egui::pos2(left + offset, line.top()),
+                Vec2::new(cell, line.height()),
+            )
+        };
+        let in_cell = |ui: &mut Ui, salt: &str, rect: Rect, add: &mut dyn FnMut(&mut Ui)| {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .id_salt((row.id, salt))
+                    .max_rect(rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            add(&mut child);
+        };
+
+        let mut play = None;
+        let play_rect = cell_rect(offsets.play, columns.play);
+        in_cell(ui, "play", play_rect, &mut |ui| {
+            let button = widgets::play_button(playing).exact_width(columns.play);
+            let response = ui.add_enabled(row.playable.is_ok(), button);
+            let response = match &row.playable {
+                Ok(()) => response.tip(PLAY_TOOLTIP),
+                Err(reason) => response.disabled_tip(reason),
+            };
+            if response.clicked() {
+                play = Some(Intent::Audition(row.id));
+            }
         });
+
+        let mut named = Vec::new();
+        let name_rect = cell_rect(offsets.name, columns.name);
+        let blank = row
+            .problems
+            .iter()
+            .any(|problem| matches!(problem, Problem::BlankName));
+        let name_id = egui::Id::unique(("sound-name", row.id));
+        let focused = ui.memory(|memory| memory.has_focus(name_id));
+        let name_look = name_field_look(row.name_editable, blank, focused);
+        in_cell(ui, "name", name_rect, &mut |ui| match name_look {
+            NameLook::Field { fill, stroke } => {
+                let frame = Frame::new()
+                    .fill(token_color(ui, fill))
+                    .stroke(Stroke::new(stroke.width, token_color(ui, stroke.color)))
+                    .corner_radius(tokens::FIELD_RADIUS)
+                    .inner_margin(Margin::symmetric(NAME_PADDING, 0));
+                let mut text = row.name.clone();
+                let response = ui.add(
+                    TextEdit::singleline(&mut text)
+                        .id(name_id)
+                        .frame(frame)
+                        .text_color(token_color(ui, Token::Text))
+                        .desired_width(columns.name)
+                        .min_size(Vec2::new(columns.name, CONTROL_HEIGHT))
+                        .align(egui::Align2::LEFT_CENTER),
+                );
+                if response.changed() {
+                    named.push(Intent::SetName(row.id, text));
+                }
+                if response.lost_focus() {
+                    named.push(Intent::CommitName(row.id));
+                }
+            }
+            NameLook::Label => {
+                let font = TextStyle::Body.resolve(ui.style());
+                let elided = elide_end(&row.name, columns.name, measure(ui.ctx(), &font));
+                let ink = token_color(ui, Token::Text);
+                let response = ui.add(Label::new(RichText::new(elided.text).color(ink)).truncate());
+                if let Some(full) = elided.tooltip {
+                    response.tip(&full);
+                }
+            }
+        });
+
+        let mut capture = None;
+        let hotkey_rect = cell_rect(offsets.hotkey, columns.hotkey);
+        in_cell(ui, "hotkey", hotkey_rect, &mut |ui| {
+            let target = CaptureTarget::Sound(row.id);
+            let has_problem = row.hotkey_draft
+                || row
+                    .problems
+                    .iter()
+                    .any(|problem| matches!(problem, Problem::Hotkey(_)));
+            if self.hotkey_field(ui, target, &row.hotkey_label, has_problem, columns.hotkey) {
+                capture = Some(Intent::Capture(target));
+            }
+        });
+
+        let mut remove = None;
+        let remove_rect = cell_rect(offsets.remove, columns.remove);
+        if row.removable {
+            in_cell(ui, "remove", remove_rect, &mut |ui| {
+                if ui
+                    .add(widgets::cross_button(REMOVE).min_width(columns.remove))
+                    .tip(REMOVE_TOOLTIP)
+                    .clicked()
+                {
+                    remove = Some(Intent::Remove(row.id));
+                }
+            });
+        }
+
+        intents.extend(named);
+        intents.extend(play);
+        intents.extend(capture);
+        intents.extend(remove);
+
+        let indent = offsets.name;
+        let mut _under = Vec::new();
         for problem in &row.problems {
-            ui.colored_label(ui.visuals().error_fg_color, self.model.describe(problem));
+            let text = self.model.describe(problem);
+            _under.push(under_row(ui, indent, width, UnderRow::Problem, &text));
         }
         if row.refused {
-            ui.colored_label(ui.visuals().warn_fg_color, REFUSED_TEXT);
+            _under.push(under_row(
+                ui,
+                indent,
+                width,
+                UnderRow::Refused,
+                REFUSED_TEXT,
+            ));
         }
+
+        let bottom = ui.cursor().top();
+        let back = row_background(playing);
+        if let Some(token) = back {
+            let rect = Rect::from_min_max(line.min, egui::pos2(line.right(), bottom));
+            let fill = Shape::rect_filled(rect, 0, token_color(ui, token));
+            ui.painter().set(background, fill);
+        }
+        let (hairline, _) = ui.allocate_exact_size(Vec2::new(width, HAIRLINE), Sense::hover());
+        ui.painter().hline(
+            hairline.x_range(),
+            hairline.center().y,
+            Stroke::new(HAIRLINE, token_color(ui, Token::Border)),
+        );
+        #[cfg(test)]
+        self.last_rows.push(RowRecord {
+            id: row.id,
+            line,
+            background: back,
+            play: play_rect,
+            name: name_rect,
+            name_look,
+            hotkey: hotkey_rect,
+            remove: row.removable.then_some(remove_rect),
+            under: _under,
+        });
     }
 
     /// The settings view.
@@ -1516,9 +1700,24 @@ pub fn chip_text(indicator: &Indicator) -> &str {
     &indicator.text
 }
 
-/// A fixed-width cell of a row, its content centered vertically.
-fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
-    sized_cell(ui, width, ROW_PITCH, add);
+/// A line under a list row (or the Stop all field): `indent` points in
+/// from the row's left edge to its right edge (`width` from the left), a
+/// dot in the line's tone, then `text` in that tone, wrapped. Returns the
+/// tone, the text and where it was drawn.
+fn under_row(
+    ui: &mut Ui,
+    indent: f32,
+    width: f32,
+    line: UnderRow,
+    text: &str,
+) -> (Token, String, Rect) {
+    let tone = problem_dot(line);
+    let drawn = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(indent);
+        widgets::dot_line(ui, tone, text, (width - indent).max(0.0))
+    });
+    (tone, text.to_owned(), drawn.inner.rect)
 }
 
 /// A cell `width` by `height` points, its content centered vertically.

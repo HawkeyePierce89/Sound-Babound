@@ -69,10 +69,16 @@ impl RunningAudition for Killed {
     fn kill(&mut self) {}
 }
 
+/// The calls the fakes saw, in order, shared between the host and the
+/// spawner: "edit", "picker" and "spawn".
+type CallLog = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
+
 /// Records the auditions it starts; nothing is played.
 #[derive(Default)]
 struct FakeSpawner {
     spawned: Vec<(u64, String)>,
+    /// Shared with the host when a test builds it so.
+    log: CallLog,
     /// The volume of every spawn, in order.
     volumes: Vec<AuditionVolume>,
 }
@@ -86,6 +92,7 @@ impl AuditionSpawner for FakeSpawner {
     ) -> Result<Box<dyn RunningAudition>> {
         self.spawned
             .push((id, target.to_string_lossy().into_owned()));
+        self.log.borrow_mut().push("spawn");
         self.volumes.push(volume);
         Ok(Box::new(Killed))
     }
@@ -128,6 +135,8 @@ struct FakeHost {
     /// ids, or fail and leave the config broken with this error.
     /// `None`: succeed without a change.
     next_reload: Option<Result<String, String>>,
+    /// The calls in order, shared with a spawner built from it.
+    log: CallLog,
 }
 
 impl FakeHost {
@@ -153,6 +162,7 @@ impl FakeHost {
             dismissals: 0,
             next_edit: None,
             next_reload: None,
+            log: CallLog::default(),
         }
     }
 }
@@ -169,6 +179,7 @@ impl WindowHost for FakeHost {
 
     fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
         self.edits.push(edit);
+        self.log.borrow_mut().push("edit");
         match self.next_edit.take() {
             None => Ok(()),
             Some(Err(error)) => Err(anyhow::anyhow!(error)),
@@ -218,6 +229,7 @@ impl WindowHost for FakeHost {
 
     fn open_picker(&mut self, tag: u64) {
         self.pickers.push(tag);
+        self.log.borrow_mut().push("picker");
     }
 
     fn request_probe(&mut self, id: u64) {
@@ -1522,6 +1534,10 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         .iter()
         .map(|text| (text.to_string(), FontFamily::Proportional))
         .collect();
+    // Captions are drawn upper-cased; the list's count is digits.
+    for text in [LIST_CAPTION.to_uppercase(), "0123456789".to_owned()] {
+        strings.push((text, FontFamily::Proportional));
+    }
     for indicator in every_indicator() {
         strings.push((chip_text(&indicator).to_owned(), FontFamily::Proportional));
     }
@@ -3214,4 +3230,453 @@ fn a_gain_above_the_range_puts_the_handle_at_the_right_end() {
     assert_eq!(handle_at(rect, 3.5).x, right);
     press_handle(&ctx, &mut view, &mut host, VolumeControl::Sounds);
     assert!(host.edits.is_empty(), "{:?}", host.edits);
+}
+
+/// A list view of `text` in `theme`, laid out by two frames.
+fn list_view(text: &str, theme: egui::Theme) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
+    let ctx = themed(theme);
+    let mut host = FakeHost::of(text);
+    let spawner = FakeSpawner {
+        log: host.log.clone(),
+        ..FakeSpawner::default()
+    };
+    let mut view = WindowView::new(&host, Auditions::new(spawner), PLATFORM);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    (ctx, view, host)
+}
+
+/// The id of the row named `name`.
+fn row_id(view: &WindowView<FakeSpawner>, name: &str) -> SoundId {
+    view.model
+        .rows()
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap_or_else(|| panic!("{name} is listed"))
+        .id
+}
+
+/// The row `id` as the last frame drew it.
+fn drawn_row(view: &WindowView<FakeSpawner>, id: SoundId) -> RowRecord {
+    view.last_rows
+        .iter()
+        .find(|record| record.id == id)
+        .cloned()
+        .expect("the row was drawn")
+}
+
+/// The painted hotkey field the last frame drew in `row`'s cell.
+fn row_hotkey(row: &RowRecord) -> (String, HotkeyFieldLook) {
+    widgets::records()
+        .into_iter()
+        .find_map(|record| match record.look {
+            widgets::Look::Hotkey(look) if row.hotkey.contains(record.rect.center()) => {
+                Some((record.label, look))
+            }
+            _ => None,
+        })
+        .expect("the row's hotkey field was drawn")
+}
+
+/// Clicks at `pos`: a press frame, then a release frame.
+fn click_pos(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    pos: egui::Pos2,
+) {
+    frame(
+        ctx,
+        view,
+        host,
+        vec![Event::PointerMoved(pos), pointer(pos, true)],
+    );
+    frame(ctx, view, host, vec![pointer(pos, false)]);
+}
+
+/// The toolbar sits above the list, outside its scroll area: the
+/// upper-cased caption with the row count, and "Add sound…" at its right
+/// edge, enabled exactly while the config can be edited and no picker is
+/// open.
+#[test]
+fn the_toolbar_shows_the_count_and_add_sound_above_the_list() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let (ctx, mut view, mut host) = list_view(WITH_MINE, theme);
+        let (toolbar, count) = view.last_toolbar.clone().expect("the toolbar was drawn");
+        assert_eq!(count, view.model.rows().len().to_string());
+        assert_eq!(count, "13");
+        let list = view.last_list_rect.expect("the list was drawn");
+        assert!(toolbar.bottom() <= list.top(), "{toolbar:?} over {list:?}");
+        let add = painted(ADD_SOUND);
+        assert!(add.enabled);
+        assert!(toolbar.contains_rect(add.rect), "{:?}", add.rect);
+        let last = view.last_rows.last().expect("rows were drawn");
+        assert!((add.rect.right() - last.line.right()).abs() < 1.0);
+        assert!(matches!(
+            add.look,
+            widgets::Look::Button(look) if look.fill == Some(Token::Surface)
+                || look.stroke.is_some()
+        ));
+
+        // While a picker is open, the button takes no click.
+        click_pos(&ctx, &mut view, &mut host, add.rect.center());
+        assert_eq!(host.pickers.len(), 1, "{theme:?}");
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let add = painted(ADD_SOUND);
+        assert!(!add.enabled);
+        click_pos(&ctx, &mut view, &mut host, add.rect.center());
+        assert_eq!(host.pickers.len(), 1);
+
+        // Nor while the config is broken.
+        view.picked(PickerResult { tag: 0, path: None }, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(painted(ADD_SOUND).enabled);
+        host.next_reload = Some(Err("bad toml".to_owned()));
+        view.carry_out(Intent::Reload, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(!painted(ADD_SOUND).enabled);
+    }
+}
+
+/// The cells run Play, name, hotkey, remove, left to right at the
+/// layout's offsets; each row takes a pitch, its hairline included.
+#[test]
+fn the_rows_draw_play_name_hotkey_and_remove_in_a_row_pitch() {
+    let (_ctx, view, _host) = list_view(WITH_MINE, egui::Theme::Light);
+    let columns = view.last_columns.expect("the list was drawn");
+    let offsets = columns.offsets();
+    assert_eq!(view.last_rows.len(), 13);
+    for pair in view.last_rows.windows(2) {
+        let pitch = pair[1].line.top() - pair[0].line.top();
+        assert!((pitch - ROW_PITCH).abs() < 0.01, "pitch {pitch}");
+    }
+    for row in &view.last_rows {
+        let left = row.line.left();
+        assert!((row.line.height() - (ROW_PITCH - HAIRLINE)).abs() < 0.01);
+        assert!((row.play.left() - (left + offsets.play)).abs() < 0.01);
+        assert!((row.name.left() - (left + offsets.name)).abs() < 0.01);
+        assert!((row.hotkey.left() - (left + offsets.hotkey)).abs() < 0.01);
+        assert!(row.play.right() < row.name.left());
+        assert!(row.name.right() < row.hotkey.left());
+    }
+    // The rows leave the scroll gutter free on the list's right, where
+    // the thin thumb floats; nothing is wider than the viewport.
+    let list = view.last_list_rect.expect("the list was drawn");
+    for row in &view.last_rows {
+        let gutter = list.right() - row.line.right();
+        assert!((gutter - SCROLL_GUTTER).abs() < 0.5, "gutter {gutter}");
+    }
+    let scroll = _ctx.global_style().spacing.scroll;
+    assert_eq!(scroll.bar_width, crate::window::layout::SCROLL_THUMB);
+    // Only the user's entry can be removed.
+    let mine = drawn_row(&view, row_id(&view, "Mine"));
+    let remove = mine.remove.expect("Mine is removable");
+    assert!(mine.hotkey.right() < remove.left());
+    assert!((remove.right() - mine.line.right()).abs() < 0.01);
+    let rimshot = drawn_row(&view, row_id(&view, "Rimshot"));
+    assert_eq!(rimshot.remove, None);
+    // Each control is the control height.
+    let play = widgets::records()
+        .into_iter()
+        .find(|record| mine.play.contains(record.rect.center()))
+        .expect("Mine's Play was drawn");
+    assert!((play.rect.height() - CONTROL_HEIGHT).abs() < 0.01);
+    assert!(
+        mine.play.contains_rect(play.rect),
+        "{:?} in {:?}",
+        play.rect,
+        mine.play
+    );
+}
+
+/// Play shows its triangle, Stop its square in the playing look, and the
+/// playing row alone gets the accent-soft background.
+#[test]
+fn the_playing_row_shows_stop_on_an_accent_soft_background() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let (ctx, mut view, mut host) = list_view(WITH_MINE, theme);
+        assert!(view.last_rows.iter().all(|row| row.background.is_none()));
+        let mine = row_id(&view, "Mine");
+        let row = drawn_row(&view, mine);
+        let play = widgets::records()
+            .into_iter()
+            .find(|record| row.play.contains(record.rect.center()))
+            .expect("Play was drawn");
+        assert_eq!(play.label, PLAY);
+        let widgets::Look::Button(look) = play.look else {
+            panic!("{:?}", play.look);
+        };
+        assert_eq!(look.icon, Some(crate::window::style::ButtonIcon::Play));
+
+        click_pos(&ctx, &mut view, &mut host, row.play.center());
+        assert_eq!(view.auditions.playing(), Some(mine), "{theme:?}");
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        for drawn in &view.last_rows {
+            let expected = (drawn.id == mine).then_some(Token::AccentSoft);
+            assert_eq!(drawn.background, expected, "{:?}", drawn.id);
+        }
+        let stop = painted(STOP);
+        let widgets::Look::Button(look) = stop.look else {
+            panic!("{:?}", stop.look);
+        };
+        assert_eq!(look.icon, Some(crate::window::style::ButtonIcon::Stop));
+        assert!(matches!(
+            look.fill,
+            Some(Token::Accent | Token::AccentHover)
+        ));
+        // The background is painted behind the row, in the theme's colour.
+        let row = drawn_row(&view, mine);
+        let fill = theme::color(theme::theme_of(theme), Token::AccentSoft);
+        let painted_behind = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
+        let found = painted_behind.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Rect(rect)
+                if rect.fill == fill && rect.rect.min == row.line.min)
+        });
+        assert!(found, "the accent-soft background was painted");
+    }
+}
+
+/// The hotkey field of a row in each of its five states, and the
+/// precedence: armed and requested beat a problem, a problem beats the
+/// binding, and a refused binding looks like a binding (with the warn
+/// note under the row).
+#[test]
+fn the_hotkey_field_shows_its_five_states_in_a_row() {
+    const HOTKEYS: &str = "[[sound]]\nname = \"Bound\"\npath = \"builtin:demo\"\n\
+        hotkey = \"CmdOrCtrl+Shift+5\"\n\
+        [[sound]]\nname = \"Clash\"\npath = \"builtin:demo\"\n\
+        hotkey = \"CmdOrCtrl+Shift+5\"\n\
+        [[sound]]\nname = \"Free\"\npath = \"builtin:demo\"\n";
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let (ctx, mut view, mut host) = list_view(HOTKEYS, theme);
+        let (bound, clash, free) = (
+            row_id(&view, "Bound"),
+            row_id(&view, "Clash"),
+            row_id(&view, "Free"),
+        );
+        let label = hotkey_label("CmdOrCtrl+Shift+5", PLATFORM.style);
+        let (text, look) = row_hotkey(&drawn_row(&view, bound));
+        assert_eq!(
+            (text.as_str(), look),
+            (label.as_str(), HotkeyFieldLook::Binding)
+        );
+        let (text, look) = row_hotkey(&drawn_row(&view, clash));
+        assert_eq!(
+            (text.as_str(), look),
+            (label.as_str(), HotkeyFieldLook::Problem)
+        );
+        let (text, look) = row_hotkey(&drawn_row(&view, free));
+        assert_eq!(text, NO_HOTKEY);
+        assert!(matches!(look, HotkeyFieldLook::Empty { faint: false }));
+        // The clash's problem line is under its row, in danger.
+        let under = drawn_row(&view, clash).under;
+        assert_eq!(under.len(), 1);
+        assert_eq!(under[0].0, Token::Danger);
+
+        // Requested, then armed, beat the problem.
+        // (The row lies below the list's viewport, so the request goes in
+        // as the field's intent.)
+        view.carry_out(Intent::Capture(CaptureTarget::Sound(clash)), &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let (text, look) = row_hotkey(&drawn_row(&view, clash));
+        assert_eq!((text.as_str(), look), (WAITING, HotkeyFieldLook::Requested));
+        let id = *host
+            .suspended
+            .last()
+            .expect("the capture suspended the hotkeys");
+        assert!(view.capture_ack(id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let (text, look) = row_hotkey(&drawn_row(&view, clash));
+        assert_eq!((text.as_str(), look), (PRESS_A_KEY, HotkeyFieldLook::Armed));
+        assert_eq!(
+            row_hotkey(&drawn_row(&view, bound)).1,
+            HotkeyFieldLook::Binding
+        );
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+
+        // A binding the OS refused still looks like a binding.
+        let hotkey = hotkeys::parse_hotkey("CmdOrCtrl+Shift+5").unwrap();
+        host.refused.insert(hotkey.id());
+        view.refresh(&mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let row = drawn_row(&view, bound);
+        assert_eq!(row_hotkey(&row).1, HotkeyFieldLook::Binding);
+        assert_eq!(row.under.len(), 1);
+        assert_eq!(row.under[0].0, Token::Warn);
+        assert_eq!(row.under[0].1, REFUSED_TEXT);
+    }
+}
+
+/// The name: a field for an editable row, with the accent outline while
+/// focused; a blank name in danger, focused or not, with its problem line
+/// from the name column to the row's right edge; a label for a canonical
+/// row and for every row of a broken config.
+#[test]
+fn the_name_field_follows_its_look() {
+    use crate::window::style::Outline;
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let (ctx, mut view, mut host) = list_view(WITH_MINE, theme);
+        let mine = row_id(&view, "Mine");
+        let rimshot = row_id(&view, "Rimshot");
+        assert_eq!(drawn_row(&view, rimshot).name_look, NameLook::Label);
+        assert_eq!(
+            drawn_row(&view, mine).name_look,
+            NameLook::Field {
+                fill: Token::Surface,
+                stroke: Outline::plain(Token::Border),
+            }
+        );
+        let name_id = egui::Id::unique(("sound-name", mine));
+        ctx.memory_mut(|memory| memory.request_focus(name_id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            drawn_row(&view, mine).name_look,
+            NameLook::Field {
+                fill: Token::Surface,
+                stroke: Outline::strong(Token::Accent),
+            },
+            "{theme:?}"
+        );
+
+        // The field fills its cell at the control height, focused too.
+        let cell = drawn_row(&view, mine).name;
+        let field = ctx
+            .read_response(name_id)
+            .expect("the field was drawn")
+            .rect;
+        assert!(
+            cell.expand(0.5).contains_rect(field),
+            "{field:?} in {cell:?}"
+        );
+        assert!((field.width() - cell.width()).abs() < 1.0, "{field:?}");
+        assert!((field.height() - CONTROL_HEIGHT).abs() < 1.0, "{field:?}");
+
+        // A blank name is danger, focused or not.
+        view.carry_out(Intent::SetName(mine, "  ".to_owned()), &mut host);
+        view.carry_out(Intent::CommitName(mine), &mut host);
+        assert!(host.edits.is_empty(), "a blank name is not saved");
+        ctx.memory_mut(|memory| memory.request_focus(name_id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let row = drawn_row(&view, mine);
+        assert_eq!(
+            row.name_look,
+            NameLook::Field {
+                fill: Token::DangerSoft,
+                stroke: Outline::strong(Token::Danger),
+            }
+        );
+        assert_eq!(row.under.len(), 1);
+        let (tone, _, rect) = &row.under[0];
+        assert_eq!(*tone, Token::Danger);
+        assert!((rect.left() - row.name.left()).abs() < 0.5, "{rect:?}");
+        assert!((rect.right() - row.line.right()).abs() < 0.5, "{rect:?}");
+        assert!(rect.top() >= row.line.bottom());
+        ctx.memory_mut(|memory| memory.surrender_focus(name_id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            drawn_row(&view, mine).name_look,
+            NameLook::Field {
+                fill: Token::DangerSoft,
+                stroke: Outline::plain(Token::Danger),
+            }
+        );
+
+        // A broken config shows labels only.
+        host.next_reload = Some(Err("bad toml".to_owned()));
+        view.carry_out(Intent::Reload, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(
+            view.last_rows
+                .iter()
+                .all(|row| row.name_look == NameLook::Label)
+        );
+    }
+}
+
+/// Types " too" at the end of the user's row's name through the view:
+/// a click into the field, End, then the text.
+fn type_into_mine(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    mine: SoundId,
+) {
+    let name = drawn_row(view, mine).name;
+    click_pos(ctx, view, host, name.center());
+    frame(
+        ctx,
+        view,
+        host,
+        vec![key(egui::Key::End, egui::Modifiers::NONE)],
+    );
+    frame(ctx, view, host, vec![Event::Text(" too".to_owned())]);
+    assert_eq!(view.model.rows().last().unwrap().name, "Mine too");
+    assert!(host.edits.is_empty(), "nothing is saved while typing");
+}
+
+/// With pointer and keyboard input only: a click on the edited row's
+/// Play, its remove, or "Add sound…" saves the rename first, although
+/// Play is drawn before the name and "Add sound…" above the list.
+#[test]
+fn a_click_after_typing_a_name_saves_the_rename_first() {
+    let renamed = WITH_MINE.replace("Mine", "Mine too");
+    let rename = |raw: &crate::config::RawConfig| ConfigEdit::SetName {
+        target: EntryTarget::Entry {
+            index: 0,
+            expected: raw.sounds[0].clone(),
+        },
+        name: "Mine too".to_owned(),
+    };
+    let original = config::parse(WITH_MINE).unwrap();
+
+    // Play: the audition starts after the rename, under the new name.
+    let (ctx, mut view, mut host) = list_view(WITH_MINE, egui::Theme::Light);
+    let mine = row_id(&view, "Mine");
+    type_into_mine(&ctx, &mut view, &mut host, mine);
+    host.next_edit = Some(Ok((renamed.clone(), ListChange::Metadata)));
+    let play = drawn_row(&view, mine).play.center();
+    click_pos(&ctx, &mut view, &mut host, play);
+    assert_eq!(host.edits, vec![rename(&original)]);
+    assert_eq!(*host.log.borrow(), ["edit", "spawn"]);
+    assert_eq!(view.auditions.playing(), Some(mine));
+    assert_eq!(view.model.row(mine).unwrap().name, "Mine too");
+
+    // Remove: the removal targets the renamed entry.
+    let (ctx, mut view, mut host) = list_view(WITH_MINE, egui::Theme::Light);
+    let mine = row_id(&view, "Mine");
+    type_into_mine(&ctx, &mut view, &mut host, mine);
+    host.next_edit = Some(Ok((renamed.clone(), ListChange::Metadata)));
+    let remove = drawn_row(&view, mine).remove.unwrap().center();
+    click_pos(&ctx, &mut view, &mut host, remove);
+    let raw = config::parse(&renamed).unwrap();
+    assert_eq!(
+        host.edits,
+        vec![
+            rename(&original),
+            ConfigEdit::RemoveSound {
+                target: EntryTarget::Entry {
+                    index: 0,
+                    expected: raw.sounds[0].clone(),
+                },
+            },
+        ]
+    );
+
+    // "Add sound…": the picker opens after the rename is saved.
+    let (ctx, mut view, mut host) = list_view(WITH_MINE, egui::Theme::Light);
+    let mine = row_id(&view, "Mine");
+    type_into_mine(&ctx, &mut view, &mut host, mine);
+    host.next_edit = Some(Ok((renamed.clone(), ListChange::Metadata)));
+    let add = painted(ADD_SOUND).rect.center();
+    click_pos(&ctx, &mut view, &mut host, add);
+    assert_eq!(host.edits, vec![rename(&original)]);
+    assert_eq!(*host.log.borrow(), ["edit", "picker"]);
 }

@@ -68,6 +68,9 @@ const TRACK_HEIGHT: f32 = 4.0;
 /// The radius of the slider's painted handle.
 const HANDLE_RADIUS: f32 = 7.0;
 
+/// The padding above and below a line under a row, in points.
+const LINE_PADDING: f32 = 2.0;
+
 /// The gap between a caption and its suffix, in points.
 const CAPTION_SUFFIX_GAP: f32 = 10.0;
 
@@ -305,6 +308,8 @@ pub struct PaintedButton<'a> {
     icon: Option<Icon>,
     text: &'a str,
     min_width: f32,
+    /// A width the button takes whatever its content, which it centres.
+    exact_width: Option<f32>,
 }
 
 /// A button of `kind`, with `icon` before `text` (the look's own icon,
@@ -315,6 +320,7 @@ pub fn button(kind: ButtonKind, icon: Option<Icon>, text: &str) -> PaintedButton
         icon,
         text,
         min_width: 0.0,
+        exact_width: None,
     }
 }
 
@@ -338,6 +344,13 @@ impl PaintedButton<'_> {
         self
     }
 
+    /// Exactly `width` points wide, its content centred (a row's Play,
+    /// whose column is narrower than its padded content).
+    pub fn exact_width(mut self, width: f32) -> Self {
+        self.exact_width = Some(width);
+        self
+    }
+
     /// The icon the button draws: its own, or its look's.
     fn shown_icon(&self) -> Option<Icon> {
         let idle = ButtonLook::of(self.kind, ControlState::idle());
@@ -358,6 +371,9 @@ impl PaintedButton<'_> {
     /// The width the button takes in `ui`, before it is added: what a
     /// layout reserves for it.
     pub fn width(&self, ui: &Ui) -> f32 {
+        if let Some(width) = self.exact_width {
+            return width;
+        }
         if self.kind == ButtonKind::Bare {
             return self.icon_width().max(self.min_width);
         }
@@ -718,6 +734,35 @@ pub fn icon(ui: &mut Ui, icon: Icon, token: Token) -> Response {
     response
 }
 
+/// A line of `text` in `tone`, `width` points wide, wrapped, after a
+/// small dot in the same tone centred on its first row: a problem or the
+/// "saved but unavailable" note under a row.
+pub fn dot_line(ui: &mut Ui, tone: Token, text: &str, width: f32) -> Response {
+    let theme = theme_of(ui);
+    let ink = color(theme, tone);
+    let font = TextStyle::Small.resolve(ui.style());
+    let first_row = ui.fonts_mut(|fonts| fonts.row_height(&font));
+    let indent = FIELD_DOT_SIZE + ICON_GAP;
+    let wrap = (width - indent).max(0.0);
+    let galley = ui.painter().layout(text.to_owned(), font, ink, wrap);
+    let height = galley.size().y.max(first_row) + 2.0 * LINE_PADDING;
+    let response = ui.allocate_response(Vec2::new(width.max(0.0), height), Sense::hover());
+    let rect = response.rect;
+    if ui.is_rect_visible(rect) {
+        let painter = painter_of(ui);
+        let top = rect.top() + LINE_PADDING;
+        let dot = Rect::from_center_size(
+            Pos2::new(rect.left() + FIELD_DOT_SIZE / 2.0, top + first_row / 2.0),
+            Vec2::splat(FIELD_DOT_SIZE),
+        );
+        paint_icon(&painter, Icon::Dot, dot, ink);
+        painter.galley(Pos2::new(rect.left() + indent, top), galley, ink);
+    }
+    #[cfg(test)]
+    record(text, &response, Look::DotLine(tone));
+    response
+}
+
 /// Makes egui's own slider drawing invisible: its rail, fill and handle.
 fn hide_slider(ui: &mut Ui) {
     let visuals = ui.visuals_mut();
@@ -803,10 +848,18 @@ pub fn volume_slider(
 pub enum Look {
     Button(ButtonLook),
     Checkbox(CheckboxLook),
-    Chip { look: ChipLook, elided: bool },
+    Chip {
+        look: ChipLook,
+        elided: bool,
+    },
     Hotkey(HotkeyFieldLook),
     Link,
-    Slider { look: SliderLook, handle_x: f32 },
+    Slider {
+        look: SliderLook,
+        handle_x: f32,
+    },
+    /// A line under a row, with its tone.
+    DotLine(Token),
 }
 
 /// One painted widget as a frame drew it, for the tests.

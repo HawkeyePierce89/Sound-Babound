@@ -256,21 +256,21 @@ The overloaded 460x380 case was decided earlier, as follows.
 **Files:**
 - Modify: `crates/app/src/window/view/mod.rs`, view tests
 
-- [ ] The toolbar, above the list's scroll area and outside it ("Add sound…" leaves the bottom of the list):
+- [x] The toolbar, above the list's scroll area and outside it ("Add sound…" leaves the bottom of the list):
   - the caption "SOUNDS" and the row count (muted) at the left;
   - "Add sound…" (secondary button with a painted plus) at the right, enabled exactly when `model.editable() && !picker_open`.
-- [ ] Rows:
+- [x] Rows:
   - drawing order Play, name, hotkey, remove at `CONTROL_HEIGHT` in a `ROW_PITCH` with a `border` hairline under each;
   - the playing row gets an accent-soft background, painted behind it through a reserved shape index;
   - the name is a styled `TextEdit` per `name_field_look` (scoped visuals: surface fill, accent focus stroke, a 1.5 danger stroke on danger-soft for a blank name even while focused), or an elided label;
   - the hotkey field per `hotkey_field_look`;
   - the remove cross only where `row.removable`.
-- [ ] Problem lines and the "saved but unavailable" note go under the row, from the name column's left edge to the row's right edge, wrapped, each with a danger or warn dot.
-- [ ] Intent order, so that the order in which a frame's intents are carried out is what it is now:
+- [x] Problem lines and the "saved but unavailable" note go under the row, from the name column's left edge to the row's right edge, wrapped, each with a danger or warn dot.
+- [x] Intent order, so that the order in which a frame's intents are carried out is what it is now:
   - each row buffers its intents and pushes them in the old order (name, Play, hotkey, remove);
   - the toolbar's `AddSound` is held and pushed after every row's intents.
-- [ ] The list's `ScrollArea` uses the 10 gutter and the 4-wide thumb and never scrolls horizontally.
-- [ ] Tests:
+- [x] The list's `ScrollArea` uses the 10 gutter and the 4-wide thumb and never scrolls horizontally.
+- [x] Tests:
   - the toolbar's count, and "Add sound…" disabled with a broken config and while a picker is open;
   - the Play and Stop looks and the playing row's background;
   - the five hotkey field states and their precedence in a row;
@@ -278,7 +278,7 @@ The overloaded 460x380 case was decided earlier, as follows.
   - a view-driven test, with pointer and keyboard input only, the view producing the intents and auditions going to the fake spawner: typing into a row's name, then clicking that row's Play, its remove, or "Add sound…" saves the rename first (the host's edit log order, the audition's name, the picker request after the edit);
   - at `DEFAULT_SIZE` every built-in label fits its name column without elision;
   - update the old "Add sound… under the list" position assertions.
-- [ ] Run the gates; they must pass before Task 9.
+- [x] Run the gates; they must pass before Task 9.
 
 ### Task 9: Notices: cards, banner, missing-device block, note, message bar
 

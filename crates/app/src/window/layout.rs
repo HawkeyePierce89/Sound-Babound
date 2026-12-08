@@ -108,7 +108,6 @@ impl Columns {
 
     /// The x offset of each column from the row's left edge: the columns
     /// in drawing order, [`COLUMN_GAP`] apart.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn offsets(&self) -> ColumnOffsets {
         let play = 0.0;
         let name = play + self.play + COLUMN_GAP;
