@@ -110,24 +110,24 @@ The overloaded 460x380 case was decided earlier, as follows.
 **Files:**
 - Modify: `crates/app/src/window/layout.rs`
 
-- [ ] Change the row sizes:
+- [x] Change the row sizes:
   - `ROW_HEIGHT` 28 becomes `ROW_PITCH` 30, including the hairline;
   - add `CONTROL_HEIGHT` (22–24) for Play, the hotkey field, the name field and the remove button;
   - `SCROLL_GUTTER` 10 (replacing `SCROLL_BAR_WIDTH`) and `SCROLL_THUMB` 4.
-- [ ] Keep `MARGIN` 12, the item spacing 8 x 6 and the column widths 56/140/24 and 112/44.
-- [ ] `columns()` keeps giving the name column the rest of the width. Add the drawing order Play, name, hotkey, remove as `Columns` fields read left to right, plus a pure x-offset helper.
-- [ ] Remove `GROUP_INSET`. `volume_width` follows the new panel insets (no group frame).
-- [ ] Add `notices_cap(available, toolbar_height) = max(available - (toolbar_height + 4 · ROW_PITCH), available / 2)`.
-- [ ] Add `report_cap(window_height, other_fixed, line_height) = max(min(0.3 · window_height, window_height - other_fixed), line_height)`, where `other_fixed` covers the header row, the Wayland notice, the volume panel, the toolbar, the message bar and the margins (the earlier answer).
-- [ ] Add `message_bar_height(line_height)` for at most two lines plus padding.
-- [ ] Add the slider geometry, `slider_handle_x(rect_left, rect_width, rect_height, position, max)`, mirroring egui's mapping: radius `height / 2.5`, range shrunk by the radius.
-- [ ] Tests:
+- [x] Keep `MARGIN` 12, the item spacing 8 x 6 and the column widths 56/140/24 and 112/44.
+- [x] `columns()` keeps giving the name column the rest of the width. Add the drawing order Play, name, hotkey, remove as `Columns` fields read left to right, plus a pure x-offset helper.
+- [x] Remove `GROUP_INSET`. `volume_width` follows the new panel insets (no group frame).
+- [x] Add `notices_cap(available, toolbar_height) = max(available - (toolbar_height + 4 · ROW_PITCH), available / 2)`.
+- [x] Add `report_cap(window_height, other_fixed, line_height) = max(min(0.3 · window_height, window_height - other_fixed), line_height)`, where `other_fixed` covers the header row, the Wayland notice, the volume panel, the toolbar, the message bar and the margins (the earlier answer).
+- [x] Add `message_bar_height(line_height)` for at most two lines plus padding.
+- [x] Add the slider geometry, `slider_handle_x(rect_left, rect_width, rect_height, position, max)`, mirroring egui's mapping: radius `height / 2.5`, range shrunk by the radius.
+- [x] Tests:
   - the column sums at `DEFAULT_SIZE` and `MIN_SIZE`;
   - `notices_cap` and `report_cap` at their boundaries, including the one-line floor;
   - `slider_handle_x` at 0, the maximum and above it (clamped to the right end);
   - a budget test: at `MIN_SIZE`, the header row, the volume panel, the toolbar and the notices cap leave at least two row pitches for the list in the existing test's setup;
   - update the existing layout tests that asserted the old sizes.
-- [ ] Run the gates; they must pass before Task 4.
+- [x] Run the gates; they must pass before Task 4.
 
 ### Task 4: Pure style decisions and status line kinds
 

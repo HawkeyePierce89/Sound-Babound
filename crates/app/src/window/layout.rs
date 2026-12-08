@@ -28,18 +28,42 @@ pub const MIN_SIZE: Size = Size {
 
 /// The margin around the window's content, on each side.
 pub const MARGIN: f32 = 12.0;
-/// The gap between two columns.
+/// The gap between two columns (the item spacing's width).
 pub const COLUMN_GAP: f32 = 8.0;
+/// The vertical gap between two items (the item spacing's height).
+pub const ITEM_GAP: f32 = 6.0;
+/// A hairline: the border under a row, a panel or a bar.
+pub const HAIRLINE: f32 = 1.0;
 /// The Play/Stop button column.
 pub const PLAY_WIDTH: f32 = 56.0;
 /// The hotkey field column.
 pub const HOTKEY_WIDTH: f32 = 140.0;
 /// The remove button column.
 pub const REMOVE_WIDTH: f32 = 24.0;
-/// Every row of the sound list has this height.
-pub const ROW_HEIGHT: f32 = 28.0;
-/// The vertical scroll bar's width, kept free at the right of the list.
-pub const SCROLL_BAR_WIDTH: f32 = 10.0;
+/// The distance from one row of the sound list to the next, its hairline
+/// included.
+pub const ROW_PITCH: f32 = 30.0;
+/// The height of a row's controls (Play, the name field, the hotkey field
+/// and the remove button) and of the window's other interactive controls.
+pub const CONTROL_HEIGHT: f32 = 22.0;
+/// The room kept free at the right of a scrolling list for its scroll bar.
+pub const SCROLL_GUTTER: f32 = 10.0;
+/// The width of a scroll bar's thumb, inside its gutter.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const SCROLL_THUMB: f32 = 4.0;
+
+/// The inner margin of the header and volume panels, on each side.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const PANEL_PADDING: f32 = 12.0;
+/// The vertical gap between two rows of the volume panel.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const VOLUME_ROW_GAP: f32 = 4.0;
+/// The message bar's padding above and below its text.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const MESSAGE_BAR_PADDING: f32 = 8.0;
+/// The most lines the message bar shows; longer text is elided.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const MESSAGE_BAR_LINES: f32 = 2.0;
 
 /// The volume panel's label column ("Sounds", "Sounds in call", "My mic
 /// in call").
@@ -49,18 +73,32 @@ pub const PERCENT_WIDTH: f32 = 44.0;
 /// The narrowest a volume slider may get at the window's minimum size.
 #[cfg(test)]
 pub const MIN_SLIDER_WIDTH: f32 = 150.0;
-/// What a group frame takes on each side: its inner margin and stroke.
-#[cfg(test)]
-pub const GROUP_INSET: f32 = 7.0;
+
+/// The page under the notices keeps about this many row pitches, besides
+/// the toolbar, when the notices do not fit (see [`notices_cap`]).
+const NOTICES_RESERVE_ROWS: f32 = 4.0;
+/// The share of the window's height the mic report may take at most (see
+/// [`report_cap`]).
+const REPORT_SHARE: f32 = 0.3;
 
 /// The ellipsis that replaces elided text.
 pub const ELLIPSIS: char = '…';
 
-/// The widths of the sound list's columns, left to right.
+/// The widths of the sound list's columns, in drawing order, left to
+/// right: Play, the name, the hotkey field and the remove button.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Columns {
-    pub name: f32,
     pub play: f32,
+    pub name: f32,
+    pub hotkey: f32,
+    pub remove: f32,
+}
+
+/// Where each column starts, in points from the row's left edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnOffsets {
+    pub play: f32,
+    pub name: f32,
     pub hotkey: f32,
     pub remove: f32,
 }
@@ -69,18 +107,34 @@ impl Columns {
     /// The width of every column plus the gaps between them.
     #[cfg(test)]
     pub fn total(&self) -> f32 {
-        self.name + self.play + self.hotkey + self.remove + 3.0 * COLUMN_GAP
+        self.play + self.name + self.hotkey + self.remove + 3.0 * COLUMN_GAP
+    }
+
+    /// The x offset of each column from the row's left edge: the columns
+    /// in drawing order, [`COLUMN_GAP`] apart.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn offsets(&self) -> ColumnOffsets {
+        let play = 0.0;
+        let name = play + self.play + COLUMN_GAP;
+        let hotkey = name + self.name + COLUMN_GAP;
+        let remove = hotkey + self.hotkey + COLUMN_GAP;
+        ColumnOffsets {
+            play,
+            name,
+            hotkey,
+            remove,
+        }
     }
 }
 
 /// The columns of a list `width` points wide (the window's inner width
-/// minus the margins and the scroll bar): the fixed columns, and the rest
-/// for the name, never less than zero.
+/// minus the margins and the scroll gutter): the fixed columns, and the
+/// rest for the name, never less than zero.
 pub fn columns(width: f32) -> Columns {
     let fixed = PLAY_WIDTH + HOTKEY_WIDTH + REMOVE_WIDTH + 3.0 * COLUMN_GAP;
     Columns {
-        name: (width - fixed).max(0.0),
         play: PLAY_WIDTH,
+        name: (width - fixed).max(0.0),
         hotkey: HOTKEY_WIDTH,
         remove: REMOVE_WIDTH,
     }
@@ -114,16 +168,79 @@ pub fn volume_columns(width: f32) -> VolumeColumns {
 }
 
 /// The width a volume row gets in a window `window_width` points wide:
-/// inside the margins and the panel's group frame.
+/// inside the volume panel's padding (the panel spans the whole width and
+/// has no group frame).
 #[cfg(test)]
 pub fn volume_width(window_width: f32) -> f32 {
-    (window_width - 2.0 * MARGIN - 2.0 * GROUP_INSET).max(0.0)
+    (window_width - 2.0 * PANEL_PADDING).max(0.0)
 }
 
 /// The width the sound list gets in a window `window_width` points wide.
 #[cfg(test)]
 pub fn list_width(window_width: f32) -> f32 {
-    (window_width - 2.0 * MARGIN - SCROLL_BAR_WIDTH).max(0.0)
+    (window_width - 2.0 * MARGIN - SCROLL_GUTTER).max(0.0)
+}
+
+/// The most height the notices (the broken-config banner, the
+/// missing-device block and the post-install note) may take of the
+/// `available` height of the page, when the page also shows a toolbar
+/// `toolbar_height` points high (0 for none): what is left after the
+/// toolbar and [`NOTICES_RESERVE_ROWS`] row pitches, but never less than
+/// half of it, so in a short window the notices and the page under them
+/// both stay reachable.
+pub fn notices_cap(available: f32, toolbar_height: f32) -> f32 {
+    let reserve = toolbar_height + NOTICES_RESERVE_ROWS * ROW_PITCH;
+    (available - reserve).max(available / 2.0)
+}
+
+/// The most height the mic report may take in a window `window_height`
+/// points high, where `other_fixed` is what the other fixed parts take
+/// (the header row, the Wayland notice, the volume panel, the toolbar, the
+/// message bar and the margins): [`REPORT_SHARE`] of the window, or what
+/// the other parts leave if that is less, but never less than one
+/// `line_height`, so the report can always scroll.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn report_cap(window_height: f32, other_fixed: f32, line_height: f32) -> f32 {
+    (REPORT_SHARE * window_height)
+        .min(window_height - other_fixed)
+        .max(line_height)
+}
+
+/// The message bar's height for text whose lines are `line_height` points
+/// high: at most [`MESSAGE_BAR_LINES`] lines, its padding and the hairline
+/// along its top.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn message_bar_height(line_height: f32) -> f32 {
+    MESSAGE_BAR_LINES * line_height + 2.0 * MESSAGE_BAR_PADDING + HAIRLINE
+}
+
+/// The x of a slider handle's centre for `position` on a slider over
+/// `0..=max`, whose rect starts at `rect_left` and is `rect_width` by
+/// `rect_height` points: egui's linear mapping, with a handle radius of
+/// `rect_height / 2.5` and the centres ranging over the rect's width
+/// shrunk by that radius on each side. A position outside the range (or
+/// NaN, read as 0) is clamped to its end; a rect narrower than the handle
+/// puts it at the middle.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn slider_handle_x(
+    rect_left: f32,
+    rect_width: f32,
+    rect_height: f32,
+    position: f32,
+    max: f32,
+) -> f32 {
+    let radius = rect_height / 2.5;
+    let left = rect_left + radius;
+    let right = rect_left + rect_width - radius;
+    if right <= left {
+        return rect_left + rect_width / 2.0;
+    }
+    let fraction = if max > 0.0 && position > 0.0 {
+        (position / max).min(1.0)
+    } else {
+        0.0
+    };
+    left + fraction * (right - left)
 }
 
 /// Text fitted into a width.
@@ -233,7 +350,20 @@ mod tests {
             }
         );
         // The minimum height still shows a few rows.
-        const { assert!(MIN_SIZE.height > 6.0 * ROW_HEIGHT) };
+        const { assert!(MIN_SIZE.height > 6.0 * ROW_PITCH) };
+        assert_eq!(ROW_PITCH, 30.0);
+        // A row's controls fit its pitch with its hairline and some air.
+        const { assert!(CONTROL_HEIGHT >= 22.0 && CONTROL_HEIGHT <= 24.0) };
+        const { assert!(CONTROL_HEIGHT + HAIRLINE < ROW_PITCH) };
+        assert_eq!(SCROLL_GUTTER, 10.0);
+        assert_eq!(SCROLL_THUMB, 4.0);
+        const { assert!(SCROLL_THUMB < SCROLL_GUTTER) };
+        assert_eq!((MARGIN, COLUMN_GAP, ITEM_GAP), (12.0, 8.0, 6.0));
+        assert_eq!(
+            (PLAY_WIDTH, HOTKEY_WIDTH, REMOVE_WIDTH),
+            (56.0, 140.0, 24.0)
+        );
+        assert_eq!((VOLUME_LABEL_WIDTH, PERCENT_WIDTH), (112.0, 44.0));
     }
 
     #[test]
@@ -252,6 +382,126 @@ mod tests {
         // negative width.
         assert_eq!(columns(100.0).name, 0.0);
         assert_eq!(list_width(10.0), 0.0);
+    }
+
+    #[test]
+    fn the_column_sums_at_the_default_and_the_minimum_size() {
+        // 600 - 2 · 12 - 10 = 566; the fixed columns and three gaps take
+        // 56 + 140 + 24 + 24 = 244, the name the remaining 322.
+        let default = columns(list_width(DEFAULT_SIZE.width));
+        assert_eq!(list_width(DEFAULT_SIZE.width), 566.0);
+        assert_eq!(default.name, 322.0);
+        assert_eq!(default.total(), 566.0);
+        // 460 - 24 - 10 = 426, the name 182.
+        let min = columns(list_width(MIN_SIZE.width));
+        assert_eq!(list_width(MIN_SIZE.width), 426.0);
+        assert_eq!(min.name, 182.0);
+        assert_eq!(min.total(), 426.0);
+    }
+
+    #[test]
+    fn the_columns_are_drawn_play_name_hotkey_remove() {
+        let columns = columns(566.0);
+        let offsets = columns.offsets();
+        assert_eq!(
+            offsets,
+            ColumnOffsets {
+                play: 0.0,
+                name: 64.0,
+                hotkey: 394.0,
+                remove: 542.0,
+            }
+        );
+        // Each column starts one gap after the one before it ends, and the
+        // last one ends at the list's right edge.
+        assert_eq!(offsets.name, offsets.play + columns.play + COLUMN_GAP);
+        assert_eq!(offsets.hotkey, offsets.name + columns.name + COLUMN_GAP);
+        assert_eq!(offsets.remove, offsets.hotkey + columns.hotkey + COLUMN_GAP);
+        assert_eq!(offsets.remove + columns.remove, columns.total());
+        // With no room for the name, the hotkey follows Play directly.
+        let narrow = super::columns(100.0).offsets();
+        assert_eq!(narrow.hotkey, PLAY_WIDTH + 2.0 * COLUMN_GAP);
+    }
+
+    #[test]
+    fn the_notices_keep_four_rows_and_the_toolbar_or_half_the_page() {
+        // Tall: everything but the toolbar and four row pitches.
+        assert_eq!(notices_cap(600.0, 0.0), 480.0);
+        assert_eq!(notices_cap(600.0, 30.0), 450.0);
+        // At the boundary both rules give the same height.
+        assert_eq!(notices_cap(300.0, 30.0), 150.0);
+        assert_eq!(notices_cap(240.0, 0.0), 120.0);
+        // Short: half the page.
+        assert_eq!(notices_cap(200.0, 30.0), 100.0);
+        assert_eq!(notices_cap(100.0, 0.0), 50.0);
+        assert_eq!(notices_cap(0.0, 30.0), 0.0);
+    }
+
+    #[test]
+    fn the_report_takes_a_share_of_the_window_or_what_is_left_but_one_line() {
+        // A tall window: 30 % of it.
+        assert_eq!(report_cap(1000.0, 300.0, 15.0), 300.0);
+        // What the other parts leave is less than 30 %.
+        assert_eq!(report_cap(1000.0, 800.0, 15.0), 200.0);
+        // At the boundary both give the same.
+        assert_eq!(report_cap(1000.0, 700.0, 15.0), 300.0);
+        // Nothing left (or less than nothing): one line, so it can scroll.
+        assert_eq!(report_cap(380.0, 380.0, 15.0), 15.0);
+        assert_eq!(report_cap(380.0, 500.0, 15.0), 15.0);
+        assert_eq!(report_cap(380.0, 370.0, 15.0), 15.0);
+        assert_eq!(report_cap(380.0, 360.0, 15.0), 20.0);
+        // The floor also holds for a tiny window.
+        assert_eq!(report_cap(10.0, 0.0, 15.0), 15.0);
+    }
+
+    #[test]
+    fn the_message_bar_holds_two_lines_and_its_padding() {
+        assert_eq!(message_bar_height(17.0), 2.0 * 17.0 + 16.0 + HAIRLINE);
+        assert_eq!(message_bar_height(0.0), 16.0 + HAIRLINE);
+        assert!(message_bar_height(17.0) < 3.0 * 17.0 + 16.0);
+    }
+
+    #[test]
+    fn the_slider_handle_follows_egui_mapping() {
+        // A rect from x 100, 200 wide, 20 high: radius 8, so the centres
+        // range over 108..=292.
+        let x = |position: f32| slider_handle_x(100.0, 200.0, 20.0, position, 2.0);
+        assert_eq!(x(0.0), 108.0);
+        assert_eq!(x(2.0), 292.0);
+        assert_eq!(x(1.0), 200.0);
+        assert_eq!(x(0.5), 154.0);
+        // Above the maximum: clamped to the right end.
+        assert_eq!(x(3.5), 292.0);
+        assert_eq!(x(f32::INFINITY), 292.0);
+        // Below zero or NaN: the left end.
+        assert_eq!(x(-1.0), 108.0);
+        assert_eq!(x(f32::NAN), 108.0);
+        // A degenerate range puts every position at the left end.
+        assert_eq!(slider_handle_x(100.0, 200.0, 20.0, 1.0, 0.0), 108.0);
+        // A rect narrower than the handle: its middle.
+        assert_eq!(slider_handle_x(100.0, 10.0, 20.0, 1.0, 2.0), 105.0);
+    }
+
+    /// At the minimum size, with the missing-device block and the
+    /// post-install note shown (and no report, no Wayland notice and no
+    /// message), the header row, the volume panel, the toolbar and the
+    /// notices' cap leave the list at least two row pitches.
+    #[test]
+    fn the_list_keeps_two_rows_at_the_minimum_size() {
+        // A caption line (11 points) is at most this high.
+        const CAPTION_LINE: f32 = 14.0;
+        let header_row = 2.0 * PANEL_PADDING + CONTROL_HEIGHT;
+        // Sounds, the "Mic to call" caption, and the two call rows.
+        let volume_panel =
+            2.0 * PANEL_PADDING + 3.0 * CONTROL_HEIGHT + CAPTION_LINE + 3.0 * VOLUME_ROW_GAP;
+        let surface_block = header_row + volume_panel + HAIRLINE;
+        let toolbar = CONTROL_HEIGHT;
+        // The central panel's margins.
+        let available = MIN_SIZE.height - surface_block - 2.0 * MARGIN;
+        let notices = notices_cap(available, toolbar);
+        // The notices, the toolbar and the list are one gap apart.
+        let list = available - notices - toolbar - 2.0 * ITEM_GAP;
+        assert!(list >= 2.0 * ROW_PITCH, "list {list} of {available}");
     }
 
     #[test]

@@ -1237,7 +1237,7 @@ fn the_block_and_the_note_stay_reachable_at_the_minimum_size() {
     assert!(window.contains_rect(notices), "notices at {notices:?}");
     let list = view.last_list_rect.expect("the list was drawn");
     assert!(
-        list.height() >= 2.0 * ROW_HEIGHT && window.contains_rect(list),
+        list.height() >= 2.0 * ROW_PITCH && window.contains_rect(list),
         "list at {list:?}"
     );
     assert!(!notices.intersects(list.shrink(1.0)));

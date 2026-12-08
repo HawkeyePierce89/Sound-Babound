@@ -53,8 +53,8 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, Columns, MARGIN, ROW_HEIGHT, SCROLL_BAR_WIDTH, VolumeColumns, columns, elide_end,
-    elide_middle, volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, ITEM_GAP, MARGIN, ROW_PITCH, SCROLL_GUTTER, VolumeColumns,
+    columns, elide_end, elide_middle, notices_cap, volume_columns,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
@@ -96,10 +96,6 @@ const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
 
 /// The room the banner keeps for its Reload button, beside the path.
 const RELOAD_WIDTH: f32 = 72.0;
-
-/// The height the list (or the settings page) keeps under the banner, the
-/// block and the note when they do not fit: about four rows.
-const NOTICES_PAGE_RESERVE: f32 = 4.0 * ROW_HEIGHT;
 
 /// The Play button's tooltip.
 const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
@@ -634,8 +630,8 @@ impl<S: AuditionSpawner> WindowView<S> {
             .frame(Frame::central_panel(ui.style()).inner_margin(MARGIN))
             .show(ui, |ui| {
                 // The banner, the block and the note scroll in an area of
-                // their own, capped so the page under them keeps at least
-                // `NOTICES_PAGE_RESERVE` (or half the height): in a short
+                // their own, capped by `layout::notices_cap` so the page
+                // under them keeps about four rows (or half the height): in a short
                 // window the install button, the note's Dismiss and the
                 // list all stay reachable under the volume panel.
                 #[cfg(test)]
@@ -644,7 +640,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 }
                 if self.model.banner().is_some() || block.is_some() || note.is_some() {
                     let height = ui.available_height();
-                    let cap = (height - NOTICES_PAGE_RESERVE).max(height / 2.0);
+                    let cap = notices_cap(height, 0.0);
                     let _notices = ScrollArea::vertical()
                         .id_salt("notices")
                         .max_height(cap)
@@ -1132,7 +1128,7 @@ impl<S: AuditionSpawner> WindowView<S> {
 
     /// The sound list and "Add sound…".
     fn list(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
-        let width = (ui.available_width() - SCROLL_BAR_WIDTH).max(0.0);
+        let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
         let columns = columns(width);
         self.last_columns = Some(columns);
         let rows = self.model.rows();
@@ -1343,7 +1339,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 }
             });
             let _cell = ui.allocate_ui_with_layout(
-                Vec2::new(columns.percent, ROW_HEIGHT),
+                Vec2::new(columns.percent, CONTROL_HEIGHT),
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.set_width(columns.percent);
@@ -1404,9 +1400,9 @@ impl<S: AuditionSpawner> WindowView<S> {
 pub fn setup_context(ctx: &egui::Context) {
     ctx.set_theme(ThemePreference::System);
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(COLUMN_GAP, 6.0);
+        style.spacing.item_spacing = Vec2::new(COLUMN_GAP, ITEM_GAP);
         style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.interact_size.y = ROW_HEIGHT - 6.0;
+        style.spacing.interact_size.y = CONTROL_HEIGHT;
         let sizes = [
             (TextStyle::Heading, FontId::proportional(20.0)),
             (TextStyle::Body, FontId::proportional(14.0)),
@@ -1450,7 +1446,7 @@ fn indicator_color(visuals: &Visuals, state: IndicatorState) -> Color32 {
 /// A fixed-width cell of a row, its content centered vertically.
 fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(
-        Vec2::new(width, ROW_HEIGHT),
+        Vec2::new(width, ROW_PITCH),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_width(width);
