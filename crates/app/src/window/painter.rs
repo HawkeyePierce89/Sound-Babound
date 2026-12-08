@@ -10,7 +10,9 @@
 //! each new painter makes it upload its font atlas again, since the old
 //! painter's textures went with the old GL context.
 //!
-//! Only this file and `view.rs` know egui; only this file knows glutin.
+//! Only this file and the view (`view/`) know egui; only this file knows
+//! glutin. The clear colour is the active theme's `bg` token, through
+//! [`tokens::clear_color`].
 
 use std::ffi::CString;
 use std::num::NonZeroU32;
@@ -35,6 +37,9 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle as _;
 use winit::window::{Window, WindowAttributes};
+
+use crate::window::tokens::{self, Token};
+use crate::window::view::theme;
 
 /// One window with its GL context and surface, and egui's painter and
 /// input state for it. The fields drop in order: the painter's GL objects
@@ -214,8 +219,8 @@ impl WindowPainter {
         let ctx = self.state.egui_ctx();
         let primitives = ctx.tessellate(shapes, self.pixels_per_point);
         let size: [u32; 2] = self.window.inner_size().into();
-        let fill = ctx.global_style().visuals.panel_fill;
-        self.painter.clear(size, egui::Rgba::from(fill).to_array());
+        let bg = tokens::color(theme::active_theme(ctx), Token::Bg);
+        self.painter.clear(size, tokens::clear_color(bg.rgb));
         self.painter
             .paint_primitives(size, self.pixels_per_point, &primitives);
         for id in textures_delta.free.drain() {
