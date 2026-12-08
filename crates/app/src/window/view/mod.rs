@@ -30,8 +30,8 @@ use std::time::Instant;
 use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
-    Align, Atom, Button, CentralPanel, Checkbox, Color32, Event, FontId, Frame, Layout, Panel,
-    RichText, ScrollArea, Slider, SliderClamping, TextEdit, TextStyle, Ui, Vec2,
+    Align, CentralPanel, Color32, Event, FontId, Frame, Layout, Panel, RichText, ScrollArea,
+    TextEdit, TextStyle, Ui, Vec2,
 };
 
 use crate::config_edit::ConfigEdit;
@@ -44,7 +44,7 @@ use crate::mic_report::ProbeResult;
 use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
-use crate::tray::{Indicator, IndicatorState, mic_indicator};
+use crate::tray::{Indicator, mic_indicator};
 use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, ExitReport};
 use crate::window::device_block::{
     self, BlockView, DOWNLOAD_LINK_TEXT, Line, MIC_ACCESS_DENIED_NOTE, Offer, PostInstallNote,
@@ -52,17 +52,21 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, MARGIN, ROW_PITCH, SCROLL_GUTTER, VolumeColumns, columns,
-    elide_end, elide_middle, notices_cap, volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, MARGIN, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER,
+    VolumeColumns, columns, elide_end, elide_middle, notices_cap, volume_columns,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
     WindowModel, percent_text,
 };
 use crate::window::report::{ReportPanel, ReportText};
-use crate::window::style::CHIP_TOOLTIP;
-use crate::window::tokens::{self, Token};
+use crate::window::style::{
+    ButtonKind, FieldCapture, HotkeyFieldLook, SliderLook, chip_look, chip_tooltip,
+    hotkey_field_look,
+};
+use crate::window::tokens::Token;
 use theme::Tips as _;
+use widgets::Icon;
 
 /// The window's title, also its heading.
 pub const TITLE: &str = "Sound-Babound";
@@ -125,9 +129,6 @@ const BROKEN_TEXT: &str =
 /// The banner's Reload button.
 const RELOAD: &str = "Reload";
 
-/// The message line's dismiss button.
-const DISMISS_MARK: &str = "×";
-
 /// The dismiss button's tooltip.
 const DISMISS: &str = "Dismiss";
 
@@ -143,8 +144,8 @@ const PLAY: &str = "Play";
 /// A row's Play button while it plays.
 const STOP: &str = "Stop";
 
-/// A row's remove button.
-const REMOVE_MARK: &str = "×";
+/// A row's remove button, as accesskit reads it (only a cross is drawn).
+const REMOVE: &str = "Remove";
 
 /// The remove button's tooltip.
 const REMOVE_TOOLTIP: &str = "Removes this sound from the list";
@@ -587,6 +588,8 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
         self.capture_keys(ui.ctx(), host);
 
+        #[cfg(test)]
+        widgets::clear_records();
         let mut intents = Vec::new();
         let status = host.mic_status();
         let presence = host.presence();
@@ -867,7 +870,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             let mut on = enabled;
             let box_enabled = self.model.editable() && toggle.allowed;
             let mut mic_box = ui
-                .add_enabled(box_enabled, Checkbox::new(&mut on, MIC_BOX_LABEL))
+                .add_enabled(box_enabled, widgets::checkbox(&mut on, MIC_BOX_LABEL))
                 .tip(MIC_BOX_TOOLTIP);
             if let Some(reason) = toggle.refusal {
                 mic_box = mic_box.disabled_tip(reason);
@@ -881,17 +884,12 @@ impl<S: AuditionSpawner> WindowView<S> {
             {
                 intents.push(Intent::Edit(edit));
             }
-            let color = indicator_color(ui.ctx(), indicator.state);
-            // The dot is a painted circle, not a glyph: no shipped font is
-            // needed for it.
-            let dot = Atom::paint(Vec2::splat(CHIP_DOT_SIZE), move |ui, args| {
-                ui.painter()
-                    .circle_filled(args.rect.center(), CHIP_DOT_SIZE / 2.0, color);
-            });
-            let text = RichText::new(chip_text(&indicator)).color(color);
-            let chip = ui
-                .add(Button::selectable(self.report.is_open(), (dot, text)))
-                .tip(CHIP_TOOLTIP);
+            // The dot and the chevron are painted, not glyphs: no shipped
+            // font is needed for them.
+            let look = chip_look(indicator.state, self.report.is_open());
+            let text = chip_text(&indicator);
+            let (chip, elided) = widgets::chip(ui, look, text, ui.available_width());
+            let chip = chip.tip(&chip_tooltip(text, elided));
             #[cfg(test)]
             {
                 self.last_chip = Some(chip.rect);
@@ -900,11 +898,9 @@ impl<S: AuditionSpawner> WindowView<S> {
                 intents.push(Intent::ToggleReport);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .selectable_label(self.page == Page::Settings, SETTINGS)
-                    .tip(SETTINGS_TOOLTIP)
-                    .clicked()
-                {
+                let active = self.page == Page::Settings;
+                let switch = widgets::button(ButtonKind::SettingsSwitch { active }, None, SETTINGS);
+                if ui.add(switch).tip(SETTINGS_TOOLTIP).clicked() {
                     intents.push(Intent::SwitchPage);
                 }
             });
@@ -919,7 +915,10 @@ impl<S: AuditionSpawner> WindowView<S> {
                 ui.set_width(ui.available_width());
                 match self.report.text() {
                     ReportText::Checking => {
-                        ui.weak(CHECKING);
+                        ui.horizontal(|ui| {
+                            widgets::spinner(ui, Token::Accent);
+                            ui.weak(CHECKING);
+                        });
                     }
                     ReportText::Report(report) => {
                         ui.monospace(report.text.trim_end());
@@ -952,7 +951,10 @@ impl<S: AuditionSpawner> WindowView<S> {
                     if let Some(full) = elided.tooltip {
                         label.tip(&full);
                     }
-                    if ui.button(RELOAD).clicked() {
+                    if ui
+                        .add(widgets::button(ButtonKind::Secondary, None, RELOAD))
+                        .clicked()
+                    {
                         intents.push(Intent::Reload);
                     }
                 });
@@ -1002,7 +1004,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     // The link on its own line, so it never wraps.
                     Line::TextWithLink { text, link, url } => {
                         ui.label(*text);
-                        let response = ui.link(*link).tip(url);
+                        let response = ui.add(widgets::link(link)).tip(url);
                         #[cfg(test)]
                         self.last_block_links.push((*url, response.rect));
                         if response.clicked() {
@@ -1028,7 +1030,8 @@ impl<S: AuditionSpawner> WindowView<S> {
                     let text = device_block::install_button_text(self.platform.setup);
                     let enabled = lines.button_enabled
                         && device_block::startable(self.platform.setup, presence);
-                    let response = ui.add_enabled(enabled, Button::new(text));
+                    let button = widgets::button(ButtonKind::Primary, None, text);
+                    let response = ui.add_enabled(enabled, button);
                     #[cfg(test)]
                     {
                         self.last_install_button = Some((response.rect, enabled));
@@ -1039,7 +1042,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 }
                 Some(Offer::Link) => {
-                    let response = ui.link(DOWNLOAD_LINK_TEXT).tip(VB_CABLE_URL);
+                    let response = ui.add(widgets::link(DOWNLOAD_LINK_TEXT)).tip(VB_CABLE_URL);
                     #[cfg(test)]
                     self.last_block_links.push((VB_CABLE_URL, response.rect));
                     if response.clicked() {
@@ -1088,7 +1091,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             if let Some(text) = &failed {
                 ui.colored_label(ui.visuals().error_fg_color, text);
             }
-            let response = ui.button(DISMISS);
+            let response = ui.add(widgets::button(ButtonKind::Secondary, None, DISMISS));
             #[cfg(test)]
             {
                 let lines = std::iter::once(text.to_owned())
@@ -1114,9 +1117,14 @@ impl<S: AuditionSpawner> WindowView<S> {
             return;
         };
         ui.horizontal(|ui| {
-            if ui.small_button(DISMISS_MARK).tip(DISMISS).clicked() {
+            if ui
+                .add(widgets::cross_button(DISMISS).min_width(REMOVE_WIDTH))
+                .tip(DISMISS)
+                .clicked()
+            {
                 intents.push(Intent::DismissMessage);
             }
+            widgets::icon(ui, Icon::Alert, Token::Danger);
             ui.colored_label(ui.visuals().error_fg_color, message);
         });
     }
@@ -1138,7 +1146,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 if ui
                     .add_enabled(
                         self.model.editable() && !self.picker_open,
-                        Button::new(ADD_SOUND),
+                        widgets::button(ButtonKind::Secondary, Some(Icon::Plus), ADD_SOUND),
                     )
                     .tip(ADD_SOUND_TOOLTIP)
                     .clicked()
@@ -1179,8 +1187,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             });
             cell(ui, columns.play, |ui| {
                 let playing = self.auditions.playing() == Some(row.id);
-                let button = Button::new(if playing { STOP } else { PLAY })
-                    .min_size(Vec2::new(columns.play, 0.0));
+                let button = widgets::play_button(playing).min_width(columns.play);
                 let response = ui.add_enabled(row.playable.is_ok(), button);
                 let response = match &row.playable {
                     Ok(()) => response.tip(PLAY_TOOLTIP),
@@ -1192,20 +1199,19 @@ impl<S: AuditionSpawner> WindowView<S> {
             });
             cell(ui, columns.hotkey, |ui| {
                 let target = CaptureTarget::Sound(row.id);
-                if self.hotkey_field(
-                    ui,
-                    target,
-                    &row.hotkey_label,
-                    row.hotkey_draft,
-                    columns.hotkey,
-                ) {
+                let has_problem = row.hotkey_draft
+                    || row
+                        .problems
+                        .iter()
+                        .any(|problem| matches!(problem, Problem::Hotkey(_)));
+                if self.hotkey_field(ui, target, &row.hotkey_label, has_problem, columns.hotkey) {
                     intents.push(Intent::Capture(target));
                 }
             });
             cell(ui, columns.remove, |ui| {
                 if row.removable
                     && ui
-                        .add(Button::new(REMOVE_MARK).min_size(Vec2::new(columns.remove, 0.0)))
+                        .add(widgets::cross_button(REMOVE).min_width(columns.remove))
                         .tip(REMOVE_TOOLTIP)
                         .clicked()
                 {
@@ -1229,7 +1235,7 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         let mut minimize = self.model.minimize_to_tray();
         if ui
-            .add_enabled(editable, Checkbox::new(&mut minimize, MINIMIZE_LABEL))
+            .add_enabled(editable, widgets::checkbox(&mut minimize, MINIMIZE_LABEL))
             .tip(MINIMIZE_TOOLTIP)
             .changed()
             && let Some(edit) = self.model.set_minimize_to_tray(minimize)
@@ -1244,7 +1250,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 ui,
                 CaptureTarget::StopAll,
                 &stop_all.hotkey_label,
-                stop_all.hotkey_draft,
+                stop_all.hotkey_draft || stop_all.problem.is_some(),
                 crate::window::layout::HOTKEY_WIDTH,
             ) {
                 intents.push(Intent::Capture(CaptureTarget::StopAll));
@@ -1269,12 +1275,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             let columns = volume_columns(ui.available_width());
             ui.spacing_mut().item_spacing.x = COLUMN_GAP;
             self.volume_row(ui, VolumeControl::Sounds, columns, false, intents);
-            ui.separator();
-            ui.label(
-                RichText::new(MIC_BOX_LABEL)
-                    .size(tokens::CAPTION_SIZE)
-                    .weak(),
-            );
+            widgets::caption(ui, MIC_BOX_LABEL, true);
             let weak = !self.model.mic_enabled();
             for control in [VolumeControl::CallSounds, VolumeControl::CallMic] {
                 self.volume_row(ui, control, columns, weak, intents);
@@ -1302,11 +1303,10 @@ impl<S: AuditionSpawner> WindowView<S> {
             Some(position) => percent_text(position),
             None => volume.text,
         };
-        let styled = |text: &str| {
-            let text = RichText::new(text);
-            if weak { text.weak() } else { text }
-        };
         let editable = self.model.editable();
+        let look = SliderLook::of(editable, weak);
+        let ink = theme::color(theme::active_theme(ui.ctx()), look.label());
+        let styled = |text: &str| RichText::new(text).color(ink);
         ui.horizontal(|ui| {
             cell(ui, columns.label, |ui| {
                 ui.label(styled(label)).tip(tooltip);
@@ -1314,14 +1314,9 @@ impl<S: AuditionSpawner> WindowView<S> {
             cell(ui, columns.slider, |ui| {
                 ui.spacing_mut().slider_width = columns.slider;
                 let mut position = draft.unwrap_or(volume.position);
-                // `Edits`: egui's default re-stores the value snapped to
-                // the step on every frame, which reports a change for a
-                // committed gain off the 0.01 grid (0.105) with no input.
-                let slider = Slider::new(&mut position, 0.0..=SLIDER_MAX)
-                    .step_by(0.01)
-                    .clamping(SliderClamping::Edits)
-                    .show_value(false);
-                let response = ui.add_enabled(editable, slider).tip(tooltip);
+                let response =
+                    widgets::volume_slider(ui, &mut position, SLIDER_MAX, editable, look)
+                        .tip(tooltip);
                 #[cfg(test)]
                 self.last_sliders.push(SliderRecord {
                     control,
@@ -1358,39 +1353,27 @@ impl<S: AuditionSpawner> WindowView<S> {
         ui: &mut Ui,
         target: CaptureTarget,
         label: &str,
-        draft: bool,
+        has_problem: bool,
         width: f32,
     ) -> bool {
-        let state = self.capture.state();
-        let text = match state {
-            CaptureState::Requested { target: t, .. } if t == target => {
-                RichText::new(WAITING).weak()
-            }
-            CaptureState::Armed { target: t } if t == target => RichText::new(PRESS_A_KEY),
-            _ if label.is_empty() => RichText::new(NO_HOTKEY).weak(),
-            _ => {
-                let font = TextStyle::Button.resolve(ui.style());
-                let inner = width - 2.0 * ui.spacing().button_padding.x;
-                let elided = elide_end(label, inner, measure(ui.ctx(), &font));
-                let text = RichText::new(elided.text);
-                if draft {
-                    text.italics().color(ui.visuals().error_fg_color)
-                } else {
-                    text
-                }
-            }
+        let capture = match self.capture.state() {
+            CaptureState::Requested { target: t, .. } if t == target => FieldCapture::Requested,
+            CaptureState::Armed { target: t } if t == target => FieldCapture::Armed,
+            _ => FieldCapture::None,
         };
-        let capturing = self.capture.target() == Some(target);
         // While the config is broken nothing can be saved, so nothing is
         // captured either.
-        ui.add_enabled(
-            self.model.editable(),
-            Button::new(text)
-                .selected(capturing)
-                .min_size(Vec2::new(width, 0.0)),
-        )
-        .tip(HOTKEY_TOOLTIP)
-        .clicked()
+        let enabled = self.model.editable();
+        let look = hotkey_field_look(capture, has_problem, label.is_empty(), enabled);
+        let text = match look {
+            HotkeyFieldLook::Armed => PRESS_A_KEY,
+            HotkeyFieldLook::Requested => WAITING,
+            HotkeyFieldLook::Empty { .. } => NO_HOTKEY,
+            HotkeyFieldLook::Problem | HotkeyFieldLook::Binding => label,
+        };
+        ui.add_enabled(enabled, widgets::hotkey_field(look, text, width))
+            .tip(HOTKEY_TOOLTIP)
+            .clicked()
     }
 }
 
@@ -1410,23 +1393,9 @@ fn volume_texts(control: VolumeControl) -> (&'static str, &'static str) {
     }
 }
 
-/// The diameter of the indicator chip's status dot, in points.
-const CHIP_DOT_SIZE: f32 = 9.0;
-
 /// The indicator chip's text, beside its painted dot. Pure.
 pub fn chip_text(indicator: &Indicator) -> &str {
     &indicator.text
-}
-
-/// The indicator chip's color (its dot and its text) for `state`.
-fn indicator_color(ctx: &egui::Context, state: IndicatorState) -> Color32 {
-    let token = match state {
-        IndicatorState::Off => Token::TextMuted,
-        IndicatorState::Starting => Token::Warn,
-        IndicatorState::On => Token::SuccessDot,
-        IndicatorState::Problem => Token::Danger,
-    };
-    theme::color(theme::active_theme(ctx), token)
 }
 
 /// A fixed-width cell of a row, its content centered vertically.
@@ -1505,6 +1474,7 @@ where
 }
 
 pub mod theme;
+pub mod widgets;
 
 #[cfg(test)]
 mod tests;

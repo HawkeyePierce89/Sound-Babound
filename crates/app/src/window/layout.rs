@@ -221,7 +221,6 @@ pub fn message_bar_height(line_height: f32) -> f32 {
 /// shrunk by that radius on each side. A position outside the range (or
 /// NaN, read as 0) is clamped to its end; a rect narrower than the handle
 /// puts it at the middle.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn slider_handle_x(
     rect_left: f32,
     rect_width: f32,

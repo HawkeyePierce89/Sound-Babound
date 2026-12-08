@@ -195,12 +195,12 @@ The overloaded 460x380 case was decided earlier, as follows.
 - Create: `crates/app/src/window/view/widgets.rs`
 - Modify: `crates/app/src/window/view/mod.rs`
 
-- [ ] Icons, painted with egui's painter from lines, circles, triangles and rounded rectangles (no glyphs):
+- [x] Icons, painted with egui's painter from lines, circles, triangles and rounded rectangles (no glyphs):
   - triangle, square, cross, plus, check, chevron up and down;
   - solid dot, half-filled ring, empty ring;
   - `!` in a circle;
   - the spinner arc. Its angle comes from the pure `spinner_angle(time)`, and it requests a repaint while shown.
-- [ ] Widgets, each through `allocate_response` with `Sense::click()`, so focus, Space/Enter activation and accesskit work (`widget_info` with its label). Each paints from the Task 4 look of its state, drawing the accent focus outline when `has_focus`:
+- [x] Widgets, each through `allocate_response` with `Sense::click()`, so focus, Space/Enter activation and accesskit work (`widget_info` with its label). Each paints from the Task 4 look of its state, drawing the accent focus outline when `has_focus`:
   - `button(kind, icon, text)`: primary, secondary and the Settings switch;
   - `play_button(playing)`;
   - `remove_button`;
@@ -209,17 +209,17 @@ The overloaded 460x380 case was decided earlier, as follows.
   - `chip(look, text, max_width)`: the text elided at the end, returning whether it was elided;
   - `link`;
   - `caption(text)`: 11 pt, upper case, letter spacing 0.8, with an optional hairline after it.
-- [ ] The slider: egui's `Slider` stays the interaction widget, with the same range, `step_by(0.01)`, `SliderClamping::Edits`, `show_value(false)` and the same draft and commit handling. It is drawn in a scope whose visuals make its own rail, fill and handle transparent. The view then paints, all from `SliderLook`, at `layout::slider_handle_x`:
+- [x] The slider: egui's `Slider` stays the interaction widget, with the same range, `step_by(0.01)`, `SliderClamping::Edits`, `show_value(false)` and the same draft and commit handling. It is drawn in a scope whose visuals make its own rail, fill and handle transparent. The view then paints, all from `SliderLook`, at `layout::slider_handle_x`:
   - the 4-high track;
   - the fill up to the handle;
   - the round handle (surface fill, ring).
 
   A gain above 200 % puts the handle at the right end.
-- [ ] Tests (headless, both themes):
+- [x] Tests (headless, both themes):
   - each widget records its look in a `#[cfg(test)]` record: a focused button shows the outline look; a disabled widget does not take a click;
   - Space on a focused painted button produces its intent;
   - `spinner_angle` is pure and tested.
-- [ ] Run the gates; they must pass before Task 7.
+- [x] Run the gates; they must pass before Task 7.
 
 ### Task 7: Header, report panel and volume panel
 

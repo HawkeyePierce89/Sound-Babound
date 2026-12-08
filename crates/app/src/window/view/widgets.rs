@@ -1,0 +1,1316 @@
+//! The view's painted widgets and icons.
+//!
+//! Every icon is painted from lines, circles, triangles and rounded
+//! rectangles, never a glyph, so no shipped font needs to cover it. Every
+//! interactive widget allocates its rect through `allocate_response` with
+//! `Sense::click()`, so it takes the keyboard focus, Space and Enter click
+//! it, and accesskit sees it with its label; it paints itself from the pure
+//! look of its state in [`crate::window::style`], with the accent focus
+//! outline while it has the focus. Disabled widgets are added with
+//! `ui.add_enabled(false, …)`, which keeps them from taking a click; their
+//! look already says they are disabled, so they paint at full opacity
+//! rather than egui's faded one.
+//!
+//! The volume slider keeps egui's `Slider` as its interaction (dragging,
+//! the keyboard, accesskit), drawn with transparent visuals; the track, its
+//! fill and the round handle are painted over it from the [`SliderLook`],
+//! the handle at [`slider_handle_x`].
+
+use std::f32::consts::TAU;
+use std::sync::Arc;
+
+use egui::epaint::{CircleShape, PathShape};
+use egui::style::HandleShape;
+use egui::text::{LayoutJob, TextFormat};
+use egui::{
+    Color32, CornerRadius, CursorIcon, FontId, Galley, Painter, Pos2, Rect, Response, Role, Sense,
+    Shape, Slider, SliderClamping, Stroke, StrokeKind, TextStyle, Ui, Vec2, Widget, WidgetInfo,
+};
+
+use super::theme::{self, color};
+use crate::window::layout::{CONTROL_HEIGHT, elide_end, slider_handle_x};
+use crate::window::style::{
+    ButtonIcon, ButtonKind, ButtonLook, CheckboxLook, Chevron, ChipDot, ChipLook, ControlState,
+    Dash, FOCUS_OUTLINE, FieldFont, HotkeyFieldLook, Outline, STRONG_OUTLINE_WIDTH, SliderLook,
+};
+use crate::window::tokens::{self, Theme, Token};
+
+/// The width of an icon's strokes, in points.
+const ICON_STROKE: f32 = 1.5;
+
+/// The side of a button's or a field's icon, in points.
+const ICON_SIZE: f32 = 10.0;
+
+/// The diameter of the chip's status dot, in points.
+pub const DOT_SIZE: f32 = 9.0;
+
+/// The diameter of the armed hotkey field's dot, in points.
+const FIELD_DOT_SIZE: f32 = 6.0;
+
+/// The side of the checkbox's box, in points.
+const BOX_SIZE: f32 = 16.0;
+
+/// The side of the spinner and of a standalone icon, in points.
+const MARK_SIZE: f32 = 14.0;
+
+/// The horizontal padding inside a button, a field and the chip.
+const PADDING: f32 = 8.0;
+
+/// The gap between an icon and its text.
+const ICON_GAP: f32 = 6.0;
+
+/// How far the focus outline sits outside a control's rect.
+const FOCUS_GAP: f32 = 2.0;
+
+/// The height of the slider's painted track.
+const TRACK_HEIGHT: f32 = 4.0;
+
+/// The radius of the slider's painted handle.
+const HANDLE_RADIUS: f32 = 7.0;
+
+/// A dashed outline's dash and gap, in points.
+const DASH: (f32, f32) = (3.0, 2.0);
+
+/// One turn of the spinner, in seconds.
+const SPINNER_PERIOD: f64 = 1.0;
+
+/// The part of a circle the spinner's arc covers.
+const SPINNER_SWEEP: f32 = 0.75 * TAU;
+
+/// The painted icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    /// A triangle pointing right.
+    Play,
+    /// A square.
+    Stop,
+    Cross,
+    Plus,
+    Check,
+    ChevronUp,
+    ChevronDown,
+    /// A filled circle.
+    Dot,
+    /// A ring with its left half filled.
+    HalfRing,
+    EmptyRing,
+    /// A `!` in a ring.
+    Alert,
+}
+
+impl From<ButtonIcon> for Icon {
+    fn from(icon: ButtonIcon) -> Self {
+        match icon {
+            ButtonIcon::Play => Icon::Play,
+            ButtonIcon::Stop => Icon::Stop,
+            ButtonIcon::Cross => Icon::Cross,
+        }
+    }
+}
+
+/// The spinner's start angle at `time` (seconds since egui started), in
+/// radians within `0..TAU`: one turn per [`SPINNER_PERIOD`]. A negative or
+/// non-finite time gives 0. Pure.
+pub fn spinner_angle(time: f64) -> f32 {
+    if !time.is_finite() || time <= 0.0 {
+        return 0.0;
+    }
+    let turn = (time % SPINNER_PERIOD) / SPINNER_PERIOD;
+    (turn * f64::from(TAU)) as f32
+}
+
+/// Paints `icon` in `color`, fitted into `rect`.
+pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
+    let side = rect.width().min(rect.height());
+    let c = rect.center();
+    let r = side / 2.0;
+    let stroke = Stroke::new(ICON_STROKE, color);
+    let at = |x: f32, y: f32| Pos2::new(c.x + x * r, c.y + y * r);
+    match icon {
+        Icon::Play => {
+            let points = vec![at(-0.6, -0.8), at(0.8, 0.0), at(-0.6, 0.8)];
+            painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        Icon::Stop => {
+            let square = Rect::from_center_size(c, Vec2::splat(side * 0.7));
+            painter.rect_filled(square, CornerRadius::same(1), color);
+        }
+        Icon::Cross => {
+            painter.line_segment([at(-0.6, -0.6), at(0.6, 0.6)], stroke);
+            painter.line_segment([at(0.6, -0.6), at(-0.6, 0.6)], stroke);
+        }
+        Icon::Plus => {
+            painter.line_segment([at(-0.8, 0.0), at(0.8, 0.0)], stroke);
+            painter.line_segment([at(0.0, -0.8), at(0.0, 0.8)], stroke);
+        }
+        Icon::Check => {
+            let points = vec![at(-0.65, 0.0), at(-0.2, 0.5), at(0.7, -0.5)];
+            painter.add(PathShape::line(points, stroke));
+        }
+        Icon::ChevronUp => {
+            let points = vec![at(-0.6, 0.3), at(0.0, -0.3), at(0.6, 0.3)];
+            painter.add(PathShape::line(points, stroke));
+        }
+        Icon::ChevronDown => {
+            let points = vec![at(-0.6, -0.3), at(0.0, 0.3), at(0.6, -0.3)];
+            painter.add(PathShape::line(points, stroke));
+        }
+        Icon::Dot => {
+            painter.add(CircleShape::filled(c, r, color));
+        }
+        Icon::EmptyRing => {
+            painter.add(CircleShape::stroke(c, r - ICON_STROKE / 2.0, stroke));
+        }
+        Icon::HalfRing => {
+            let ring = r - ICON_STROKE / 2.0;
+            // The left half, from the top round to the bottom.
+            let steps = 12;
+            let points = (0..=steps)
+                .map(|step| {
+                    let angle = TAU / 4.0 + step as f32 / steps as f32 * TAU / 2.0;
+                    Pos2::new(c.x + ring * angle.cos(), c.y - ring * angle.sin())
+                })
+                .collect();
+            painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+            painter.add(CircleShape::stroke(c, ring, stroke));
+        }
+        Icon::Alert => {
+            painter.add(CircleShape::stroke(c, r - ICON_STROKE / 2.0, stroke));
+            painter.line_segment([at(0.0, -0.5), at(0.0, 0.15)], stroke);
+            painter.add(CircleShape::filled(at(0.0, 0.48), ICON_STROKE * 0.6, color));
+        }
+    }
+}
+
+/// Paints the spinner's arc in `color`, fitted into `rect`, starting at
+/// `angle`.
+pub fn paint_spinner(painter: &Painter, rect: Rect, angle: f32, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) / 2.0 - ICON_STROKE / 2.0;
+    let steps = 24;
+    let points = (0..=steps)
+        .map(|step| {
+            let a = angle + step as f32 / steps as f32 * SPINNER_SWEEP;
+            Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    painter.add(PathShape::line(points, Stroke::new(ICON_STROKE, color)));
+}
+
+/// `ui`'s painter at the opacity of an enabled `ui`: a disabled widget's
+/// look already says so, and egui's fade would wash it out further.
+fn painter_of(ui: &Ui) -> Painter {
+    let mut painter = ui.painter().clone();
+    let alpha = ui.visuals().disabled_alpha();
+    if !ui.is_enabled() && alpha > 0.0 {
+        painter.set_opacity((painter.opacity() / alpha).min(1.0));
+    }
+    painter
+}
+
+/// The theme `ui` shows now.
+fn theme_of(ui: &Ui) -> Theme {
+    theme::active_theme(ui.ctx())
+}
+
+/// The interaction state of `response` in `ui`.
+fn state_of(ui: &Ui, response: &Response) -> ControlState {
+    ControlState {
+        enabled: ui.is_enabled(),
+        hovered: response.hovered(),
+        pressed: response.is_pointer_button_down_on(),
+        focused: response.has_focus(),
+    }
+}
+
+/// The stroke of a solid `outline`.
+fn stroke_of(theme: Theme, outline: Outline) -> Stroke {
+    Stroke::new(outline.width, color(theme, outline.color))
+}
+
+/// Paints a control's frame: its fill and outline (solid or dashed).
+fn paint_frame(
+    painter: &Painter,
+    theme: Theme,
+    rect: Rect,
+    radius: u8,
+    fill: Option<Token>,
+    outline: Option<Outline>,
+) {
+    if let Some(fill) = fill {
+        painter.rect_filled(rect, CornerRadius::same(radius), color(theme, fill));
+    }
+    let Some(outline) = outline else {
+        return;
+    };
+    let stroke = stroke_of(theme, outline);
+    match outline.dash {
+        Dash::Solid => {
+            painter.rect_stroke(rect, CornerRadius::same(radius), stroke, StrokeKind::Inside);
+        }
+        Dash::Dashed => {
+            let inner = rect.shrink(outline.width / 2.0);
+            let corners = [
+                inner.left_top(),
+                inner.right_top(),
+                inner.right_bottom(),
+                inner.left_bottom(),
+                inner.left_top(),
+            ];
+            painter.extend(Shape::dashed_line(&corners, stroke, DASH.0, DASH.1));
+        }
+    }
+}
+
+/// Paints the focus outline around `rect`, when the look has one.
+fn paint_focus(painter: &Painter, theme: Theme, rect: Rect, radius: u8, focus: Option<Outline>) {
+    if let Some(focus) = focus {
+        let radius = radius.saturating_add(FOCUS_GAP as u8);
+        painter.rect_stroke(
+            rect.expand(FOCUS_GAP),
+            CornerRadius::same(radius),
+            stroke_of(theme, focus),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+/// `text` laid out in `font`, in the placeholder colour the painter
+/// replaces.
+fn galley(ui: &Ui, text: &str, font: FontId) -> Arc<Galley> {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+}
+
+/// Measures text in `font`, for the elision helpers.
+fn measure(ui: &Ui, font: &FontId) -> impl Fn(&str) -> f32 {
+    let painter = ui.painter().clone();
+    let font = font.clone();
+    move |text: &str| galley_width(&painter, text, &font)
+}
+
+fn galley_width(painter: &Painter, text: &str, font: &FontId) -> f32 {
+    painter
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+/// A painted button: [`button`], [`play_button`] or [`cross_button`].
+pub struct PaintedButton<'a> {
+    kind: ButtonKind,
+    icon: Option<Icon>,
+    text: &'a str,
+    min_width: f32,
+}
+
+/// A button of `kind`, with `icon` before `text` (the look's own icon,
+/// Play's triangle or Stop's square, when it has one).
+pub fn button(kind: ButtonKind, icon: Option<Icon>, text: &str) -> PaintedButton<'_> {
+    PaintedButton {
+        kind,
+        icon,
+        text,
+        min_width: 0.0,
+    }
+}
+
+/// A row's Play button: Play with a triangle, or Stop with a square while
+/// its row plays.
+pub fn play_button(playing: bool) -> PaintedButton<'static> {
+    let text = if playing { super::STOP } else { super::PLAY };
+    button(ButtonKind::Play { playing }, None, text)
+}
+
+/// A bare cross: a row's remove button, the message bar's dismiss.
+/// `label` is what accesskit reads; nothing but the cross is drawn.
+pub fn cross_button(label: &str) -> PaintedButton<'_> {
+    button(ButtonKind::Bare, None, label)
+}
+
+impl PaintedButton<'_> {
+    /// At least `width` points wide.
+    pub fn min_width(mut self, width: f32) -> Self {
+        self.min_width = width;
+        self
+    }
+}
+
+impl Widget for PaintedButton<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let theme = theme_of(ui);
+        let bare = self.kind == ButtonKind::Bare;
+        let font = TextStyle::Button.resolve(ui.style());
+        let text = (!bare).then(|| galley(ui, self.text, font));
+        let idle = ButtonLook::of(self.kind, ControlState::idle());
+        let icon = self.icon.or(idle.icon.map(Icon::from));
+        let icon_width = match (icon, &text) {
+            (Some(_), Some(_)) => ICON_SIZE + ICON_GAP,
+            (Some(_), None) => ICON_SIZE,
+            (None, _) => 0.0,
+        };
+        let text_width = text.as_ref().map_or(0.0, |galley| galley.size().x);
+        let padding = if bare { 0.0 } else { 2.0 * PADDING };
+        let width = (padding + icon_width + text_width).max(self.min_width);
+        let response = ui.allocate_response(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
+        let enabled = ui.is_enabled();
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, self.text));
+        let look = ButtonLook::of(self.kind, state_of(ui, &response));
+        let rect = response.rect;
+        if ui.is_rect_visible(rect) {
+            let painter = painter_of(ui);
+            paint_frame(
+                &painter,
+                theme,
+                rect,
+                tokens::BUTTON_RADIUS,
+                look.fill,
+                look.stroke,
+            );
+            let ink = color(theme, look.text);
+            let content = icon_width + text_width;
+            let mut x = rect.center().x - content / 2.0;
+            if let Some(icon) = icon {
+                let at = Rect::from_min_size(
+                    Pos2::new(x, rect.center().y - ICON_SIZE / 2.0),
+                    Vec2::splat(ICON_SIZE),
+                );
+                paint_icon(&painter, icon, at, ink);
+                x += icon_width;
+            }
+            if let Some(text) = text {
+                let pos = Pos2::new(x, rect.center().y - text.size().y / 2.0);
+                painter.galley(pos, text, ink);
+            }
+            paint_focus(&painter, theme, rect, tokens::BUTTON_RADIUS, look.focus);
+        }
+        #[cfg(test)]
+        record(self.text, &response, Look::Button(look));
+        response
+    }
+}
+
+/// The painted checkbox: a box with a painted check, and its label.
+pub struct PaintedCheckbox<'a> {
+    on: &'a mut bool,
+    label: &'a str,
+}
+
+/// A checkbox over `on`, labelled `label`; a click toggles it and marks
+/// the response changed.
+pub fn checkbox<'a>(on: &'a mut bool, label: &'a str) -> PaintedCheckbox<'a> {
+    PaintedCheckbox { on, label }
+}
+
+impl Widget for PaintedCheckbox<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let theme = theme_of(ui);
+        let font = TextStyle::Body.resolve(ui.style());
+        let text = galley(ui, self.label, font);
+        let width = BOX_SIZE + ICON_GAP + text.size().x;
+        let mut response = ui.allocate_response(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
+        if response.clicked() {
+            *self.on = !*self.on;
+            response.mark_changed();
+        }
+        let enabled = ui.is_enabled();
+        let on = *self.on;
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, self.label));
+        let look = CheckboxLook::of(on, enabled, response.has_focus());
+        let rect = response.rect;
+        let square = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - BOX_SIZE / 2.0),
+            Vec2::splat(BOX_SIZE),
+        );
+        if ui.is_rect_visible(rect) {
+            let painter = painter_of(ui);
+            paint_frame(
+                &painter,
+                theme,
+                square,
+                tokens::CHECKBOX_RADIUS,
+                Some(look.fill),
+                look.stroke,
+            );
+            if let Some(check) = look.check {
+                paint_icon(
+                    &painter,
+                    Icon::Check,
+                    square.shrink(3.0),
+                    color(theme, check),
+                );
+            }
+            let pos = Pos2::new(
+                square.right() + ICON_GAP,
+                rect.center().y - text.size().y / 2.0,
+            );
+            painter.galley(pos, text, color(theme, look.label));
+            paint_focus(&painter, theme, square, tokens::CHECKBOX_RADIUS, look.focus);
+        }
+        #[cfg(test)]
+        record(self.label, &response, Look::Checkbox(look));
+        response
+    }
+}
+
+/// The painted hotkey field: its look's frame, the text (a binding in
+/// monospace, elided at the end to the field) and the armed dot.
+pub struct HotkeyField<'a> {
+    look: HotkeyFieldLook,
+    text: &'a str,
+    width: f32,
+}
+
+/// A hotkey field `width` points wide showing `text` in `look`.
+pub fn hotkey_field(look: HotkeyFieldLook, text: &str, width: f32) -> HotkeyField<'_> {
+    HotkeyField { look, text, width }
+}
+
+impl Widget for HotkeyField<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let theme = theme_of(ui);
+        let style = match self.look.font() {
+            FieldFont::Monospace => TextStyle::Monospace,
+            FieldFont::Proportional => TextStyle::Button,
+        };
+        let font = style.resolve(ui.style());
+        let dot = self.look.dot();
+        let dot_width = if dot.is_some() {
+            FIELD_DOT_SIZE + ICON_GAP
+        } else {
+            0.0
+        };
+        let room = (self.width - 2.0 * PADDING - dot_width).max(0.0);
+        let elided = elide_end(self.text, room, measure(ui, &font));
+        let text = galley(ui, &elided.text, font);
+        let response = ui.allocate_response(Vec2::new(self.width, CONTROL_HEIGHT), Sense::click());
+        let enabled = ui.is_enabled();
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, self.text));
+        let focus = (enabled && response.has_focus()).then_some(FOCUS_OUTLINE);
+        let rect = response.rect;
+        if ui.is_rect_visible(rect) {
+            let painter = painter_of(ui);
+            paint_frame(
+                &painter,
+                theme,
+                rect,
+                tokens::FIELD_RADIUS,
+                self.look.fill(),
+                self.look.stroke(),
+            );
+            let mut x = rect.left() + PADDING;
+            if let Some(dot) = dot {
+                let at = Rect::from_min_size(
+                    Pos2::new(x, rect.center().y - FIELD_DOT_SIZE / 2.0),
+                    Vec2::splat(FIELD_DOT_SIZE),
+                );
+                paint_icon(&painter, Icon::Dot, at, color(theme, dot));
+                x += dot_width;
+            }
+            let pos = Pos2::new(x, rect.center().y - text.size().y / 2.0);
+            painter.galley(pos, text, color(theme, self.look.text()));
+            paint_focus(&painter, theme, rect, tokens::FIELD_RADIUS, focus);
+        }
+        #[cfg(test)]
+        record(self.text, &response, Look::Hotkey(self.look));
+        response
+    }
+}
+
+/// The indicator chip: its dot, `text` elided at the end so the whole chip
+/// fits `max_width`, and the chevron. Returns the response and whether the
+/// text was elided.
+pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Response, bool) {
+    let theme = theme_of(ui);
+    let font = TextStyle::Button.resolve(ui.style());
+    let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+    let room = (max_width - fixed).max(0.0);
+    let elided = elide_end(text, room, measure(ui, &font));
+    let was_elided = elided.tooltip.is_some();
+    let galley = galley(ui, &elided.text, font);
+    let width = fixed + galley.size().x;
+    let response = ui.allocate_response(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
+    let focus = (enabled && response.has_focus()).then_some(FOCUS_OUTLINE);
+    let rect = response.rect;
+    if ui.is_rect_visible(rect) {
+        let painter = painter_of(ui);
+        paint_frame(
+            &painter,
+            theme,
+            rect,
+            tokens::CHIP_RADIUS,
+            Some(look.fill),
+            None,
+        );
+        let ink = color(theme, look.text);
+        let dot = Rect::from_min_size(
+            Pos2::new(rect.left() + PADDING, rect.center().y - DOT_SIZE / 2.0),
+            Vec2::splat(DOT_SIZE),
+        );
+        let (icon, dot_color) = match look.dot {
+            ChipDot::Solid(token) => (Icon::Dot, color(theme, token)),
+            ChipDot::HalfRing => (Icon::HalfRing, ink),
+            ChipDot::EmptyRing => (Icon::EmptyRing, ink),
+        };
+        paint_icon(&painter, icon, dot, dot_color);
+        let x = dot.right() + ICON_GAP;
+        let size = galley.size();
+        painter.galley(Pos2::new(x, rect.center().y - size.y / 2.0), galley, ink);
+        let chevron = match look.chevron {
+            Chevron::Up => Icon::ChevronUp,
+            Chevron::Down => Icon::ChevronDown,
+        };
+        let at = Rect::from_min_size(
+            Pos2::new(x + size.x + ICON_GAP, rect.center().y - ICON_SIZE / 2.0),
+            Vec2::splat(ICON_SIZE),
+        );
+        paint_icon(&painter, chevron, at, ink);
+        paint_focus(&painter, theme, rect, tokens::CHIP_RADIUS, focus);
+    }
+    #[cfg(test)]
+    record(
+        text,
+        &response,
+        Look::Chip {
+            look,
+            elided: was_elided,
+        },
+    );
+    (response, was_elided)
+}
+
+/// A link: `text` in accent-text, underlined while hovered, with the
+/// pointing hand.
+pub struct Link<'a> {
+    text: &'a str,
+}
+
+/// A link reading `text`.
+pub fn link(text: &str) -> Link<'_> {
+    Link { text }
+}
+
+impl Widget for Link<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let theme = theme_of(ui);
+        let font = TextStyle::Body.resolve(ui.style());
+        let text = galley(ui, self.text, font);
+        let response = ui.allocate_response(text.size(), Sense::click());
+        let enabled = ui.is_enabled();
+        response.widget_info(|| WidgetInfo::labeled(Role::Link, enabled, self.text));
+        let rect = response.rect;
+        let ink = color(theme, Token::AccentText);
+        if ui.is_rect_visible(rect) {
+            let painter = painter_of(ui);
+            painter.galley(rect.min, text, ink);
+            if response.hovered() || response.has_focus() {
+                let y = rect.bottom() - 0.5;
+                painter.line_segment(
+                    [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                    Stroke::new(1.0, ink),
+                );
+            }
+        }
+        #[cfg(test)]
+        record(self.text, &response, Look::Link);
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    }
+}
+
+/// A section caption: `text` upper-cased, 11 pt, letter-spaced and muted,
+/// followed by a `border` hairline across the rest of the row when
+/// `hairline` is set.
+pub fn caption(ui: &mut Ui, text: &str, hairline: bool) -> Response {
+    let theme = theme_of(ui);
+    let ink = color(theme, Token::TextMuted);
+    let mut job = LayoutJob::default();
+    job.append(
+        &text.to_uppercase(),
+        0.0,
+        TextFormat {
+            font_id: FontId::proportional(tokens::CAPTION_SIZE),
+            extra_letter_spacing: tokens::CAPTION_LETTER_SPACING,
+            color: ink,
+            ..TextFormat::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let width = if hairline {
+        ui.available_width().max(galley.size().x)
+    } else {
+        galley.size().x
+    };
+    let response = ui.allocate_response(Vec2::new(width, galley.size().y), Sense::hover());
+    let rect = response.rect;
+    if ui.is_rect_visible(rect) {
+        let painter = painter_of(ui);
+        let size = galley.size();
+        painter.galley(rect.min, galley, ink);
+        let start = rect.left() + size.x + ICON_GAP;
+        if hairline && start < rect.right() {
+            let y = rect.center().y;
+            painter.line_segment(
+                [Pos2::new(start, y), Pos2::new(rect.right(), y)],
+                Stroke::new(1.0, color(theme, Token::Border)),
+            );
+        }
+    }
+    response
+}
+
+/// The spinner, in `token`; it asks for the next frame while it shows.
+pub fn spinner(ui: &mut Ui, token: Token) -> Response {
+    let response = ui.allocate_response(Vec2::splat(MARK_SIZE), Sense::hover());
+    if ui.is_rect_visible(response.rect) {
+        let angle = spinner_angle(ui.input(|input| input.time));
+        let ink = color(theme_of(ui), token);
+        paint_spinner(&painter_of(ui), response.rect, angle, ink);
+        ui.ctx().request_repaint();
+    }
+    response
+}
+
+/// A standalone `icon` in `token`, the size of a line's mark.
+pub fn icon(ui: &mut Ui, icon: Icon, token: Token) -> Response {
+    let response = ui.allocate_response(Vec2::splat(MARK_SIZE), Sense::hover());
+    if ui.is_rect_visible(response.rect) {
+        let ink = color(theme_of(ui), token);
+        paint_icon(&painter_of(ui), icon, response.rect, ink);
+    }
+    response
+}
+
+/// Makes egui's own slider drawing invisible: its rail, fill and handle.
+fn hide_slider(ui: &mut Ui) {
+    let visuals = ui.visuals_mut();
+    visuals.slider_trailing_fill = false;
+    visuals.handle_shape = HandleShape::Circle;
+    let widgets = &mut visuals.widgets;
+    for state in [
+        &mut widgets.noninteractive,
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        state.bg_fill = Color32::TRANSPARENT;
+        state.weak_bg_fill = Color32::TRANSPARENT;
+        state.bg_stroke = Stroke::NONE;
+        state.fg_stroke = Stroke::NONE;
+        state.expansion = 0.0;
+    }
+}
+
+/// The volume slider over `0..=max`: egui's `Slider` (in steps of 0.01,
+/// clamping only edits, without its value) for the interaction, under the
+/// painted track, the fill up to the handle and the round handle, all from
+/// `look`. A position above `max` puts the handle at the right end.
+pub fn volume_slider(
+    ui: &mut Ui,
+    position: &mut f32,
+    max: f32,
+    enabled: bool,
+    look: SliderLook,
+) -> Response {
+    // `Edits`: egui's default re-stores the value snapped to the step on
+    // every frame, which reports a change for a committed gain off the
+    // 0.01 grid (0.105) with no input.
+    let slider = Slider::new(position, 0.0..=max)
+        .step_by(0.01)
+        .clamping(SliderClamping::Edits)
+        .show_value(false);
+    let response = ui
+        .scope(|ui| {
+            hide_slider(ui);
+            ui.add_enabled(enabled, slider)
+        })
+        .inner;
+    let rect = response.rect;
+    let handle_x = slider_handle_x(rect.left(), rect.width(), rect.height(), *position, max);
+    if ui.is_rect_visible(rect) {
+        let theme = theme_of(ui);
+        let painter = painter_of(ui);
+        let y = rect.center().y;
+        let track = Rect::from_min_max(
+            Pos2::new(rect.left(), y - TRACK_HEIGHT / 2.0),
+            Pos2::new(rect.right(), y + TRACK_HEIGHT / 2.0),
+        );
+        let round = CornerRadius::same((TRACK_HEIGHT / 2.0) as u8);
+        painter.rect_filled(track, round, color(theme, look.track()));
+        let mut fill = track;
+        fill.max.x = handle_x.clamp(track.left(), track.right());
+        painter.rect_filled(fill, round, color(theme, look.fill()));
+        painter.add(CircleShape {
+            center: Pos2::new(handle_x, y),
+            radius: HANDLE_RADIUS,
+            fill: color(theme, look.handle_fill()),
+            stroke: Stroke::new(STRONG_OUTLINE_WIDTH, color(theme, look.handle_ring())),
+        });
+        if enabled && response.has_focus() {
+            painter.add(CircleShape::stroke(
+                Pos2::new(handle_x, y),
+                HANDLE_RADIUS + FOCUS_GAP,
+                stroke_of(theme, FOCUS_OUTLINE),
+            ));
+        }
+    }
+    #[cfg(test)]
+    record("", &response, Look::Slider { look, handle_x });
+    response
+}
+
+/// What a painted widget drew, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Look {
+    Button(ButtonLook),
+    Checkbox(CheckboxLook),
+    Chip { look: ChipLook, elided: bool },
+    Hotkey(HotkeyFieldLook),
+    Link,
+    Slider { look: SliderLook, handle_x: f32 },
+}
+
+/// One painted widget as a frame drew it, for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    /// The widget's text (its accesskit label); empty for a slider.
+    pub label: String,
+    pub id: egui::Id,
+    pub rect: Rect,
+    pub enabled: bool,
+    pub look: Look,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORDS: std::cell::RefCell<Vec<Record>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record(label: &str, response: &Response, look: Look) {
+    RECORDS.with(|records| {
+        records.borrow_mut().push(Record {
+            label: label.to_owned(),
+            id: response.id,
+            rect: response.rect,
+            enabled: response.enabled(),
+            look,
+        });
+    });
+}
+
+/// Forgets what earlier frames drew; the view calls it at the start of
+/// every frame.
+#[cfg(test)]
+pub fn clear_records() {
+    RECORDS.with(|records| records.borrow_mut().clear());
+}
+
+/// The painted widgets drawn on this thread since the last
+/// [`clear_records`].
+#[cfg(test)]
+pub fn records() -> Vec<Record> {
+    RECORDS.with(|records| records.borrow().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+    use super::*;
+    use crate::tray::IndicatorState;
+    use crate::window::style::{FieldCapture, chip_look, hotkey_field_look};
+
+    const THEMES: [egui::Theme; 2] = [egui::Theme::Light, egui::Theme::Dark];
+
+    fn context(theme: egui::Theme) -> egui::Context {
+        let ctx = egui::Context::default();
+        super::super::setup_context(&ctx);
+        ctx.set_theme(theme);
+        ctx
+    }
+
+    /// Runs one frame of `add` in `ctx` and returns what it recorded and
+    /// the shapes it painted.
+    fn run(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        mut add: impl FnMut(&mut Ui),
+    ) -> (Vec<Record>, Vec<egui::epaint::ClippedShape>) {
+        clear_records();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+            events,
+            ..RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| add(ui));
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+        (records(), shapes)
+    }
+
+    fn only(records: &[Record]) -> &Record {
+        assert_eq!(records.len(), 1, "{records:?}");
+        &records[0]
+    }
+
+    fn click(pos: Pos2) -> [Vec<Event>; 2] {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        [
+            vec![Event::PointerMoved(pos), button(true)],
+            vec![button(false)],
+        ]
+    }
+
+    fn space() -> Vec<Event> {
+        vec![Event::Key {
+            key: Key::Space,
+            physical_key: Some(Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn the_spinner_angle_turns_once_per_period() {
+        assert_eq!(spinner_angle(0.0), 0.0);
+        assert!((spinner_angle(0.25) - TAU / 4.0).abs() < 1e-5);
+        assert!((spinner_angle(0.5) - TAU / 2.0).abs() < 1e-5);
+        assert!((spinner_angle(10.25) - TAU / 4.0).abs() < 1e-4);
+        for odd in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(spinner_angle(odd), 0.0, "{odd}");
+        }
+        for step in 0..1000 {
+            let angle = spinner_angle(f64::from(step) * 0.0137);
+            assert!((0.0..TAU).contains(&angle), "{angle}");
+        }
+        // Pure: the same time gives the same angle.
+        assert_eq!(spinner_angle(3.3), spinner_angle(3.3));
+    }
+
+    #[test]
+    fn every_icon_is_painted_without_a_glyph() {
+        let icons = [
+            Icon::Play,
+            Icon::Stop,
+            Icon::Cross,
+            Icon::Plus,
+            Icon::Check,
+            Icon::ChevronUp,
+            Icon::ChevronDown,
+            Icon::Dot,
+            Icon::HalfRing,
+            Icon::EmptyRing,
+            Icon::Alert,
+        ];
+        let ctx = context(egui::Theme::Light);
+        for each in icons {
+            let (_, shapes) = run(&ctx, Vec::new(), |ui| {
+                let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(12.0));
+                paint_icon(ui.painter(), each, rect, color(Theme::Light, Token::Text));
+            });
+            assert!(!shapes.is_empty(), "{each:?} paints");
+            for clipped in &shapes {
+                assert!(
+                    !matches!(clipped.shape, Shape::Text(_)),
+                    "{each:?} paints no text"
+                );
+            }
+        }
+        let (_, shapes) = run(&ctx, Vec::new(), |ui| {
+            let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(12.0));
+            paint_spinner(ui.painter(), rect, 1.0, color(Theme::Light, Token::Accent));
+        });
+        assert!(matches!(shapes.as_slice(), [one] if matches!(one.shape, Shape::Path(_))));
+    }
+
+    #[test]
+    fn the_spinner_asks_for_the_next_frame() {
+        let ctx = context(egui::Theme::Dark);
+        run(&ctx, Vec::new(), |ui| {
+            spinner(ui, Token::Accent);
+        });
+        assert!(ctx.has_requested_repaint());
+    }
+
+    #[test]
+    fn each_widget_records_its_look_in_both_themes() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            let (records, _) = run(&ctx, Vec::new(), |ui| {
+                ui.add(button(ButtonKind::Primary, None, "Install"));
+                ui.add(button(ButtonKind::Secondary, Some(Icon::Plus), "Add"));
+                ui.add(play_button(false));
+                ui.add(play_button(true));
+                ui.add(cross_button("Remove"));
+                let mut on = true;
+                ui.add(checkbox(&mut on, "Box"));
+                let look = hotkey_field_look(FieldCapture::None, false, false, true);
+                ui.add(hotkey_field(look, "Ctrl+1", 140.0));
+                chip(ui, chip_look(IndicatorState::On, false), "Mic on", 400.0);
+                ui.add(link("Site"));
+                let mut position = 0.5;
+                volume_slider(ui, &mut position, 2.0, true, SliderLook::Normal);
+            });
+            let looks: Vec<_> = records
+                .iter()
+                .map(|r| (r.label.as_str(), &r.look))
+                .collect();
+            let idle = ControlState::idle();
+            assert_eq!(
+                looks,
+                [
+                    (
+                        "Install",
+                        &Look::Button(ButtonLook::of(ButtonKind::Primary, idle))
+                    ),
+                    (
+                        "Add",
+                        &Look::Button(ButtonLook::of(ButtonKind::Secondary, idle))
+                    ),
+                    (
+                        super::super::PLAY,
+                        &Look::Button(ButtonLook::of(ButtonKind::Play { playing: false }, idle))
+                    ),
+                    (
+                        super::super::STOP,
+                        &Look::Button(ButtonLook::of(ButtonKind::Play { playing: true }, idle))
+                    ),
+                    (
+                        "Remove",
+                        &Look::Button(ButtonLook::of(ButtonKind::Bare, idle))
+                    ),
+                    ("Box", &Look::Checkbox(CheckboxLook::of(true, true, false))),
+                    ("Ctrl+1", &Look::Hotkey(HotkeyFieldLook::Binding)),
+                    (
+                        "Mic on",
+                        &Look::Chip {
+                            look: chip_look(IndicatorState::On, false),
+                            elided: false
+                        }
+                    ),
+                    ("Site", &Look::Link),
+                    (
+                        "",
+                        &Look::Slider {
+                            look: SliderLook::Normal,
+                            handle_x: match records[9].look {
+                                Look::Slider { handle_x, .. } => handle_x,
+                                _ => f32::NAN,
+                            },
+                        }
+                    ),
+                ],
+                "{theme:?}"
+            );
+            for record in &records {
+                assert!(record.enabled, "{record:?}");
+                assert!(
+                    (record.rect.height() - CONTROL_HEIGHT).abs() < 0.01
+                        || record.label == "Site"
+                        || record.label.is_empty(),
+                    "{record:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_paints_its_fill_and_text_in_the_theme() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            let design = theme_of_egui(theme);
+            let (_, shapes) = run(&ctx, Vec::new(), |ui| {
+                ui.add(button(ButtonKind::Primary, None, "Install"));
+            });
+            let fill = color(design, Token::Accent);
+            let ink = color(design, Token::OnAccent);
+            let mut fills = Vec::new();
+            let mut texts = Vec::new();
+            for clipped in &shapes {
+                match &clipped.shape {
+                    Shape::Rect(rect) => fills.push(rect.fill),
+                    Shape::Text(text) => texts.push(text.fallback_color),
+                    _ => {}
+                }
+            }
+            assert!(fills.contains(&fill), "{theme:?}: {fills:?}");
+            assert!(texts.contains(&ink), "{theme:?}: {texts:?}");
+        }
+    }
+
+    fn theme_of_egui(theme: egui::Theme) -> Theme {
+        theme::theme_of(theme)
+    }
+
+    #[test]
+    fn a_focused_widget_shows_the_focus_outline() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            let mut on = false;
+            let add = |ui: &mut Ui, on: &mut bool| {
+                ui.add(button(ButtonKind::Secondary, None, "Reload"));
+                ui.add(checkbox(on, "Box"));
+            };
+            let (records, _) = run(&ctx, Vec::new(), |ui| add(ui, &mut on));
+            for index in 0..2 {
+                ctx.memory_mut(|memory| memory.request_focus(records[index].id));
+                let (focused, _) = run(&ctx, Vec::new(), |ui| add(ui, &mut on));
+                match &focused[index].look {
+                    Look::Button(look) => assert_eq!(look.focus, Some(FOCUS_OUTLINE)),
+                    Look::Checkbox(look) => assert_eq!(look.focus, Some(FOCUS_OUTLINE)),
+                    other => panic!("{other:?}"),
+                }
+                let other = &focused[1 - index].look;
+                match other {
+                    Look::Button(look) => assert_eq!(look.focus, None),
+                    Look::Checkbox(look) => assert_eq!(look.focus, None),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_disabled_widget_does_not_take_a_click() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            let mut clicks = 0;
+            let mut on = false;
+            let frame = |events: Vec<Event>, clicks: &mut usize, on: &mut bool| {
+                run(&ctx, events, |ui| {
+                    if ui
+                        .add_enabled(false, button(ButtonKind::Secondary, None, "Reload"))
+                        .clicked()
+                    {
+                        *clicks += 1;
+                    }
+                    ui.add_enabled(false, checkbox(on, "Box"));
+                    let look = hotkey_field_look(FieldCapture::None, false, true, false);
+                    if ui
+                        .add_enabled(false, hotkey_field(look, "None", 140.0))
+                        .clicked()
+                    {
+                        *clicks += 1;
+                    }
+                })
+                .0
+            };
+            let records = frame(Vec::new(), &mut clicks, &mut on);
+            assert!(records.iter().all(|record| !record.enabled));
+            assert_eq!(
+                records[0].look,
+                Look::Button(ButtonLook::of(
+                    ButtonKind::Secondary,
+                    ControlState {
+                        enabled: false,
+                        ..ControlState::idle()
+                    }
+                ))
+            );
+            assert_eq!(
+                records[2].look,
+                Look::Hotkey(HotkeyFieldLook::Empty { faint: true })
+            );
+            for record in &records {
+                for events in click(record.rect.center()) {
+                    frame(events, &mut clicks, &mut on);
+                }
+                // Neither Space on a widget that cannot take the focus.
+                ctx.memory_mut(|memory| memory.request_focus(record.id));
+                frame(space(), &mut clicks, &mut on);
+            }
+            assert_eq!(clicks, 0);
+            assert!(!on);
+        }
+    }
+
+    #[test]
+    fn an_enabled_widget_takes_a_click_and_space() {
+        let ctx = context(egui::Theme::Light);
+        let mut clicks = 0;
+        let mut on = false;
+        let frame = |events: Vec<Event>, clicks: &mut usize, on: &mut bool| {
+            run(&ctx, events, |ui| {
+                if ui
+                    .add(button(ButtonKind::Secondary, None, "Reload"))
+                    .clicked()
+                {
+                    *clicks += 1;
+                }
+                if ui.add(checkbox(on, "Box")).changed() {
+                    *clicks += 10;
+                }
+            })
+            .0
+        };
+        let records = frame(Vec::new(), &mut clicks, &mut on);
+        for events in click(records[0].rect.center()) {
+            frame(events, &mut clicks, &mut on);
+        }
+        assert_eq!(clicks, 1);
+        for events in click(records[1].rect.center()) {
+            frame(events, &mut clicks, &mut on);
+        }
+        assert_eq!(clicks, 11);
+        assert!(on);
+        ctx.memory_mut(|memory| memory.request_focus(records[0].id));
+        frame(Vec::new(), &mut clicks, &mut on);
+        frame(space(), &mut clicks, &mut on);
+        assert_eq!(clicks, 12);
+        ctx.memory_mut(|memory| memory.request_focus(records[1].id));
+        frame(Vec::new(), &mut clicks, &mut on);
+        frame(space(), &mut clicks, &mut on);
+        assert_eq!(clicks, 22);
+        assert!(!on, "Space toggled the box back");
+    }
+
+    #[test]
+    fn the_chip_elides_its_text_to_its_width() {
+        let ctx = context(egui::Theme::Dark);
+        let text = "Mic on: Sound-Babound Mic, microphone MacBook Pro Microphone";
+        let mut elided = None;
+        let (records, _) = run(&ctx, Vec::new(), |ui| {
+            let look = chip_look(IndicatorState::Starting, true);
+            let (response, was) = chip(ui, look, text, 160.0);
+            assert!(response.rect.width() <= 160.0 + 0.01, "{:?}", response.rect);
+            elided = Some(was);
+        });
+        assert_eq!(elided, Some(true));
+        assert_eq!(
+            only(&records).look,
+            Look::Chip {
+                look: chip_look(IndicatorState::Starting, true),
+                elided: true
+            }
+        );
+        // The label stays the full text.
+        assert_eq!(only(&records).label, text);
+    }
+
+    #[test]
+    fn a_hotkey_binding_is_elided_in_the_monospace_font() {
+        let ctx = context(egui::Theme::Light);
+        let label = "Ctrl+Alt+Shift+Win+PageDown";
+        let (records, shapes) = run(&ctx, Vec::new(), |ui| {
+            let look = hotkey_field_look(FieldCapture::None, false, false, true);
+            ui.add(hotkey_field(look, label, 80.0));
+        });
+        let field = only(&records);
+        assert_eq!(field.rect.width(), 80.0);
+        let texts: Vec<_> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some(text.galley.clone()),
+                _ => None,
+            })
+            .collect();
+        let [galley] = texts.as_slice() else {
+            panic!("one text: {texts:?}");
+        };
+        assert!(galley.text().ends_with(crate::window::layout::ELLIPSIS));
+        assert!(galley.size().x <= 80.0 - 2.0 * PADDING + 0.01);
+        let font = &galley.job.sections[0].format.font_id;
+        assert_eq!(font.family, egui::FontFamily::Monospace);
+    }
+
+    #[test]
+    fn a_slider_above_its_range_puts_the_handle_at_the_right_end() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            for (position, look, enabled) in [
+                (3.5, SliderLook::Normal, true),
+                (2.0, SliderLook::Dimmed, true),
+                (0.0, SliderLook::Disabled, false),
+            ] {
+                let (records, _) = run(&ctx, Vec::new(), |ui| {
+                    let mut value = position;
+                    volume_slider(ui, &mut value, 2.0, enabled, look);
+                });
+                let record = only(&records);
+                let rect = record.rect;
+                let radius = rect.height() / 2.5;
+                let expected = if position > 0.0 {
+                    rect.right() - radius
+                } else {
+                    rect.left() + radius
+                };
+                assert_eq!(record.enabled, enabled);
+                match record.look {
+                    Look::Slider {
+                        look: drawn,
+                        handle_x,
+                    } => {
+                        assert_eq!(drawn, look);
+                        assert!((handle_x - expected).abs() < 0.01, "{handle_x} {expected}");
+                    }
+                    ref other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_slider_paints_its_track_fill_and_handle_from_its_look() {
+        for theme in THEMES {
+            let ctx = context(theme);
+            let design = theme_of_egui(theme);
+            let (_, shapes) = run(&ctx, Vec::new(), |ui| {
+                let mut value = 1.0;
+                volume_slider(ui, &mut value, 2.0, true, SliderLook::Dimmed);
+            });
+            let mut fills = Vec::new();
+            let mut rings = Vec::new();
+            for clipped in &shapes {
+                match &clipped.shape {
+                    Shape::Rect(rect) => fills.push(rect.fill),
+                    Shape::Circle(circle) => rings.push((circle.fill, circle.stroke.color)),
+                    _ => {}
+                }
+            }
+            let look = SliderLook::Dimmed;
+            assert!(fills.contains(&color(design, look.track())), "{theme:?}");
+            assert!(fills.contains(&color(design, look.fill())), "{theme:?}");
+            assert!(
+                rings.contains(&(
+                    color(design, look.handle_fill()),
+                    color(design, look.handle_ring())
+                )),
+                "{theme:?}: {rings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_caption_is_upper_case_and_letter_spaced() {
+        let ctx = context(egui::Theme::Light);
+        let (_, shapes) = run(&ctx, Vec::new(), |ui| {
+            caption(ui, "Mic to call", true);
+        });
+        let mut text = None;
+        let mut lines = 0;
+        for clipped in &shapes {
+            match &clipped.shape {
+                Shape::Text(shape) => text = Some(shape.galley.clone()),
+                Shape::LineSegment { .. } => lines += 1,
+                _ => {}
+            }
+        }
+        let galley = text.expect("the caption's text");
+        assert_eq!(galley.text(), "MIC TO CALL");
+        let format = &galley.job.sections[0].format;
+        assert_eq!(format.font_id.size, tokens::CAPTION_SIZE);
+        assert_eq!(format.extra_letter_spacing, tokens::CAPTION_LETTER_SPACING);
+        assert_eq!(lines, 1, "the hairline");
+    }
+}

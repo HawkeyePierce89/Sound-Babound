@@ -20,6 +20,7 @@ use crate::install::flow::{InstallFlow, InstallState, OfferNote, SETUP_SLOW_AFTE
 use crate::install::runner::{InstallEvent, Step};
 use crate::presence::MIC_ON_REFUSAL;
 use crate::sound_list::ListChange;
+use crate::tray::IndicatorState;
 use crate::window::audition::RunningAudition;
 use crate::window::device_block::{
     DRIVER_INSTALL_BUTTON, DRIVER_NOTE_TEXT, INSTALL_BUTTON, InstallActivity, NOTE_TEXT,
@@ -28,6 +29,7 @@ use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
 use crate::window::layout::{
     DEFAULT_SIZE, MIN_SIZE, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
 };
+use crate::window::style::{CHIP_TOOLTIP, ChipDot};
 
 /// Every egui key either maps to a config key name that a hotkey can use
 /// or is listed as unsupported, so a key egui renames or adds shows up
@@ -830,20 +832,18 @@ fn slider(view: &WindowView<FakeSpawner>, control: VolumeControl) -> SliderRecor
         .expect("the slider was drawn")
 }
 
-/// Where the handle of a slider drawn in `rect` sits at `position`:
-/// egui insets the handle's range by its radius (the rect's height
-/// / 2.5), times the aspect ratio of a rectangular handle.
+/// Where the handle of a slider drawn in `rect` sits at `position`: the
+/// painted handle's centre, which is egui's own (a circle handle, its
+/// range inset by its radius, the rect's height / 2.5).
 fn handle_at(rect: egui::Rect, position: f32) -> egui::Pos2 {
-    let radius = rect.height() / 2.5;
-    let inset = match egui::Style::default().visuals.handle_shape {
-        egui::style::HandleShape::Circle => radius,
-        egui::style::HandleShape::Rect { aspect_ratio } => radius * aspect_ratio,
-    };
-    let (left, right) = (rect.left() + inset, rect.right() - inset);
-    egui::pos2(
-        left + (right - left) * position / SLIDER_MAX,
-        rect.center().y,
-    )
+    let x = crate::window::layout::slider_handle_x(
+        rect.left(),
+        rect.width(),
+        rect.height(),
+        position,
+        SLIDER_MAX,
+    );
+    egui::pos2(x, rect.center().y)
 }
 
 fn pointer(pos: egui::Pos2, pressed: bool) -> Event {
@@ -1465,14 +1465,13 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         WAYLAND_NOTICE,
         BROKEN_TEXT,
         RELOAD,
-        DISMISS_MARK,
         DISMISS,
         ADD_SOUND,
         ADD_SOUND_TOOLTIP,
         PLAY,
         STOP,
         PLAY_TOOLTIP,
-        REMOVE_MARK,
+        REMOVE,
         REMOVE_TOOLTIP,
         REFUSED_TEXT,
         MINIMIZE_LABEL,
@@ -2489,10 +2488,10 @@ fn circles(shape: &egui::Shape, found: &mut Vec<egui::epaint::CircleShape>) {
     }
 }
 
-/// The chip paints its dot as a filled circle in the indicator's color,
-/// at the chip's left, for every state.
+/// The chip paints its look's dot (a filled circle in its token, or a
+/// ring in its text colour) at its left, for every state, in both themes.
 #[test]
-fn the_chip_paints_its_dot_as_a_circle_in_the_indicator_color() {
+fn the_chip_paints_its_dot_at_its_left_in_its_look() {
     let cases = [
         (false, MicStatus::Off, IndicatorState::Off),
         (true, MicStatus::Starting, IndicatorState::Starting),
@@ -2510,34 +2509,63 @@ fn the_chip_paints_its_dot_as_a_circle_in_the_indicator_color() {
             IndicatorState::Problem,
         ),
     ];
-    for (enabled, status, state) in cases {
-        let text = if enabled {
-            "[mic]\nenabled = true\n"
-        } else {
-            "[mic]\nenabled = false\n"
-        };
-        let ctx = egui::Context::default();
-        setup_context(&ctx);
-        let mut host = FakeHost::of(text);
-        host.status = status;
-        let mut view = view(&host);
-        frame(&ctx, &mut view, &mut host, Vec::new());
-        let mut output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
-        let shapes = std::mem::take(&mut output.shapes);
-        output.drop_without_applying_deltas();
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for (enabled, status, state) in cases.clone() {
+            let text = if enabled {
+                "[mic]\nenabled = true\n"
+            } else {
+                "[mic]\nenabled = false\n"
+            };
+            let ctx = egui::Context::default();
+            setup_context(&ctx);
+            ctx.set_theme(theme);
+            let mut host = FakeHost::of(text);
+            host.status = status;
+            let mut view = view(&host);
+            frame(&ctx, &mut view, &mut host, Vec::new());
+            let mut output = ctx.run_ui(input(Vec::new()), |ui| view.ui(ui, &mut host));
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
 
-        let chip = view.last_chip.expect("the chip was drawn");
-        let color = indicator_color(&ctx, state);
-        let mut found = Vec::new();
-        for clipped in &shapes {
-            circles(&clipped.shape, &mut found);
+            let chip = view.last_chip.expect("the chip was drawn");
+            let look = chip_look(state, false);
+            let record = widgets::records()
+                .into_iter()
+                .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
+                .expect("the chip was recorded");
+            assert_eq!(
+                record.look,
+                widgets::Look::Chip {
+                    look,
+                    elided: false
+                }
+            );
+            let design = theme::theme_of(theme);
+            let ink = theme::color(design, look.text);
+            let mut found = Vec::new();
+            for clipped in &shapes {
+                circles(&clipped.shape, &mut found);
+            }
+            let in_chip = |circle: &&egui::epaint::CircleShape| {
+                chip.contains(circle.center) && circle.center.x < chip.center().x
+            };
+            let dot = match look.dot {
+                ChipDot::Solid(token) => {
+                    let fill = theme::color(design, token);
+                    found
+                        .iter()
+                        .filter(in_chip)
+                        .find(|circle| circle.fill == fill)
+                }
+                ChipDot::HalfRing | ChipDot::EmptyRing => {
+                    found.iter().filter(in_chip).find(|circle| {
+                        circle.stroke.color == ink && circle.fill == Color32::TRANSPARENT
+                    })
+                }
+            };
+            let dot = dot.unwrap_or_else(|| panic!("no {state:?} dot in the chip ({theme:?})"));
+            assert!(dot.radius <= widgets::DOT_SIZE / 2.0 + 0.01);
         }
-        let dot = found
-            .iter()
-            .find(|circle| circle.fill == color && chip.contains(circle.center))
-            .unwrap_or_else(|| panic!("no {state:?} dot in the chip"));
-        assert!((dot.radius - CHIP_DOT_SIZE / 2.0).abs() < 0.01);
-        assert!(dot.center.x < chip.center().x, "the dot is at the left");
     }
 }
 
@@ -2568,4 +2596,102 @@ fn clicking_the_chip_toggles_the_report() {
         assert_eq!(view.report.is_open(), open);
     }
     assert_eq!(host.probes.len(), 1, "opening asks for one probe");
+}
+
+/// The painted widget the last frame drew with `label`.
+fn painted(label: &str) -> widgets::Record {
+    widgets::records()
+        .into_iter()
+        .find(|record| record.label == label)
+        .unwrap_or_else(|| panic!("{label} was drawn"))
+}
+
+/// Space on a focused painted button produces its intent: a row's Play
+/// starts the audition (on the fake spawner) and shows the focus outline,
+/// "Add sound…" opens the picker, the settings switch switches the page.
+#[test]
+fn space_on_a_focused_painted_button_produces_its_intent() {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        ctx.set_theme(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view(&host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let space = || vec![key(egui::Key::Space, egui::Modifiers::NONE)];
+
+        let play = painted(PLAY);
+        ctx.memory_mut(|memory| memory.request_focus(play.id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        match painted(PLAY).look {
+            widgets::Look::Button(look) => {
+                assert_eq!(look.focus, Some(crate::window::style::FOCUS_OUTLINE));
+            }
+            other => panic!("{other:?}"),
+        }
+        frame(&ctx, &mut view, &mut host, space());
+        let rimshot = view.model.rows()[0].id;
+        assert_eq!(view.auditions.playing(), Some(rimshot), "{theme:?}");
+        assert_eq!(view.auditions.spawner().spawned.len(), 1);
+        // The row now shows Stop, in the playing look.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(matches!(
+            painted(STOP).look,
+            widgets::Look::Button(look) if look.fill == Some(Token::Accent)
+                || look.fill == Some(Token::AccentHover)
+        ));
+
+        let add = painted(ADD_SOUND);
+        ctx.memory_mut(|memory| memory.request_focus(add.id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, space());
+        assert_eq!(host.pickers.len(), 1, "{theme:?}");
+
+        let switch = painted(SETTINGS);
+        ctx.memory_mut(|memory| memory.request_focus(switch.id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, space());
+        assert_eq!(view.page, Page::Settings, "{theme:?}");
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(matches!(
+            painted(SETTINGS).look,
+            widgets::Look::Button(look) if look.text == Token::AccentText
+        ));
+    }
+}
+
+/// While the config is broken, the painted Play, hotkey field and "Add
+/// sound…" are disabled and a click on them does nothing.
+#[test]
+fn painted_widgets_of_a_broken_config_take_no_click() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    host.next_reload = Some(Err("bad toml".to_owned()));
+    view.carry_out(Intent::Reload, &mut host);
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    frame(&ctx, &mut view, &mut host, Vec::new());
+    let add = painted(ADD_SOUND);
+    assert!(!add.enabled);
+    let fields: Vec<_> = widgets::records()
+        .into_iter()
+        .filter(|record| matches!(record.look, widgets::Look::Hotkey(_)))
+        .collect();
+    assert!(!fields.is_empty());
+    for record in std::iter::once(add).chain(fields) {
+        assert!(!record.enabled, "{record:?}");
+        let pos = record.rect.center();
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![Event::PointerMoved(pos), pointer(pos, true)],
+        );
+        frame(&ctx, &mut view, &mut host, vec![pointer(pos, false)]);
+    }
+    assert!(host.pickers.is_empty());
+    assert!(host.suspended.is_empty());
+    assert!(host.edits.is_empty());
 }

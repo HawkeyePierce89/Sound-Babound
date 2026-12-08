@@ -73,6 +73,9 @@ pub enum ButtonKind {
     SettingsSwitch { active: bool },
     /// A row's Play button; Stop while its row plays.
     Play { playing: bool },
+    /// A bare cross: a row's remove button, the message bar's dismiss. No
+    /// frame until it is hovered or pressed.
+    Bare,
 }
 
 /// The interaction state of a control.
@@ -103,6 +106,8 @@ pub enum ButtonIcon {
     Play,
     /// A square: Stop.
     Stop,
+    /// A cross: remove, dismiss.
+    Cross,
 }
 
 /// How a button is drawn. The icon is painted in the text's colour.
@@ -121,15 +126,16 @@ impl ButtonLook {
         let icon = match kind {
             ButtonKind::Play { playing: false } => Some(ButtonIcon::Play),
             ButtonKind::Play { playing: true } => Some(ButtonIcon::Stop),
+            ButtonKind::Bare => Some(ButtonIcon::Cross),
             ButtonKind::Primary | ButtonKind::Secondary | ButtonKind::SettingsSwitch { .. } => None,
         };
         let focus = focus_of(state.enabled, state.focused);
         if !state.enabled {
             // An unplayable row's Play keeps no frame, only its faint
-            // triangle and text; every other disabled button sits on
-            // surface-2.
+            // triangle and text, and a bare cross keeps none either; every
+            // other disabled button sits on surface-2.
             let fill = match kind {
-                ButtonKind::Play { .. } => None,
+                ButtonKind::Play { .. } | ButtonKind::Bare => None,
                 _ => Some(Token::Surface2),
             };
             return ButtonLook {
@@ -162,6 +168,7 @@ impl ButtonLook {
                 Some(Outline::plain(Token::Accent)),
                 Token::AccentText,
             ),
+            ButtonKind::Bare => (lit.then_some(Token::Surface2), None, Token::TextMuted),
         };
         ButtonLook {
             fill,
@@ -566,13 +573,14 @@ mod tests {
         out
     }
 
-    const KINDS: [ButtonKind; 6] = [
+    const KINDS: [ButtonKind; 7] = [
         ButtonKind::Primary,
         ButtonKind::Secondary,
         ButtonKind::SettingsSwitch { active: false },
         ButtonKind::SettingsSwitch { active: true },
         ButtonKind::Play { playing: false },
         ButtonKind::Play { playing: true },
+        ButtonKind::Bare,
     ];
 
     #[test]
@@ -632,6 +640,32 @@ mod tests {
     }
 
     #[test]
+    fn the_bare_cross_has_no_frame_until_hovered_or_pressed() {
+        let look = ButtonLook::of(ButtonKind::Bare, ControlState::idle());
+        assert_eq!(
+            look,
+            ButtonLook {
+                fill: None,
+                stroke: None,
+                text: Token::TextMuted,
+                icon: Some(ButtonIcon::Cross),
+                focus: None,
+            }
+        );
+        for (hovered, pressed) in [(true, false), (false, true), (true, true)] {
+            let state = ControlState {
+                hovered,
+                pressed,
+                ..ControlState::idle()
+            };
+            let look = ButtonLook::of(ButtonKind::Bare, state);
+            assert_eq!(look.fill, Some(Token::Surface2));
+            assert_eq!(look.stroke, None);
+            assert_eq!(look.icon, Some(ButtonIcon::Cross));
+        }
+    }
+
+    #[test]
     fn the_active_settings_switch_is_accent_outlined_on_accent_soft() {
         let look = ButtonLook::of(
             ButtonKind::SettingsSwitch { active: true },
@@ -665,7 +699,7 @@ mod tests {
                 assert_eq!(look.stroke, None, "{kind:?} {state:?}");
                 assert_eq!(look.focus, None, "{kind:?} {state:?}");
                 let expected_fill = match kind {
-                    ButtonKind::Play { .. } => None,
+                    ButtonKind::Play { .. } | ButtonKind::Bare => None,
                     _ => Some(Token::Surface2),
                 };
                 assert_eq!(look.fill, expected_fill, "{kind:?} {state:?}");
