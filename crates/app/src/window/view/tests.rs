@@ -5467,8 +5467,9 @@ impl EdgesSeen {
 /// its icon, dot or box) lies inside the control, and none is elided but
 /// the long binding (which must be), the chip (whose tooltip then leads
 /// with its full text) and the message bar's text. Nothing reaches past
-/// the window's width. Returns the hotkey fields' texts and whether each
-/// was elided.
+/// the window's width. The long binding is labelled in the view's own
+/// platform's hotkey style. Returns the hotkey fields' texts and whether
+/// each was elided.
 fn assert_fixed_controls(
     at: &str,
     view: &WindowView<FakeSpawner>,
@@ -5492,7 +5493,7 @@ fn assert_fixed_controls(
         match record.look {
             widgets::Look::Hotkey(_) => {
                 fields.push((label.clone(), record.elided));
-                if label == &hotkey_label(LONG_BINDING, PLATFORM.style) {
+                if label == &hotkey_label(LONG_BINDING, view.platform.style) {
                     assert!(record.elided, "{at}: the long binding is elided");
                 } else {
                     assert!(!record.elided, "{at}: {label:?} is elided");
@@ -5670,7 +5671,7 @@ fn assert_layout_matrix(lang: Lang, size: Size) {
             };
             assert_eq!(view.last_header_rows, Some(rows), "{at}");
             if page == PassPage::List {
-                let long = hotkey_label(LONG_BINDING, PLATFORM.style);
+                let long = hotkey_label(LONG_BINDING, view.platform.style);
                 assert!(fields.contains(&(long, true)), "{at}: {fields:?}");
                 // The volume labels and the captions were recorded.
                 let records = widgets::records();
@@ -5968,6 +5969,161 @@ fn the_banner_and_the_driver_block_stay_reachable_at_the_minimum_size() {
     }
 }
 
+/// Scrolls the notices of a `size` window down by at most half their
+/// viewport per step (no edge passes between two steps), 1000 pt in all,
+/// until `item` of the last frame has shown both its edges inside them;
+/// returns whether it did.
+fn scroll_notices_to(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    item: impl Fn(&WindowView<FakeSpawner>) -> egui::Rect,
+) -> bool {
+    let notices = view.last_notices_rect.expect("the notices");
+    let step = (notices.height() / 2.0).min(5.0);
+    assert!(step > 0.0, "the notices keep a viewport: {notices:?}");
+    let steps = (1000.0 / step).ceil() as usize;
+    let mut seen = EdgesSeen::default();
+    for _ in 0..steps {
+        let notices = view.last_notices_rect.expect("the notices");
+        seen.see(item(view), notices);
+        if seen.both() {
+            break;
+        }
+        scroll_down_at(ctx, view, host, size, notices.center(), step, 1);
+    }
+    seen.both()
+}
+
+/// The editable window on the macOS driver platform, in each language,
+/// theme and size: the long binding is labelled in that platform's own
+/// hotkey style (not the Windows one) and elided, the driver block shows
+/// its install button, the matrix's fixed-control checks pass (both
+/// capture prompts on the long binding's row included) and the install
+/// button scrolls wholly into view.
+#[test]
+fn the_driver_platform_window_keeps_its_layout() {
+    let long = hotkey_label(LONG_BINDING, DRIVER_PLATFORM.style);
+    assert_ne!(long, hotkey_label(LONG_BINDING, PLATFORM.style));
+    for lang in Lang::ALL {
+        for size in [MIN_SIZE, DEFAULT_SIZE] {
+            for theme in THEMES {
+                let at = format!("{lang:?} {theme:?} {}x{}", size.width, size.height);
+                let ctx = themed(theme);
+                let mut host = FakeHost::of(&overloaded_config());
+                host.presence = Presence::Absent;
+                let platform = ViewPlatform {
+                    lang,
+                    ..DRIVER_PLATFORM
+                };
+                let mut view = view_on(&host, platform);
+                for _ in 0..3 {
+                    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+                }
+                assert!(matches!(host.state, ConfigState::Ok(_)), "{at}");
+                let row = drawn_row(&view, row_id(&view, "Long"));
+                assert!(
+                    matches!(row.name_look, NameLook::Field { .. }),
+                    "{at}: the row's name is editable"
+                );
+
+                let fields = assert_fixed_controls(&at, &view, size);
+                assert!(fields.contains(&(long.clone(), true)), "{at}: {fields:?}");
+                assert_eq!(
+                    view.last_install_button_text,
+                    Some(Text::BlockInstallDriver.render(lang)),
+                    "{at}"
+                );
+                let (_, enabled) = view.last_install_button.expect("the button");
+                assert!(enabled, "{at}: the install button takes a click");
+
+                let button = |view: &WindowView<FakeSpawner>| {
+                    view.last_install_button.expect("the button").0
+                };
+                assert!(
+                    scroll_notices_to(&ctx, &mut view, &mut host, size, button),
+                    "{at}: the install button came into view"
+                );
+
+                let target = CaptureTarget::Sound(row_id(&view, "Long"));
+                assert_capture_prompts(&at, &ctx, &mut view, &mut host, size, target, lang);
+            }
+        }
+    }
+}
+
+/// A broken config at a deliberately long path, in each language, theme
+/// and size: the banner's path is elided in the middle (its start and its
+/// file name kept) with the full path as its tooltip, the view's own, its
+/// rect does not overlap Reload's, the fixed controls pass the matrix's
+/// checks and Reload scrolls wholly into view.
+#[test]
+fn a_broken_config_with_a_long_path_keeps_its_layout() {
+    let long = format!(
+        "/Users/someone/{}config.toml",
+        "a-long-folder-name/".repeat(10)
+    );
+    for lang in Lang::ALL {
+        for size in [MIN_SIZE, DEFAULT_SIZE] {
+            for theme in THEMES {
+                let at = format!("{lang:?} {theme:?} {}x{}", size.width, size.height);
+                let ctx = themed(theme);
+                let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+                host.state = broken_state("TOML parse error at line 14", PathBuf::from(&long));
+                let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+                for _ in 0..3 {
+                    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+                }
+                assert_fixed_controls(&at, &view, size);
+
+                let banner = view.last_banner.clone().expect("the banner was drawn");
+                let (start, end) = banner
+                    .path
+                    .split_once(ELLIPSIS)
+                    .unwrap_or_else(|| panic!("{at}: {:?} is not elided", banner.path));
+                assert!(
+                    !start.is_empty() && long.starts_with(start),
+                    "{at}: {:?}",
+                    banner.path
+                );
+                assert!(
+                    end.ends_with("config.toml") && long.ends_with(end),
+                    "{at}: {:?}",
+                    banner.path
+                );
+                assert_eq!(banner.path_tooltip.as_deref(), Some(long.as_str()), "{at}");
+                assert!(
+                    !banner.path_rect.intersect(banner.reload).is_positive(),
+                    "{at}: the path at {:?}, Reload at {:?}",
+                    banner.path_rect,
+                    banner.reload
+                );
+                // The path scrolled into view shows the view's tooltip.
+                let path = |view: &WindowView<FakeSpawner>| {
+                    view.last_banner.as_ref().expect("banner").path_rect
+                };
+                assert!(
+                    scroll_notices_to(&ctx, &mut view, &mut host, size, path),
+                    "{at}: the path came into view"
+                );
+                let banner = view.last_banner.clone().expect("the banner");
+                let hover = egui::pos2(banner.path_rect.left() + 8.0, banner.path_rect.center().y);
+                let shapes = hovered_shapes(&ctx, &mut view, &mut host, size, hover);
+                assert_one_view_tooltip(&shapes, theme, banner.path_rect, &long);
+
+                let reload = |view: &WindowView<FakeSpawner>| {
+                    view.last_banner.as_ref().expect("banner").reload
+                };
+                assert!(
+                    scroll_notices_to(&ctx, &mut view, &mut host, size, reload),
+                    "{at}: Reload came into view"
+                );
+            }
+        }
+    }
+}
+
 /// Tab moves the keyboard focus through a row in its drawing order: Play,
 /// the name field, the hotkey field, then remove.
 #[test]
@@ -6002,8 +6158,9 @@ fn tab_moves_through_a_row_play_name_hotkey_remove() {
 }
 
 /// Hovers `pos` in a `size` window past the tooltip delay (the stepped
-/// time of `the_minimize_box_keeps_its_tooltip`) and returns what the last
-/// frame painted.
+/// time of `the_minimize_box_keeps_its_tooltip`, counted from the
+/// context's time, which never goes back) and returns what the last frame
+/// painted.
 fn hovered_shapes(
     ctx: &egui::Context,
     view: &mut WindowView<FakeSpawner>,
@@ -6011,10 +6168,11 @@ fn hovered_shapes(
     size: Size,
     pos: egui::Pos2,
 ) -> Vec<(egui::Rect, egui::Shape)> {
+    let start = ctx.input(|input| input.time);
     let mut shapes = Vec::new();
     for (step, time) in [0.0, 0.1, 1.0, 1.5, 2.0, 2.5, 3.0].into_iter().enumerate() {
         let mut raw = input_sized(size, Vec::new());
-        raw.time = Some(time);
+        raw.time = Some(start + time);
         if step == 1 {
             raw.events.push(Event::PointerMoved(pos));
         }

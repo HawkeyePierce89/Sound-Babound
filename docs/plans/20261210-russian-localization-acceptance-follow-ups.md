@@ -446,21 +446,21 @@ translated stay as they are. There are six areas:
 **Files:**
 - Modify: `crates/app/src/window/view/tests.rs`
 
-- [ ] Make the matrix's fixed-control check take the platform's hotkey style
+- [x] Make the matrix's fixed-control check take the platform's hotkey style
   in place of the hard-coded `PLATFORM.style`.
-- [ ] Add the case of an editable window on the `DRIVER_PLATFORM` fixture, in
+- [x] Add the case of an editable window on the `DRIVER_PLATFORM` fixture, in
   both languages, both themes, at `MIN_SIZE` and `DEFAULT_SIZE`:
   - its own hotkey label style, the driver block shown with its install
     button, and the long binding;
   - the matrix's fixed-control checks pass;
   - the block's install button can be scrolled wholly into view.
-- [ ] Add the case of a broken config with a deliberately long path, in both
+- [x] Add the case of a broken config with a deliberately long path, in both
   languages, both themes and both sizes:
   - the banner's path is elided in the middle and its tooltip is the full
     path;
   - the path's rect does not overlap the Reload button's;
   - Reload can be scrolled wholly into view.
-- [ ] Run `cargo test --workspace`. It must pass.
+- [x] Run `cargo test --workspace`. It must pass.
 
 ### Task 9: Verify the acceptance criteria
 
