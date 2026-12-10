@@ -493,7 +493,7 @@ translated stay as they are. There are six areas:
 
 ### Task 10: Update the documentation
 
-- [ ] Update `CLAUDE.md`:
+- [x] Update `CLAUDE.md`:
   - the header's behaviour: `Widths::chip_room`, `header_rows`, the Russian
     second row, English unchanged;
   - the chip's painted-content record and the matrix checks;
@@ -509,5 +509,5 @@ translated stay as they are. There are six areas:
     the `FailReason` details and the `FakeOs` injection;
   - the `Debug` of `DeviceName` and `BackendDetail`;
   - `Excerpt`'s no-output distinction.
-- [ ] Leave `README.md` unchanged: there is no user-facing change beyond the
+- [x] Leave `README.md` unchanged: there is no user-facing change beyond the
   texts.
