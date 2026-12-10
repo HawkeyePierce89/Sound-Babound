@@ -23,8 +23,8 @@ mod test_support;
 pub use engine::{
     CaptureStatus, Engine, MicProbe, MicSettings, MicStatus, find_mic_sink, probe_mic,
 };
-pub use error::{BuildError, BuildErrorKind, LoadError, StartError, WatcherError};
-pub use sink::{DeviceIdentity, StreamInfo, StreamRole};
+pub use error::{BackendDetail, BuildError, BuildErrorKind, LoadError, StartError, WatcherError};
+pub use sink::{DeviceIdentity, DeviceName, StreamInfo, StreamRole};
 pub use sound::Sound;
 pub use supervisor::StreamStatus;
 pub use watcher::{DeviceEvent, RebuildPolicy};

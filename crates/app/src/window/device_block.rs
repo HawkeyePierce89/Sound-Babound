@@ -5,180 +5,41 @@
 //! settings page. [`block`] decides whether the block shows and what it
 //! says, [`install_lines`] what it says of an install from the window, and
 //! [`PostInstallNote`] is the note once the installed device is there; the
-//! view only draws them.
+//! view only draws them. Every text is a catalogue entry, rendered in the
+//! language the view passes; codes, steps' wire words and the installer's
+//! own output stay as they are.
 
 use crate::config::DeviceTarget;
+use crate::config_edit::EditFailure;
+use crate::install::driver::{TxStep, UnknownCause};
 use crate::install::flow::{InstallState, InstallView, OfferNote, Unconfirmed};
+use crate::lang::Lang;
 use crate::platform::DeviceSetup;
 use crate::presence::Presence;
+use crate::text::Text;
 use crate::window::style::CardTone;
-
-/// What every platform block starts with: what is missing and why.
-pub const INTRO: &str = "Mic to call needs a virtual audio cable: the app plays into it, and \
-                         the call app records from it as its microphone.";
-
-/// The Windows block's vendor line, before the link.
-pub const VB_CABLE_TEXT: &str = "VB-CABLE, a virtual audio cable by VB-Audio, provides it. \
-                                 It is donationware:";
-
-/// The vendor page's link text.
-pub const VB_CABLE_LINK_TEXT: &str = "www.vb-cable.com";
 
 /// The vendor page.
 pub const VB_CABLE_URL: &str = "https://www.vb-cable.com";
 
-/// What installing asks for.
-pub const VB_CABLE_APPROVAL: &str = "Windows will ask for administrator approval, and a restart \
-                                     of Windows may be needed.";
-
-/// What the one-click install does once it is done.
-pub const VB_CABLE_ENABLES: &str = "Installing it turns \"Mic to call\" on when it is done.";
-
-/// What happens after a manual install from the vendor page: the app turns
-/// nothing on by itself then.
-pub const VB_CABLE_MANUAL: &str = "Once it is installed, \"Mic to call\" can be turned on.";
-
-/// The one-click install button.
-pub const INSTALL_BUTTON: &str = "Install VB-CABLE";
-
-/// The link offered instead of the button.
-pub const DOWNLOAD_LINK_TEXT: &str = "Download VB-CABLE from www.vb-cable.com";
-
-/// The install is extracting and verifying the pack.
-pub const PREPARING: &str = "Preparing the installation…";
-
-/// The elevation prompt is up.
-pub const AWAITING_APPROVAL: &str = "Waiting for Windows approval…";
-
-/// What Windows may ask after the elevation prompt.
-pub const DEVICE_SOFTWARE_NOTE: &str =
-    "Windows may also ask whether to install the device software: allow it.";
-
-/// The setup program runs.
-pub const INSTALLING: &str = "Installing VB-CABLE…";
-
-/// The setup exited; Windows has not added the device yet.
-pub const FINISHING: &str = "Finishing: waiting for Windows to add the VB-CABLE device…";
-
-/// The setup exited with 0, but the device did not show up in time. It
-/// never says "installed": only the note does, once the device is seen.
-/// The block's vendor link line stays above it.
-pub const RESTART_NEEDED: &str = "Setup finished, but Sound-Babound hasn't detected VB-CABLE. \
-                                  Restart Windows. If the device is still missing, use the \
-                                  VB-Audio download page.";
-
-/// The setup has been running for [`SETUP_SLOW_AFTER`] without exiting.
-///
-/// [`SETUP_SLOW_AFTER`]: crate::install::flow::SETUP_SLOW_AFTER
-pub const SETUP_SLOW: &str =
-    "Setup is taking unusually long. It is still running; wait for it to finish.";
-
-/// Another install runs, an earlier attempt's setup still does, or another
-/// user holds the machine-wide installation guard (which reads as busy).
-pub const ALREADY_RUNNING: &str = "An installation is already running, or another user may \
-                                   hold the installation guard. Wait for it to finish, then \
-                                   try again.";
-
-/// The post-install note.
-pub const NOTE_TEXT: &str =
-    "VB-CABLE is installed. In your call app, choose \"CABLE Output\" as the microphone.";
-
-/// The macOS block's driver line.
-pub const DRIVER_TEXT: &str = "Sound-Babound Mic, the app's own audio driver, provides it. It \
-                               comes with the app.";
-
-/// What installing the driver asks for.
-pub const DRIVER_APPROVAL: &str = "macOS will ask for an administrator password, and all audio \
-                                   on the Mac stops for a moment while the audio service \
-                                   restarts.";
-
-/// What the one-click driver install does once it is done.
-pub const DRIVER_ENABLES: &str = "Installing it turns \"Mic to call\" on when it is done.";
-
-/// The driver's one-click install button.
-pub const DRIVER_INSTALL_BUTTON: &str = "Install Sound-Babound Mic";
-
-/// The text of the administrator authorization dialog.
-// Only the macOS elevation wrapper shows it (and the tests check it).
-#[allow(dead_code)]
-pub const DRIVER_PROMPT: &str = "Sound-Babound wants to install its audio driver, Sound-Babound \
-                                 Mic, so that call apps can use it as a microphone.";
-
-/// The authorization dialog is up, or the privileged installer runs.
-pub const AUTHORIZING: &str = "Waiting for administrator approval, then installing \
-                               Sound-Babound Mic…";
-
-/// The driver was committed; the audio service's restart is awaited.
-pub const CONFIRMING_RESTART: &str =
-    "Driver files were copied. Waiting for the macOS audio service to restart…";
-
-/// The audio service restarted; the device is awaited.
-pub const DETECTING_DRIVER: &str =
-    "The macOS audio service restarted. Waiting for the Sound-Babound Mic device…";
-
-/// Both restart commands of the audio service failed. Never says the
-/// driver works.
-pub const RESTART_FAILED_TEXT: &str = "Driver files were copied, but the macOS audio service \
-                                       could not be restarted. Restart the Mac to finish.";
-
-/// The audio service's replacement was not seen. Never says the driver
-/// works.
-pub const REPLACEMENT_UNCONFIRMED_TEXT: &str = "Driver files were copied, but Sound-Babound \
-                                                could not confirm that the macOS audio service \
-                                                restarted. Restart the Mac to finish.";
-
-/// The device did not show up after the restart. Never says the driver
-/// works.
-pub const DEVICE_NOT_DETECTED_TEXT: &str = "Driver files were copied, but Sound-Babound hasn't \
-                                            detected the Sound-Babound Mic device. Restart the \
-                                            Mac to finish.";
-
-/// The administrator authorization was denied.
-pub const DENIED_TEXT: &str =
-    "The administrator authorization was denied, so nothing was installed.";
-
-/// A reinstall's rollback failed: no driver is in place.
-pub const NOTHING_IN_PLACE_TEXT: &str = "The installation failed while replacing the installed \
-                                         driver, and no driver is in place now. Try installing \
-                                         again.";
-
-/// The privileged installer did not run with administrator rights.
-pub const DRIVER_NO_PRIVILEGES_TEXT: &str =
-    "The installer did not get administrator rights, so nothing was installed.";
-
-/// The driver's post-install note.
-pub const DRIVER_NOTE_TEXT: &str = "Sound-Babound Mic is installed. In your call app, choose \
-                                    \"Sound-Babound Mic\" as the microphone.";
-
-/// The line under the note while the app may not use the microphone: the
-/// call still gets the sounds.
-pub const MIC_ACCESS_DENIED_NOTE: &str = "Sound-Babound has no access to your microphone, so \
-                                          the call hears only the sounds. Allow it in System \
-                                          Settings, Privacy & Security, Microphone.";
-
 /// The line for a driver transaction that stopped before its commit, at
 /// `step`.
-pub fn driver_failed_text(step: &str) -> String {
-    format!(
-        "The installation stopped at the {step} step. Nothing was changed: an installed driver \
-         was left as it was."
-    )
+pub fn driver_failed_text(step: TxStep) -> Text {
+    Text::BlockNotCommitted { step }
 }
 
-/// The line for a driver install whose result is unknown, with its
-/// diagnostic.
-pub fn commit_unknown_text(diagnostic: &str) -> String {
-    format!(
-        "The installer's result is unknown, so it is not known whether the driver files were \
-         copied: {diagnostic}"
-    )
+/// The line for a driver install whose result is unknown, for `cause`.
+pub fn commit_unknown_text(cause: &UnknownCause) -> Text {
+    Text::BlockCommitUnknown {
+        cause: Box::new(cause.text()),
+    }
 }
 
 /// The install button's text for `setup`.
-pub fn install_button_text(setup: DeviceSetup) -> &'static str {
+pub fn install_button_text(setup: &DeviceSetup) -> Text {
     match setup {
-        DeviceSetup::Driver { .. } => DRIVER_INSTALL_BUTTON,
-        DeviceSetup::VbCable | DeviceSetup::Hint(_) => INSTALL_BUTTON,
+        DeviceSetup::Driver { .. } => Text::BlockInstallDriver,
+        DeviceSetup::VbCable | DeviceSetup::Hint(_) => Text::BlockInstallVbCable,
     }
 }
 
@@ -187,7 +48,7 @@ pub fn install_button_text(setup: DeviceSetup) -> &'static str {
 /// device (`DriverFlow::start`), so its button is disabled otherwise (a
 /// block shown for an unconfirmed install while the presence is unknown);
 /// VB-CABLE's does not depend on the presence.
-pub fn startable(setup: DeviceSetup, presence: Presence) -> bool {
+pub fn startable(setup: &DeviceSetup, presence: Presence) -> bool {
     match setup {
         DeviceSetup::Driver { .. } => presence == Presence::Absent,
         DeviceSetup::VbCable | DeviceSetup::Hint(_) => true,
@@ -195,33 +56,63 @@ pub fn startable(setup: DeviceSetup, presence: Presence) -> bool {
 }
 
 /// The post-install note's text for `setup`.
-pub fn note_text(setup: DeviceSetup) -> &'static str {
+pub fn note_text(setup: &DeviceSetup) -> Text {
     match setup {
-        DeviceSetup::Driver { .. } => DRIVER_NOTE_TEXT,
-        DeviceSetup::VbCable | DeviceSetup::Hint(_) => NOTE_TEXT,
+        DeviceSetup::Driver { .. } => Text::NoteDriverInstalled,
+        DeviceSetup::VbCable | DeviceSetup::Hint(_) => Text::NoteVbCableInstalled,
     }
 }
 
-/// The line for a failed install, with its reason.
-pub fn failed_text(reason: &str) -> String {
-    format!("The installation failed: {reason}")
+/// The line for a failed install, for `reason`.
+pub fn failed_text(reason: Text) -> Text {
+    Text::BlockInstallFailed {
+        reason: Box::new(reason),
+    }
 }
 
 /// The line under the note when turning the mic on after the install
-/// failed.
-pub fn enable_failed_text(error: &str) -> String {
-    format!("\"Mic to call\" could not be turned on: {error}")
+/// failed, for `error`.
+pub fn enable_failed_text(error: &EditFailure) -> Text {
+    Text::NoteEnableFailed {
+        error: Box::new(error.text()),
+    }
 }
 
 /// The note shown once an install from the window found its device, until
 /// it is dismissed.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PostInstallNote {
     /// Why turning "Mic to call" on afterwards failed, if it did.
-    pub enable_error: Option<String>,
+    pub enable_error: Option<EditFailure>,
     /// The mic is on, but the app may not use the microphone
-    /// ([`MIC_ACCESS_DENIED_NOTE`]).
+    /// ([`Text::NoteMicAccessDenied`]).
     pub capture_denied: bool,
+}
+
+impl PostInstallNote {
+    /// The note's lines for `setup` in `lang`: the text, then the denied
+    /// microphone access (a warning) and the failed auto-enable (a
+    /// problem), each when it applies.
+    pub fn lines(&self, setup: &DeviceSetup, lang: Lang) -> NoteLines {
+        NoteLines {
+            text: note_text(setup).render(lang),
+            denied: self
+                .capture_denied
+                .then(|| Text::NoteMicAccessDenied.render(lang)),
+            failed: self
+                .enable_error
+                .as_ref()
+                .map(|error| enable_failed_text(error).render(lang)),
+        }
+    }
+}
+
+/// The post-install note's lines, rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteLines {
+    pub text: String,
+    pub denied: Option<String>,
+    pub failed: Option<String>,
 }
 
 /// What a status line of the block is, which decides its marker and colour.
@@ -284,61 +175,69 @@ impl InstallLines {
     }
 }
 
-/// The install's lines for `view`.
-pub fn install_lines(view: &InstallView) -> InstallLines {
-    let progress = |text: &str| StatusLine::new(text, LineKind::Progress);
-    let warning = |text: &str| StatusLine::new(text, LineKind::Warning);
-    let problem = |text: String| StatusLine::new(text, LineKind::Problem);
-    let lines = match &view.state {
+/// The install's lines for `view`, each a catalogue text with its kind.
+fn install_line_texts(view: &InstallView) -> Vec<(Text, LineKind)> {
+    let progress = |text| (text, LineKind::Progress);
+    let warning = |text| (text, LineKind::Warning);
+    let problem = |text| (text, LineKind::Problem);
+    match &view.state {
         InstallState::Offer {
             note: OfferNote::None,
         }
         | InstallState::Installed { .. } => Vec::new(),
         InstallState::Offer {
             note: OfferNote::Failed(reason),
-        } => vec![problem(failed_text(reason))],
+        } => vec![problem(failed_text(reason.text()))],
         InstallState::Offer {
             note: OfferNote::Exited(code),
         }
-        | InstallState::Exited { code, .. } => vec![problem(failed_text(&format!(
-            "VB-CABLE setup exited with code {code}"
-        )))],
+        | InstallState::Exited { code, .. } => {
+            vec![problem(failed_text(Text::BlockSetupExited { code: *code }))]
+        }
         InstallState::Offer {
             note: OfferNote::AlreadyRunning,
-        } => vec![warning(ALREADY_RUNNING)],
-        InstallState::Preparing => vec![progress(PREPARING)],
+        } => vec![warning(Text::BlockAlreadyRunning)],
+        InstallState::Preparing => vec![progress(Text::BlockPreparing)],
         InstallState::AwaitingApproval => vec![
-            progress(AWAITING_APPROVAL),
-            StatusLine::new(DEVICE_SOFTWARE_NOTE, LineKind::Info),
+            progress(Text::BlockAwaitingApproval),
+            (Text::BlockDeviceSoftwareNote, LineKind::Info),
         ],
-        InstallState::Installing { .. } => vec![progress(INSTALLING)],
-        InstallState::SetupSlow => vec![warning(SETUP_SLOW)],
-        InstallState::WaitingForDevice { .. } => vec![progress(FINISHING)],
-        InstallState::RestartNeeded => vec![warning(RESTART_NEEDED)],
+        InstallState::Installing { .. } => vec![progress(Text::BlockInstalling)],
+        InstallState::SetupSlow => vec![warning(Text::BlockSetupSlow)],
+        InstallState::WaitingForDevice { .. } => vec![progress(Text::BlockFinishing)],
+        InstallState::RestartNeeded => vec![warning(Text::BlockRestartNeeded)],
         InstallState::Offer {
             note: OfferNote::Denied,
-        } => vec![problem(DENIED_TEXT.to_owned())],
+        } => vec![problem(Text::BlockDenied)],
         InstallState::Offer {
-            note: OfferNote::Unknown(diagnostic),
-        } => vec![problem(commit_unknown_text(diagnostic))],
+            note: OfferNote::Unknown(cause),
+        } => vec![problem(commit_unknown_text(cause))],
         InstallState::Offer {
             note: OfferNote::NotCommitted(step),
-        } => vec![problem(driver_failed_text(step))],
+        } => vec![problem(driver_failed_text(*step))],
         InstallState::Offer {
             note: OfferNote::NoPrivileges,
-        } => vec![problem(DRIVER_NO_PRIVILEGES_TEXT.to_owned())],
+        } => vec![problem(Text::BlockNoPrivileges)],
         InstallState::Offer {
             note: OfferNote::NothingInPlace,
-        } => vec![problem(NOTHING_IN_PLACE_TEXT.to_owned())],
-        InstallState::Authorizing => vec![progress(AUTHORIZING)],
-        InstallState::ConfirmingRestart { .. } => vec![progress(CONFIRMING_RESTART)],
-        InstallState::DetectingDriver { .. } => vec![progress(DETECTING_DRIVER)],
+        } => vec![problem(Text::BlockNothingInPlace)],
+        InstallState::Authorizing => vec![progress(Text::BlockAuthorizing)],
+        InstallState::ConfirmingRestart { .. } => vec![progress(Text::BlockConfirmingRestart)],
+        InstallState::DetectingDriver { .. } => vec![progress(Text::BlockDetectingDriver)],
         InstallState::DriverNotConfirmed(unconfirmed) => vec![warning(match unconfirmed {
-            Unconfirmed::RestartFailed => RESTART_FAILED_TEXT,
-            Unconfirmed::ReplacementUnconfirmed => REPLACEMENT_UNCONFIRMED_TEXT,
-            Unconfirmed::DeviceNotDetected => DEVICE_NOT_DETECTED_TEXT,
+            Unconfirmed::RestartFailed => Text::BlockRestartFailed,
+            Unconfirmed::ReplacementUnconfirmed => Text::BlockReplacementUnconfirmed,
+            Unconfirmed::DeviceNotDetected => Text::BlockDeviceNotDetected,
         })],
-    };
+    }
+}
+
+/// The install's lines for `view`, rendered in `lang`.
+pub fn install_lines(view: &InstallView, lang: Lang) -> InstallLines {
+    let lines = install_line_texts(view)
+        .into_iter()
+        .map(|(text, kind)| StatusLine::new(text.render(lang), kind))
+        .collect();
     InstallLines {
         lines,
         button_enabled: !view.running,
@@ -348,8 +247,7 @@ pub fn install_lines(view: &InstallView) -> InstallLines {
 /// What the block offers to get the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
-    /// The one-click install ([`INSTALL_BUTTON`], or
-    /// [`DRIVER_INSTALL_BUTTON`] for the driver).
+    /// The one-click install ([`install_button_text`]).
     Button,
     /// A link to the vendor page ([`VB_CABLE_URL`]); for the driver, no
     /// installable driver: the block gives the platform's hint.
@@ -398,14 +296,14 @@ pub fn activity(state: &InstallState) -> InstallActivity {
     }
 }
 
-/// A line of the block.
+/// A line of the block, rendered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
     Text(String),
     /// Text followed by a link to `url`.
     TextWithLink {
-        text: &'static str,
-        link: &'static str,
+        text: String,
+        link: String,
         url: &'static str,
     },
 }
@@ -440,14 +338,14 @@ impl BlockView {
 }
 
 /// The text of the custom block for `pattern`.
-pub fn custom_not_found(pattern: &str) -> String {
-    format!(
-        "No output device with \"{pattern}\" in its name was found. It is the virtual device \
-         that [mic] virtual_device in the config names."
-    )
+pub fn custom_not_found(pattern: &str) -> Text {
+    Text::BlockCustomNotFound {
+        pattern: pattern.to_owned(),
+    }
 }
 
-/// The block for `target` while the device is in `presence`, or nothing.
+/// The block for `target` while the device is in `presence`, or nothing,
+/// rendered in `lang`.
 ///
 /// It shows while the device is absent, or while an install from the window
 /// is running or needs a restart; never while the presence is unknown
@@ -462,58 +360,60 @@ pub fn custom_not_found(pattern: &str) -> String {
 pub fn block(
     target: &DeviceTarget,
     presence: Presence,
-    setup: DeviceSetup,
+    setup: &DeviceSetup,
     offer: Offer,
     install: InstallActivity,
+    lang: Lang,
 ) -> Option<BlockView> {
     if presence != Presence::Absent && install == InstallActivity::Idle {
         return None;
     }
+    let text = |text: Text| Line::Text(text.render(lang));
     if target.explicit {
         let lines = if presence == Presence::Absent {
             vec![
-                Line::Text(INTRO.to_string()),
-                Line::Text(custom_not_found(&target.pattern)),
+                text(Text::BlockIntro),
+                text(custom_not_found(&target.pattern)),
             ]
         } else {
             Vec::new()
         };
         return Some(BlockView::Custom { lines });
     }
-    let intro = Line::Text(INTRO.to_string());
+    let intro = text(Text::BlockIntro);
     Some(match (setup, offer) {
         // Without an installable driver, macOS gives its hint like the
         // platforms that install nothing.
         (DeviceSetup::Hint(hint), _) | (DeviceSetup::Driver { hint }, Offer::Link) => {
             BlockView::Platform {
-                lines: vec![intro, Line::Text(capitalized(hint))],
+                lines: vec![intro, Line::Text(capitalized(&hint.render(lang)))],
                 offer: None,
             }
         }
         (DeviceSetup::Driver { .. }, Offer::Button) => BlockView::Platform {
             lines: vec![
                 intro,
-                Line::Text(DRIVER_TEXT.to_string()),
-                Line::Text(DRIVER_APPROVAL.to_string()),
-                Line::Text(DRIVER_ENABLES.to_string()),
+                text(Text::BlockDriverLine),
+                text(Text::BlockDriverApproval),
+                text(Text::BlockEnablesWhenDone),
             ],
             offer: Some(Offer::Button),
         },
         (DeviceSetup::VbCable, _) => {
             let after = match offer {
-                Offer::Button => VB_CABLE_ENABLES,
-                Offer::Link => VB_CABLE_MANUAL,
+                Offer::Button => Text::BlockEnablesWhenDone,
+                Offer::Link => Text::BlockVbCableManual,
             };
             BlockView::Platform {
                 lines: vec![
                     intro,
                     Line::TextWithLink {
-                        text: VB_CABLE_TEXT,
-                        link: VB_CABLE_LINK_TEXT,
+                        text: Text::BlockVbCableLine.render(lang),
+                        link: Text::BlockVbCableLink.render(lang),
                         url: VB_CABLE_URL,
                     },
-                    Line::Text(VB_CABLE_APPROVAL.to_string()),
-                    Line::Text(after.to_string()),
+                    text(Text::BlockVbCableApproval),
+                    text(after),
                 ],
                 offer: Some(offer),
             }
@@ -538,6 +438,38 @@ fn capitalized(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::driver::{Excerpt, TxStep, UnknownCause};
+    use crate::install::fail::FailReason;
+    use crate::test_support::en;
+
+    // The English renderings the tests before the localization checked;
+    // the Russian ones call the module's functions with `Lang::Ru`.
+
+    fn block(
+        target: &DeviceTarget,
+        presence: Presence,
+        setup: DeviceSetup,
+        offer: Offer,
+        install: InstallActivity,
+    ) -> Option<BlockView> {
+        super::block(target, presence, &setup, offer, install, Lang::En)
+    }
+
+    fn install_lines(view: &InstallView) -> InstallLines {
+        super::install_lines(view, Lang::En)
+    }
+
+    fn install_button_text(setup: DeviceSetup) -> &'static str {
+        en(super::install_button_text(&setup))
+    }
+
+    fn note_text(setup: DeviceSetup) -> &'static str {
+        en(super::note_text(&setup))
+    }
+
+    fn startable(setup: DeviceSetup, presence: Presence) -> bool {
+        super::startable(&setup, presence)
+    }
 
     fn default_target() -> DeviceTarget {
         DeviceTarget {
@@ -547,7 +479,7 @@ mod tests {
         }
     }
 
-    const MAC_HINT: &str = "install BlackHole 2ch, then choose it as the microphone";
+    const MAC_HINT: Text = Text::MicHintMacos;
 
     fn text_of(view: &BlockView) -> String {
         view.lines()
@@ -619,7 +551,7 @@ mod tests {
         assert!(matches!(view, BlockView::Custom { .. }));
         assert_eq!(view.offer(), None);
         let text = text_of(&view);
-        assert!(text.starts_with(INTRO));
+        assert!(text.starts_with(en(Text::BlockIntro)));
         assert!(text.contains("No output device with \"CABLE Input\" in its name"));
         assert!(!text.contains("VB-CABLE"));
     }
@@ -673,9 +605,11 @@ mod tests {
             view,
             BlockView::Platform {
                 lines: vec![
-                    Line::Text(INTRO.to_string()),
+                    Line::Text(en(Text::BlockIntro).to_string()),
                     Line::Text(
-                        "Install BlackHole 2ch, then choose it as the microphone.".to_string()
+                        "Install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), \
+                         then choose \"Sound-Babound Mic\" as the microphone in the call app."
+                            .to_string()
                     ),
                 ],
                 offer: None,
@@ -695,7 +629,7 @@ mod tests {
         .expect("shown");
         assert_eq!(view.offer(), Some(Offer::Button));
         let text = text_of(&view);
-        assert!(text.starts_with(INTRO));
+        assert!(text.starts_with(en(Text::BlockIntro)));
         for part in [
             "VB-CABLE",
             "VB-Audio",
@@ -708,8 +642,8 @@ mod tests {
             assert!(text.contains(part), "{part} missing from {text}");
         }
         assert!(view.lines().contains(&Line::TextWithLink {
-            text: VB_CABLE_TEXT,
-            link: VB_CABLE_LINK_TEXT,
+            text: en(Text::BlockVbCableLine).to_owned(),
+            link: en(Text::BlockVbCableLink).to_owned(),
             url: VB_CABLE_URL,
         }));
     }
@@ -727,8 +661,8 @@ mod tests {
         assert_eq!(view.offer(), Some(Offer::Link));
         let text = text_of(&view);
         assert!(text.contains("donationware"));
-        assert!(text.contains(VB_CABLE_MANUAL));
-        assert!(!text.contains(VB_CABLE_ENABLES));
+        assert!(text.contains(en(Text::BlockVbCableManual)));
+        assert!(!text.contains(en(Text::BlockEnablesWhenDone)));
         let not_x64 = block(
             &default_target(),
             Presence::Absent,
@@ -751,25 +685,31 @@ mod tests {
     fn every_install_state_has_its_lines() {
         let until = std::time::Instant::now();
         let cases: [(InstallState, &[&str]); 7] = [
-            (InstallState::Preparing, &[PREPARING]),
+            (InstallState::Preparing, &[en(Text::BlockPreparing)]),
             (
                 InstallState::AwaitingApproval,
-                &[AWAITING_APPROVAL, DEVICE_SOFTWARE_NOTE],
+                &[
+                    en(Text::BlockAwaitingApproval),
+                    en(Text::BlockDeviceSoftwareNote),
+                ],
             ),
             (
                 InstallState::Installing {
                     slow_at: std::time::Instant::now(),
                 },
-                &[INSTALLING],
+                &[en(Text::BlockInstalling)],
             ),
-            (InstallState::SetupSlow, &[SETUP_SLOW]),
-            (InstallState::WaitingForDevice { until }, &[FINISHING]),
-            (InstallState::RestartNeeded, &[RESTART_NEEDED]),
+            (InstallState::SetupSlow, &[en(Text::BlockSetupSlow)]),
+            (
+                InstallState::WaitingForDevice { until },
+                &[en(Text::BlockFinishing)],
+            ),
+            (InstallState::RestartNeeded, &[en(Text::BlockRestartNeeded)]),
             (
                 InstallState::Offer {
                     note: OfferNote::AlreadyRunning,
                 },
-                &[ALREADY_RUNNING],
+                &[en(Text::BlockAlreadyRunning)],
             ),
         ];
         for (state, expected) in cases {
@@ -791,7 +731,9 @@ mod tests {
     fn a_failure_shows_its_reason_as_a_problem() {
         let lines = install_lines(&view_of(
             InstallState::Offer {
-                note: OfferNote::Failed("VB-CABLE setup exited with code 3".to_owned()),
+                note: OfferNote::Failed(FailReason::Extract(
+                    "VB-CABLE setup exited with code 3".to_owned(),
+                )),
             },
             false,
         ));
@@ -860,7 +802,11 @@ mod tests {
               the device is still missing, use the VB-Audio download page."
             ]
         );
-        assert!(!RESTART_NEEDED.to_lowercase().contains("installed"));
+        assert!(
+            !en(Text::BlockRestartNeeded)
+                .to_lowercase()
+                .contains("installed")
+        );
         assert!(lines.button_enabled);
         // The block above it keeps the vendor link.
         let view = block(
@@ -872,8 +818,8 @@ mod tests {
         )
         .expect("shown");
         assert!(view.lines().contains(&Line::TextWithLink {
-            text: VB_CABLE_TEXT,
-            link: VB_CABLE_LINK_TEXT,
+            text: en(Text::BlockVbCableLine).to_owned(),
+            link: en(Text::BlockVbCableLink).to_owned(),
             url: VB_CABLE_URL,
         }));
     }
@@ -935,7 +881,7 @@ mod tests {
                 note: OfferNote::None,
             },
             InstallState::Offer {
-                note: OfferNote::Failed("x".to_owned()),
+                note: OfferNote::Failed(FailReason::Extract("x".to_owned())),
             },
             InstallState::Offer {
                 note: OfferNote::Exited(1),
@@ -950,7 +896,7 @@ mod tests {
     }
 
     const DRIVER: DeviceSetup = DeviceSetup::Driver {
-        hint: "install the Sound-Babound Mic driver",
+        hint: Text::MicHintMacos,
     };
 
     #[test]
@@ -985,16 +931,16 @@ mod tests {
             view,
             BlockView::Platform {
                 lines: vec![
-                    Line::Text(INTRO.to_string()),
-                    Line::Text(DRIVER_TEXT.to_string()),
-                    Line::Text(DRIVER_APPROVAL.to_string()),
-                    Line::Text(DRIVER_ENABLES.to_string()),
+                    Line::Text(en(Text::BlockIntro).to_string()),
+                    Line::Text(en(Text::BlockDriverLine).to_string()),
+                    Line::Text(en(Text::BlockDriverApproval).to_string()),
+                    Line::Text(en(Text::BlockEnablesWhenDone).to_string()),
                 ],
                 offer: Some(Offer::Button),
             }
         );
-        assert!(DRIVER_APPROVAL.contains("administrator password"));
-        assert!(DRIVER_APPROVAL.contains("all audio on the Mac stops for a moment"));
+        assert!(en(Text::BlockDriverApproval).contains("administrator password"));
+        assert!(en(Text::BlockDriverApproval).contains("all audio on the Mac stops for a moment"));
         assert!(!text_of(&view).contains("VB-CABLE"));
     }
 
@@ -1012,8 +958,12 @@ mod tests {
             view,
             BlockView::Platform {
                 lines: vec![
-                    Line::Text(INTRO.to_string()),
-                    Line::Text("Install the Sound-Babound Mic driver.".to_string()),
+                    Line::Text(en(Text::BlockIntro).to_string()),
+                    Line::Text(
+                        "Install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), then choose \
+                         \"Sound-Babound Mic\" as the microphone in the call app."
+                            .to_string()
+                    ),
                 ],
                 offer: None,
             }
@@ -1061,23 +1011,26 @@ mod tests {
     fn every_driver_state_has_its_lines() {
         let until = std::time::Instant::now();
         let cases: [(InstallState, &str); 6] = [
-            (InstallState::Authorizing, AUTHORIZING),
+            (InstallState::Authorizing, en(Text::BlockAuthorizing)),
             (
                 InstallState::ConfirmingRestart { until },
-                CONFIRMING_RESTART,
+                en(Text::BlockConfirmingRestart),
             ),
-            (InstallState::DetectingDriver { until }, DETECTING_DRIVER),
+            (
+                InstallState::DetectingDriver { until },
+                en(Text::BlockDetectingDriver),
+            ),
             (
                 InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
-                RESTART_FAILED_TEXT,
+                en(Text::BlockRestartFailed),
             ),
             (
                 InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
-                REPLACEMENT_UNCONFIRMED_TEXT,
+                en(Text::BlockReplacementUnconfirmed),
             ),
             (
                 InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
-                DEVICE_NOT_DETECTED_TEXT,
+                en(Text::BlockDeviceNotDetected),
             ),
         ];
         for (state, expected) in cases {
@@ -1093,12 +1046,12 @@ mod tests {
     #[test]
     fn the_not_confirmed_texts_never_claim_a_working_driver() {
         for (text, step) in [
-            (RESTART_FAILED_TEXT, "could not be restarted"),
+            (en(Text::BlockRestartFailed), "could not be restarted"),
             (
-                REPLACEMENT_UNCONFIRMED_TEXT,
+                en(Text::BlockReplacementUnconfirmed),
                 "could not confirm that the macOS audio service restarted",
             ),
-            (DEVICE_NOT_DETECTED_TEXT, "hasn't detected"),
+            (en(Text::BlockDeviceNotDetected), "hasn't detected"),
         ] {
             assert!(text.starts_with("Driver files were copied"), "{text}");
             assert!(text.contains(step), "{text}");
@@ -1152,7 +1105,9 @@ mod tests {
             ),
             (InstallState::RestartNeeded, vec![Warning], CardTone::Warn),
             (
-                offer(OfferNote::Failed("disk full".to_owned())),
+                offer(OfferNote::Failed(FailReason::Extract(
+                    "disk full".to_owned(),
+                ))),
                 vec![Problem],
                 CardTone::Danger,
             ),
@@ -1191,12 +1146,14 @@ mod tests {
             ),
             (offer(OfferNote::Denied), vec![Problem], CardTone::Danger),
             (
-                offer(OfferNote::Unknown("exit 1".to_owned())),
+                offer(OfferNote::Unknown(UnknownCause::UnexpectedOutput {
+                    excerpt: "exit 1".to_owned(),
+                })),
                 vec![Problem],
                 CardTone::Danger,
             ),
             (
-                offer(OfferNote::NotCommitted("copy".to_owned())),
+                offer(OfferNote::NotCommitted(TxStep::Copy)),
                 vec![Problem],
                 CardTone::Danger,
             ),
@@ -1230,8 +1187,8 @@ mod tests {
         assert_eq!(
             lines.lines,
             [
-                StatusLine::new(AWAITING_APPROVAL, LineKind::Progress),
-                StatusLine::new(DEVICE_SOFTWARE_NOTE, LineKind::Info),
+                StatusLine::new(en(Text::BlockAwaitingApproval), LineKind::Progress),
+                StatusLine::new(en(Text::BlockDeviceSoftwareNote), LineKind::Info),
             ]
         );
     }
@@ -1272,20 +1229,29 @@ mod tests {
     #[test]
     fn every_driver_note_is_a_problem_line() {
         let cases = [
-            (OfferNote::Denied, DENIED_TEXT.to_owned()),
+            (OfferNote::Denied, en(Text::BlockDenied).to_owned()),
             (
-                OfferNote::Unknown("exit 1".to_owned()),
-                commit_unknown_text("exit 1"),
+                OfferNote::Unknown(UnknownCause::UnexpectedOutput {
+                    excerpt: "exit 1".to_owned(),
+                }),
+                "The installer's result is unknown, so it is not known whether the driver files \
+                 were copied: unexpected installer output: exit 1"
+                    .to_owned(),
             ),
             (
-                OfferNote::NotCommitted("signature".to_owned()),
-                driver_failed_text("signature"),
+                OfferNote::NotCommitted(TxStep::Signature),
+                "The installation stopped at the signature step. Nothing was changed: an \
+                 installed driver was left as it was."
+                    .to_owned(),
             ),
             (
                 OfferNote::NoPrivileges,
-                DRIVER_NO_PRIVILEGES_TEXT.to_owned(),
+                en(Text::BlockNoPrivileges).to_owned(),
             ),
-            (OfferNote::NothingInPlace, NOTHING_IN_PLACE_TEXT.to_owned()),
+            (
+                OfferNote::NothingInPlace,
+                en(Text::BlockNothingInPlace).to_owned(),
+            ),
         ];
         for (note, text) in cases {
             let lines = install_lines(&view_of(InstallState::Offer { note: note.clone() }, false));
@@ -1305,13 +1271,20 @@ mod tests {
                 "{note:?}"
             );
         }
-        assert!(DRIVER_NO_PRIVILEGES_TEXT.contains("administrator rights"));
-        assert!(DRIVER_NO_PRIVILEGES_TEXT.contains("nothing was installed"));
-        assert!(driver_failed_text("copy").contains("copy step"));
-        assert!(driver_failed_text("copy").contains("an installed driver was left as it was"));
-        let unknown = commit_unknown_text("no result");
+        assert!(en(Text::BlockNoPrivileges).contains("administrator rights"));
+        assert!(en(Text::BlockNoPrivileges).contains("nothing was installed"));
+        let copy = en(driver_failed_text(TxStep::Copy));
+        assert!(copy.contains("copy step"), "{copy}");
+        assert!(
+            copy.contains("an installed driver was left as it was"),
+            "{copy}"
+        );
+        let unknown = en(commit_unknown_text(&UnknownCause::NoResult));
         assert!(unknown.contains("not known whether the driver files were copied"));
-        assert!(unknown.ends_with("no result"));
+        assert!(
+            unknown.ends_with("the installer gave no result"),
+            "{unknown}"
+        );
     }
 
     #[test]
@@ -1376,14 +1349,33 @@ mod tests {
 
     #[test]
     fn the_button_and_the_note_follow_the_setup() {
-        assert_eq!(install_button_text(DRIVER), DRIVER_INSTALL_BUTTON);
-        assert_eq!(install_button_text(DeviceSetup::VbCable), INSTALL_BUTTON);
-        assert_eq!(note_text(DRIVER), DRIVER_NOTE_TEXT);
-        assert_eq!(note_text(DeviceSetup::VbCable), NOTE_TEXT);
-        assert!(DRIVER_NOTE_TEXT.contains("choose \"Sound-Babound Mic\" as the microphone"));
-        assert_eq!(DRIVER_INSTALL_BUTTON, "Install Sound-Babound Mic");
-        assert!(DRIVER_PROMPT.contains("Sound-Babound"));
-        assert!(DRIVER_PROMPT.contains("driver"));
+        assert_eq!(install_button_text(DRIVER), en(Text::BlockInstallDriver));
+        assert_eq!(
+            install_button_text(DeviceSetup::VbCable),
+            en(Text::BlockInstallVbCable)
+        );
+        assert_eq!(note_text(DRIVER), en(Text::NoteDriverInstalled));
+        assert_eq!(
+            note_text(DeviceSetup::VbCable),
+            en(Text::NoteVbCableInstalled)
+        );
+        assert!(
+            en(Text::NoteDriverInstalled)
+                .contains("choose \"Sound-Babound Mic\" as the microphone")
+        );
+        assert_eq!(en(Text::BlockInstallDriver), "Install Sound-Babound Mic");
+        // The authorization dialog's text, in both languages: it names the
+        // app and the driver.
+        let prompt = |lang| Text::DriverPrompt.render(lang);
+        assert_eq!(
+            prompt(Lang::En),
+            "Sound-Babound wants to install its audio driver, Sound-Babound Mic, so that call \
+             apps can use it as a microphone."
+        );
+        assert!(prompt(Lang::En).contains("driver"));
+        assert!(prompt(Lang::Ru).contains("Sound-Babound"));
+        assert!(prompt(Lang::Ru).contains("«Sound-Babound Mic»"));
+        assert!(prompt(Lang::Ru).contains("драйвер"));
         assert!(!PostInstallNote::default().capture_denied);
     }
 
@@ -1392,5 +1384,662 @@ mod tests {
         assert_eq!(capitalized("install it"), "Install it.");
         assert_eq!(capitalized("Done."), "Done.");
         assert_eq!(capitalized(""), "");
+    }
+
+    #[test]
+    fn every_failure_note_and_warning_reads_as_today() {
+        use crate::install::flow::{InstallState, InstallView};
+
+        let lines = |state: InstallState| -> Vec<(String, LineKind)> {
+            install_lines(&InstallView {
+                state,
+                running: false,
+            })
+            .lines
+            .into_iter()
+            .map(|line| (line.text, line.kind))
+            .collect()
+        };
+        let offer = |note| InstallState::Offer { note };
+        let one = |text: &str, kind| vec![(text.to_string(), kind)];
+        let cases = [
+            (offer(OfferNote::None), Vec::new()),
+            (
+                offer(OfferNote::Failed(FailReason::Extract(
+                    "no install folder: denied".to_owned(),
+                ))),
+                one(
+                    "The installation failed: no install folder: denied",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::Exited(3)),
+                one(
+                    "The installation failed: VB-CABLE setup exited with code 3",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                InstallState::Exited {
+                    code: 1603,
+                    until: std::time::Instant::now(),
+                },
+                one(
+                    "The installation failed: VB-CABLE setup exited with code 1603",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::AlreadyRunning),
+                one(
+                    "An installation is already running, or another user may hold the \
+                     installation guard. Wait for it to finish, then try again.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                offer(OfferNote::Denied),
+                one(
+                    "The administrator authorization was denied, so nothing was installed.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::Unknown(UnknownCause::Exited {
+                    code: 1,
+                    excerpt: Excerpt("execution error".to_owned()),
+                })),
+                one(
+                    "The installer's result is unknown, so it is not known whether the driver \
+                     files were copied: the installer exited with code 1: execution error",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NotCommitted(TxStep::Copy)),
+                one(
+                    "The installation stopped at the copy step. Nothing was changed: an \
+                     installed driver was left as it was.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NoPrivileges),
+                one(
+                    "The installer did not get administrator rights, so nothing was installed.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NothingInPlace),
+                one(
+                    "The installation failed while replacing the installed driver, and no \
+                     driver is in place now. Try installing again.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                InstallState::SetupSlow,
+                one(
+                    "Setup is taking unusually long. It is still running; wait for it to \
+                     finish.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::RestartNeeded,
+                one(
+                    "Setup finished, but Sound-Babound hasn't detected VB-CABLE. Restart \
+                     Windows. If the device is still missing, use the VB-Audio download page.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+                one(
+                    "Driver files were copied, but the macOS audio service could not be \
+                     restarted. Restart the Mac to finish.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+                one(
+                    "Driver files were copied, but Sound-Babound could not confirm that the \
+                     macOS audio service restarted. Restart the Mac to finish.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
+                one(
+                    "Driver files were copied, but Sound-Babound hasn't detected the \
+                     Sound-Babound Mic device. Restart the Mac to finish.",
+                    LineKind::Warning,
+                ),
+            ),
+        ];
+        for (state, expected) in cases {
+            let case = format!("{state:?}");
+            assert_eq!(lines(state), expected, "{case}");
+        }
+        assert_eq!(
+            enable_failed_text(&EditFailure::Refused(
+                crate::controller::Refusal::ShuttingDown
+            ))
+            .render(Lang::En),
+            "\"Mic to call\" could not be turned on: the app is quitting"
+        );
+    }
+
+    /// Every install state's and note's lines in Russian, independent
+    /// literals, with the same kinds as the English ones.
+    #[test]
+    fn every_install_state_and_note_reads_in_russian() {
+        let until = std::time::Instant::now();
+        let lines = |state: InstallState, lang| -> Vec<(String, LineKind)> {
+            super::install_lines(&view_of(state, false), lang)
+                .lines
+                .into_iter()
+                .map(|line| (line.text, line.kind))
+                .collect()
+        };
+        let offer = |note| InstallState::Offer { note };
+        let one = |text: &str, kind| vec![(text.to_string(), kind)];
+        let exited = "Установка не удалась: установщик VB-CABLE завершился с кодом 3";
+        let cases = [
+            (offer(OfferNote::None), Vec::new()),
+            (InstallState::Installed { enable: None }, Vec::new()),
+            (
+                offer(OfferNote::Failed(FailReason::NoFolder("denied".to_owned()))),
+                one(
+                    "Установка не удалась: нет папки для установки: denied",
+                    LineKind::Problem,
+                ),
+            ),
+            (offer(OfferNote::Exited(3)), one(exited, LineKind::Problem)),
+            (
+                InstallState::Exited { code: 3, until },
+                one(exited, LineKind::Problem),
+            ),
+            (
+                offer(OfferNote::AlreadyRunning),
+                one(
+                    "Установка уже выполняется, или защиту установки может удерживать другой \
+                     пользователь. Дождитесь её завершения и попробуйте снова.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::Preparing,
+                one("Подготовка к установке…", LineKind::Progress),
+            ),
+            (
+                InstallState::AwaitingApproval,
+                vec![
+                    (
+                        "Ожидание подтверждения Windows…".to_owned(),
+                        LineKind::Progress,
+                    ),
+                    (
+                        "Windows может также спросить, устанавливать ли программное \
+                         обеспечение устройства: разрешите это."
+                            .to_owned(),
+                        LineKind::Info,
+                    ),
+                ],
+            ),
+            (
+                InstallState::Installing { slow_at: until },
+                one("Установка VB-CABLE…", LineKind::Progress),
+            ),
+            (
+                InstallState::SetupSlow,
+                one(
+                    "Установщик работает необычно долго. Он ещё выполняется; дождитесь его \
+                     завершения.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::WaitingForDevice { until },
+                one(
+                    "Завершение: ожидание, пока Windows добавит устройство VB-CABLE…",
+                    LineKind::Progress,
+                ),
+            ),
+            (
+                InstallState::RestartNeeded,
+                one(
+                    "Установщик завершил работу, но Sound-Babound не обнаружил VB-CABLE. \
+                     Перезагрузите Windows. Если устройства по-прежнему нет, воспользуйтесь \
+                     страницей загрузки VB-Audio.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                offer(OfferNote::Denied),
+                one(
+                    "В подтверждении администратора отказано, поэтому ничего не установлено.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::Unknown(UnknownCause::Exited {
+                    code: 1,
+                    excerpt: Excerpt("execution error".to_owned()),
+                })),
+                one(
+                    "Результат установщика неизвестен, поэтому неизвестно, были ли \
+                     скопированы файлы драйвера: установщик завершился с кодом 1: execution \
+                     error",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NotCommitted(TxStep::Copy)),
+                one(
+                    "Установка остановилась на шаге «копирование». Ничего не изменено: \
+                     установленный драйвер оставлен как был.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NoPrivileges),
+                one(
+                    "Установщик не получил прав администратора, поэтому ничего не \
+                     установлено.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NothingInPlace),
+                one(
+                    "Установка не удалась при замене установленного драйвера, и сейчас \
+                     драйвера нет. Попробуйте установить его снова.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                InstallState::Authorizing,
+                one(
+                    "Ожидание подтверждения администратора, затем установка Sound-Babound \
+                     Mic…",
+                    LineKind::Progress,
+                ),
+            ),
+            (
+                InstallState::ConfirmingRestart { until },
+                one(
+                    "Файлы драйвера скопированы. Ожидание перезапуска аудиослужбы macOS…",
+                    LineKind::Progress,
+                ),
+            ),
+            (
+                InstallState::DetectingDriver { until },
+                one(
+                    "Аудиослужба macOS перезапустилась. Ожидание устройства Sound-Babound Mic…",
+                    LineKind::Progress,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+                one(
+                    "Файлы драйвера скопированы, но аудиослужбу macOS не удалось \
+                     перезапустить. Чтобы завершить установку, перезагрузите Mac.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+                one(
+                    "Файлы драйвера скопированы, но Sound-Babound не смог подтвердить, что \
+                     аудиослужба macOS перезапустилась. Чтобы завершить установку, \
+                     перезагрузите Mac.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
+                one(
+                    "Файлы драйвера скопированы, но Sound-Babound не обнаружил устройство \
+                     Sound-Babound Mic. Чтобы завершить установку, перезагрузите Mac.",
+                    LineKind::Warning,
+                ),
+            ),
+        ];
+        for (state, expected) in cases {
+            let case = format!("{state:?}");
+            let kinds = |lines: Vec<(String, LineKind)>| -> Vec<LineKind> {
+                lines.into_iter().map(|(_, kind)| kind).collect()
+            };
+            assert_eq!(
+                kinds(lines(state.clone(), Lang::En)),
+                kinds(expected.clone()),
+                "{case}"
+            );
+            assert_eq!(lines(state, Lang::Ru), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_russian_not_confirmed_texts_never_claim_a_working_driver() {
+        for (text, step) in [
+            (
+                Text::BlockRestartFailed,
+                "аудиослужбу macOS не удалось перезапустить",
+            ),
+            (
+                Text::BlockReplacementUnconfirmed,
+                "не смог подтвердить, что аудиослужба macOS перезапустилась",
+            ),
+            (Text::BlockDeviceNotDetected, "не обнаружил устройство"),
+        ] {
+            let text = text.render(Lang::Ru);
+            assert!(text.starts_with("Файлы драйвера скопированы"), "{text}");
+            assert!(text.contains(step), "{text}");
+            assert!(text.contains("перезагрузите Mac"), "{text}");
+            let lower = text.to_lowercase();
+            for claim in ["установлен ", "установлен.", "работает", "готов"]
+            {
+                assert!(!lower.contains(claim), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_russian_driver_approval_keeps_both_warnings() {
+        let approval = Text::BlockDriverApproval.render(Lang::Ru);
+        assert!(approval.contains("пароль администратора"), "{approval}");
+        assert!(
+            approval.contains("весь звук на Mac ненадолго прервётся"),
+            "{approval}"
+        );
+        let view = super::block(
+            &mac_target(),
+            Presence::Absent,
+            &DRIVER,
+            Offer::Button,
+            InstallActivity::Idle,
+            Lang::Ru,
+        )
+        .expect("shown");
+        assert!(view.lines().contains(&Line::Text(approval)));
+    }
+
+    #[test]
+    fn the_russian_failure_facts_match_the_english_ones() {
+        let no_privileges = Text::BlockNoPrivileges.render(Lang::Ru);
+        assert!(no_privileges.contains("прав администратора"));
+        assert!(no_privileges.contains("ничего не установлено"));
+        let step = driver_failed_text(TxStep::Copy).render(Lang::Ru);
+        assert!(step.contains("«копирование»"), "{step}");
+        assert!(
+            step.contains("установленный драйвер оставлен как был"),
+            "{step}"
+        );
+        // A recognized step is named in Russian, never by its wire word.
+        for tx in TxStep::ALL {
+            let text = driver_failed_text(tx).render(Lang::Ru);
+            assert!(!text.contains(tx.as_str()), "{text}");
+            assert!(
+                driver_failed_text(tx)
+                    .render(Lang::En)
+                    .contains(&format!("the {} step", tx.as_str()))
+            );
+        }
+        let restart = Text::BlockRestartNeeded.render(Lang::Ru);
+        assert!(restart.contains("Перезагрузите Windows"), "{restart}");
+        assert!(!restart.contains("установлен "), "{restart}");
+    }
+
+    /// Every unknown cause, in Russian, still says that it is unknown
+    /// whether the files were copied, and keeps the installer's own output
+    /// and codes as they are.
+    #[test]
+    fn the_russian_unknown_lines_say_the_copy_is_unknown() {
+        for (cause, kept) in [
+            (
+                UnknownCause::Exited {
+                    code: 2,
+                    excerpt: Excerpt("boom".to_owned()),
+                },
+                vec!["2", "boom"],
+            ),
+            (
+                UnknownCause::Exited {
+                    code: 2,
+                    excerpt: Excerpt(String::new()),
+                },
+                vec!["2", "нет вывода"],
+            ),
+            (
+                UnknownCause::Signal {
+                    excerpt: Excerpt("killed".to_owned()),
+                },
+                vec!["killed"],
+            ),
+            (UnknownCause::NoResult, vec![]),
+            (
+                UnknownCause::UnexpectedOutput {
+                    excerpt: "SBOSA1 what".to_owned(),
+                },
+                vec!["SBOSA1 what"],
+            ),
+            (
+                UnknownCause::UnreadableResult {
+                    excerpt: "SBTX1 committed x".to_owned(),
+                },
+                vec!["SBTX1 committed x"],
+            ),
+            (
+                UnknownCause::AuthorizationFailed {
+                    code: "-60008".to_owned(),
+                    excerpt: "no rights".to_owned(),
+                },
+                vec!["-60008", "no rights"],
+            ),
+            (UnknownCause::RunnerEnded, vec![]),
+        ] {
+            let text = commit_unknown_text(&cause).render(Lang::Ru);
+            assert!(
+                text.starts_with(
+                    "Результат установщика неизвестен, поэтому неизвестно, были ли \
+                     скопированы файлы драйвера: "
+                ),
+                "{text}"
+            );
+            for kept in kept {
+                assert!(text.contains(kept), "{kept} missing from {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_russian_blocks_and_note() {
+        let render = |setup: &DeviceSetup, offer| {
+            super::block(
+                &default_target(),
+                Presence::Absent,
+                setup,
+                offer,
+                InstallActivity::Idle,
+                Lang::Ru,
+            )
+            .expect("shown")
+        };
+        let intro = "Для «Микрофона в звонок» нужен виртуальный аудиокабель: приложение \
+                     воспроизводит в него звук, а приложение для звонков записывает из него, \
+                     как из микрофона.";
+        assert_eq!(
+            render(&DeviceSetup::VbCable, Offer::Button),
+            BlockView::Platform {
+                lines: vec![
+                    Line::Text(intro.to_owned()),
+                    Line::TextWithLink {
+                        text: "Его даёт VB-CABLE, виртуальный аудиокабель от VB-Audio. Он \
+                               распространяется как donationware:"
+                            .to_owned(),
+                        link: "www.vb-cable.com".to_owned(),
+                        url: VB_CABLE_URL,
+                    },
+                    Line::Text(
+                        "Windows попросит подтверждения администратора, и может понадобиться \
+                         перезагрузка Windows."
+                            .to_owned()
+                    ),
+                    Line::Text(
+                        "Когда установка закончится, «Микрофон в звонок» включится.".to_owned()
+                    ),
+                ],
+                offer: Some(Offer::Button),
+            }
+        );
+        let link = render(&DeviceSetup::VbCable, Offer::Link);
+        assert_eq!(
+            link.lines().last(),
+            Some(&Line::Text(
+                "Когда он будет установлен, «Микрофон в звонок» можно будет включить.".to_owned()
+            ))
+        );
+        assert_eq!(
+            render(&DRIVER, Offer::Button).lines()[1..],
+            [
+                Line::Text(
+                    "Его даёт Sound-Babound Mic, собственный аудиодрайвер приложения. Он \
+                     поставляется вместе с приложением."
+                        .to_owned()
+                ),
+                Line::Text(Text::BlockDriverApproval.render(Lang::Ru)),
+                Line::Text("Когда установка закончится, «Микрофон в звонок» включится.".to_owned()),
+            ]
+        );
+        // The hint is capitalized as a Russian sentence.
+        assert_eq!(
+            render(&DRIVER, Offer::Link).lines()[1],
+            Line::Text(
+                "Установите драйвер Sound-Babound Mic (scripts/install-driver-macos.sh), затем \
+                 выберите «Sound-Babound Mic» в качестве микрофона в приложении для звонков."
+                    .to_owned()
+            )
+        );
+        let custom = super::block(
+            &DeviceTarget {
+                pattern: "Speakers".to_owned(),
+                prefer: None,
+                explicit: true,
+            },
+            Presence::Absent,
+            &DeviceSetup::VbCable,
+            Offer::Button,
+            InstallActivity::Idle,
+            Lang::Ru,
+        )
+        .expect("shown");
+        assert_eq!(
+            custom.lines()[1],
+            Line::Text(
+                "Не найдено устройство вывода, в названии которого есть \"Speakers\". Это \
+                 виртуальное устройство, которое указано в [mic] virtual_device в конфигурации."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            super::install_button_text(&DRIVER).render(Lang::Ru),
+            "Установить Sound-Babound Mic"
+        );
+        assert_eq!(
+            super::install_button_text(&DeviceSetup::VbCable).render(Lang::Ru),
+            "Установить VB-CABLE"
+        );
+        let note = PostInstallNote {
+            enable_error: Some(crate::test_support::read_only_config()),
+            capture_denied: true,
+        };
+        assert_eq!(
+            note.lines(&DRIVER, Lang::Ru),
+            NoteLines {
+                text: "Sound-Babound Mic установлен. В приложении для звонков выберите \
+                       «Sound-Babound Mic» в качестве микрофона."
+                    .to_owned(),
+                denied: Some(
+                    "У Sound-Babound нет доступа к вашему микрофону, поэтому в звонке слышны \
+                     только звуки. Разрешите доступ в Системных настройках: \
+                     Конфиденциальность и безопасность, Микрофон."
+                        .to_owned()
+                ),
+                failed: Some(
+                    "Не удалось включить «Микрофон в звонок»: не удалось записать \
+                     конфигурацию /cfg/config.toml: read-only file system"
+                        .to_owned()
+                ),
+            }
+        );
+        assert_eq!(
+            note.lines(&DeviceSetup::VbCable, Lang::En),
+            NoteLines {
+                text: en(Text::NoteVbCableInstalled).to_owned(),
+                denied: Some(en(Text::NoteMicAccessDenied).to_owned()),
+                failed: Some(format!(
+                    "\"Mic to call\" could not be turned on: {}",
+                    crate::test_support::READ_ONLY_TEXT
+                )),
+            }
+        );
+        assert_eq!(
+            PostInstallNote::default()
+                .lines(&DeviceSetup::VbCable, Lang::Ru)
+                .text,
+            "VB-CABLE установлен. В приложении для звонков выберите «CABLE Output» в качестве \
+             микрофона."
+        );
+    }
+
+    /// Each platform's setup hint, in both languages.
+    #[test]
+    fn each_platform_s_setup_hint_in_both_languages() {
+        for (hint, english, russian) in [
+            (
+                Text::MicHintMacos,
+                "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), then \
+                 choose \"Sound-Babound Mic\" as the microphone in the call app",
+                "установите драйвер Sound-Babound Mic (scripts/install-driver-macos.sh), затем \
+                 выберите «Sound-Babound Mic» в качестве микрофона в приложении для звонков",
+            ),
+            (
+                Text::MicHintWindows,
+                "install VB-CABLE from the Sound-Babound window (or from www.vb-cable.com), then \
+                 choose \"CABLE Output\" as the microphone in the call app",
+                "установите VB-CABLE из окна Sound-Babound (или с www.vb-cable.com), затем \
+                 выберите «CABLE Output» в качестве микрофона в приложении для звонков",
+            ),
+            (
+                Text::MicHintLinux,
+                "choose \"Sound-Babound Mic\" as the microphone in the call app",
+                "выберите «Sound-Babound Mic» в качестве микрофона в приложении для звонков",
+            ),
+            (
+                Text::MicHintOther,
+                "set [mic] virtual_device to a virtual audio cable's playback device",
+                "укажите в [mic] virtual_device устройство воспроизведения виртуального \
+                 аудиокабеля",
+            ),
+        ] {
+            assert_eq!(hint.render(Lang::En), english);
+            assert_eq!(hint.render(Lang::Ru), russian);
+            for (lang, text) in [(Lang::En, english), (Lang::Ru, russian)] {
+                let view = super::block(
+                    &default_target(),
+                    Presence::Absent,
+                    &DeviceSetup::Hint(hint.clone()),
+                    Offer::Link,
+                    InstallActivity::Idle,
+                    lang,
+                )
+                .expect("shown");
+                assert_eq!(view.lines()[1], Line::Text(capitalized(text)));
+            }
+        }
     }
 }

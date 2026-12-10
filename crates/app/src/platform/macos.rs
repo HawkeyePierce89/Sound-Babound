@@ -7,14 +7,16 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{ClassType, MainThreadMarker, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_avf_audio::{AVAudioApplication, AVAudioApplicationRecordPermission};
-use objc2_foundation::NSAppleEventManager;
+use objc2_foundation::{NSAppleEventManager, NSLocale};
 use tray_icon::TrayIconBuilder;
 use winit::event_loop::{ActiveEventLoop, EventLoopBuilder};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
 use super::{DeviceSetup, HotkeyKeys, HotkeyStyle, MicrophoneAccess};
 use crate::install::manifest::Arch;
+use crate::lang::Lang;
 use crate::lifecycle::OpenPlatform;
+use crate::text::Text;
 use crate::tray::{TrayHost, TrayModel};
 use crate::tray_menu::IconTray;
 
@@ -168,10 +170,16 @@ pub fn virtual_input_exclusions(pattern: &str) -> Vec<String> {
     vec![pattern.to_string()]
 }
 
+/// The UI language: the first of the user's preferred languages
+/// (`NSLocale.preferredLanguages`).
+pub fn system_language() -> Lang {
+    let preferred = NSLocale::preferredLanguages();
+    Lang::from_preferred(preferred.firstObject().map(|tag| tag.to_string()))
+}
+
 /// What the user does to get the virtual microphone.
-pub fn virtual_mic_hint() -> &'static str {
-    "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), then choose \
-     \"Sound-Babound Mic\" as the microphone in the call app"
+pub fn virtual_mic_hint() -> Text {
+    Text::MicHintMacos
 }
 
 /// How the user gets the virtual microphone: the driver the app bundle
@@ -183,15 +191,14 @@ pub fn virtual_device_setup() -> DeviceSetup {
 }
 
 /// The tray status when no output matches the virtual device pattern.
-pub fn virtual_mic_not_found() -> &'static str {
-    "not found, install the Sound-Babound Mic driver"
+pub fn virtual_mic_not_found() -> Text {
+    Text::MicNotFoundMacos
 }
 
 /// What `mic-check` suggests when no output matches the virtual device
 /// pattern.
-pub fn virtual_device_missing_hint() -> &'static str {
-    "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh); BlackHole or another \
-     virtual cable still works: set [mic] virtual_device to its output"
+pub fn virtual_device_missing_hint() -> Text {
+    Text::MissingHintMacos
 }
 
 /// The app's microphone permission. `AVAudioApplication` exists from
@@ -323,8 +330,19 @@ mod tests {
             ["Sound-Babound Mic"]
         );
         assert_eq!(virtual_input_exclusions("BlackHole"), ["BlackHole"]);
-        assert!(virtual_mic_hint().contains("scripts/install-driver-macos.sh"));
-        assert!(virtual_mic_hint().contains("\"Sound-Babound Mic\" as the microphone"));
+        assert_eq!(virtual_mic_hint(), Text::MicHintMacos);
+        let hint = virtual_mic_hint().render(Lang::En);
+        assert!(hint.contains("scripts/install-driver-macos.sh"), "{hint}");
+        assert!(
+            hint.contains("\"Sound-Babound Mic\" as the microphone"),
+            "{hint}"
+        );
+        let hint = virtual_mic_hint().render(Lang::Ru);
+        assert!(hint.contains("scripts/install-driver-macos.sh"), "{hint}");
+        assert!(
+            hint.contains("«Sound-Babound Mic» в качестве микрофона"),
+            "{hint}"
+        );
         assert_eq!(
             virtual_device_setup(),
             DeviceSetup::Driver {
@@ -332,10 +350,15 @@ mod tests {
             }
         );
         assert_eq!(
-            virtual_mic_not_found(),
+            virtual_mic_not_found().render(Lang::En),
             "not found, install the Sound-Babound Mic driver"
         );
-        let missing = virtual_device_missing_hint();
+        assert_eq!(
+            virtual_mic_not_found().render(Lang::Ru),
+            "не найден, установите драйвер Sound-Babound Mic"
+        );
+        assert_eq!(virtual_device_missing_hint(), Text::MissingHintMacos);
+        let missing = virtual_device_missing_hint().render(Lang::En);
         assert!(
             missing.contains("install the Sound-Babound Mic driver"),
             "{missing}"

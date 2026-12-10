@@ -27,7 +27,6 @@ use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
-use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
     Align, CentralPanel, Color32, Event, FontSelection, Frame, Label, Layout, Margin, Panel, Rect,
@@ -35,32 +34,32 @@ use egui::{
     UiBuilder, Vec2, WidgetText,
 };
 
-use crate::config_edit::ConfigEdit;
+use crate::config_edit::{ConfigEdit, EditFailure};
 use crate::controller::Invalidated;
 use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
 use crate::install;
 use crate::install::flow::InstallView;
+use crate::lang::Lang;
 use crate::mic_report::ProbeResult;
 use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
+use crate::text::Text;
 use crate::tray::{Indicator, mic_indicator};
 use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, ExitReport};
 use crate::window::device_block::{
-    self, BlockView, DOWNLOAD_LINK_TEXT, Line, LineKind, MIC_ACCESS_DENIED_NOTE, Offer,
-    PostInstallNote, VB_CABLE_URL,
+    self, BlockView, Line, LineKind, Offer, PostInstallNote, VB_CABLE_URL,
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, HOTKEY_WIDTH, ITEM_GAP, MARGIN,
-    MESSAGE_BAR_PADDING, PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP,
-    VolumeColumns, columns, elide_end, elide_middle, message_bar_height, notices_cap, report_cap,
-    volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, ITEM_GAP, MARGIN, MESSAGE_BAR_PADDING,
+    PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, Widths,
+    columns, elide_end, elide_middle, message_bar_height, notices_cap, report_cap, volume_columns,
 };
 use crate::window::model::{
-    AUDIO_EXTENSIONS, Problem, REFUSED_TEXT, RowView, SLIDER_MAX, Snapshot, VolumeControl,
-    WindowModel, percent_text,
+    AUDIO_EXTENSIONS, Problem, RowView, SLIDER_MAX, Snapshot, VolumeControl, WindowModel,
+    percent_text,
 };
 use crate::window::report::{ReportPanel, ReportText};
 use crate::window::style::{
@@ -72,130 +71,17 @@ use crate::window::tokens::{self, Token};
 use theme::Tips as _;
 use widgets::Icon;
 
-/// The window's title, also its heading.
-pub const TITLE: &str = "Sound-Babound";
-
-/// The notice shown where global hotkeys cannot work.
-pub const WAYLAND_NOTICE: &str = "Global hotkeys are not available in this Wayland session. \
-     Play sounds from the tray menu or with the Play buttons.";
-
-/// The volume panel's "Sounds" row.
-const SOUNDS_LABEL: &str = "Sounds";
-
-/// The "Sounds" row's tooltip.
-const SOUNDS_TOOLTIP: &str = "The volume of every sound, on this computer and in the call, \
-     the Play buttons included; your microphone does not change.";
-
-/// The volume panel's "Sounds in call" row.
-const CALL_SOUNDS_LABEL: &str = "Sounds in call";
-
-/// The "Sounds in call" row's tooltip.
-const CALL_SOUNDS_TOOLTIP: &str = "How loud the sounds are in the call, on top of Sounds; \
-     what you hear on this computer does not change.";
-
-/// The volume panel's "My mic in call" row.
-const CALL_MIC_LABEL: &str = "My mic in call";
-
-/// The "My mic in call" row's tooltip.
-const CALL_MIC_TOOLTIP: &str = "How loud your microphone is in the call; \
-     the sounds and what you hear on this computer do not change.";
-
-/// The hotkey field's tooltip.
-const HOTKEY_TOOLTIP: &str = "Click, then press the hotkey. Escape clears it; \
-     clicking the field again or elsewhere cancels.";
-
 /// The padding of the banner's error inset, on each side.
 const INSET_PADDING: f32 = 8.0;
 
 /// The gap between a settings row's label and its muted line.
 const LABEL_GAP: f32 = 4.0;
 
-/// The notice cards' accesskit labels (never drawn).
-const BANNER_LABEL: &str = "Config error";
-const BLOCK_LABEL: &str = "Virtual audio cable";
-const NOTE_LABEL: &str = "Installed";
-
-/// The Play button's tooltip.
-const PLAY_TOOLTIP: &str = "Plays the sound on this computer's default output only, \
-     never into the call, at the Sounds volume.";
-
-/// The "Mic to call" box.
-const MIC_BOX_LABEL: &str = "Mic to call";
-
-/// The "Mic to call" box's tooltip.
-const MIC_BOX_TOOLTIP: &str = "Sends the sounds, and your microphone, into the call";
-
-/// The settings view's heading, also the header's switch to it.
-const SETTINGS: &str = "Settings";
-
-/// The settings switch's tooltip.
-const SETTINGS_TOOLTIP: &str = "Shows the settings; click again for the sound list";
-
-/// The report panel before its first result.
-const CHECKING: &str = "Checking…";
-
-/// After the volume panel's "Mic to call" caption while the mic is off.
-const MIC_OFF_SUFFIX: &str = "off";
-
 /// The report inset's padding, on each side.
 const REPORT_PADDING: f32 = 8.0;
 
-/// The broken-config banner's text.
-const BROKEN_TEXT: &str =
-    "The config file could not be loaded. Nothing can be changed until it loads.";
-
-/// The banner's Reload button.
-const RELOAD: &str = "Reload";
-
-/// The dismiss button's tooltip.
-const DISMISS: &str = "Dismiss";
-
-/// The "Add sound…" button.
-const ADD_SOUND: &str = "Add sound…";
-
-/// The list toolbar's caption (shown upper-cased, with the row count).
-const LIST_CAPTION: &str = "Sounds";
-
 /// The name field's horizontal padding, in points.
 const NAME_PADDING: i8 = 6;
-
-/// The "Add sound…" button's tooltip.
-const ADD_SOUND_TOOLTIP: &str = "Adds an audio file (WAV, FLAC, OGG or MP3) as a new sound";
-
-/// A row's Play button.
-const PLAY: &str = "Play";
-
-/// A row's Play button while it plays.
-const STOP: &str = "Stop";
-
-/// A row's remove button, as accesskit reads it (only a cross is drawn).
-const REMOVE: &str = "Remove";
-
-/// The remove button's tooltip.
-const REMOVE_TOOLTIP: &str = "Removes this sound from the list";
-
-/// The settings view's "Minimize to tray" box.
-const MINIMIZE_LABEL: &str = "Minimize to tray";
-
-/// The "Minimize to tray" box's tooltip.
-const MINIMIZE_TOOLTIP: &str =
-    "On: closing the window keeps the app running in the tray. Off: closing the window quits.";
-
-/// The label of the Stop all hotkey field.
-const STOP_ALL_LABEL: &str = "Stop all hotkey";
-
-/// The muted line under the Stop all hotkey's label.
-const STOP_ALL_HELP: &str = "Stops every sound that is playing. \
-     Click the field, then press the hotkey; Escape clears it.";
-
-/// A hotkey field until its capture is armed.
-const WAITING: &str = "Waiting…";
-
-/// A hotkey field while its capture is armed.
-const PRESS_A_KEY: &str = "Press a key…";
-
-/// A hotkey field without a binding.
-const NO_HOTKEY: &str = "None";
 
 /// What the view needs from the shell: the committed state and the calls
 /// that change it.
@@ -204,9 +90,9 @@ pub trait WindowHost {
     fn snapshot(&self) -> Snapshot<'_>;
     /// Saves and applies an edit (`Controller::edit`, plus whatever the
     /// shell refreshes after it, such as the tray menu).
-    fn edit(&mut self, edit: ConfigEdit) -> Result<()>;
+    fn edit(&mut self, edit: ConfigEdit) -> Result<(), EditFailure>;
     /// Re-reads the config file (`Controller::reload`).
-    fn reload(&mut self) -> Result<Invalidated>;
+    fn reload(&mut self) -> Result<Invalidated, EditFailure>;
     /// Suspends the hotkeys (`Controller::suspend`), then posts the
     /// capture's ack through the loop, which comes back as
     /// [`WindowView::capture_ack`].
@@ -237,7 +123,7 @@ pub trait WindowHost {
 }
 
 /// What the view takes from the platform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewPlatform {
     /// How hotkeys are spelled.
     pub style: HotkeyStyle,
@@ -246,34 +132,38 @@ pub struct ViewPlatform {
     /// Whether global hotkeys work (false on Wayland: a notice says so).
     pub hotkeys_supported: bool,
     /// The report's advice for a virtual device that is not found.
-    pub missing_hint: &'static str,
+    pub missing_hint: Text,
     /// How the user gets the virtual device (the missing-device block).
     pub setup: DeviceSetup,
     /// What the missing-device block offers on a platform that installs
     /// its device (VB-CABLE or the driver).
     pub offer: Offer,
+    /// The UI language, chosen at startup.
+    pub lang: Lang,
 }
 
 impl ViewPlatform {
     /// The running platform's. `driver_payload` says whether the bundled
-    /// driver matched its manifest at startup (macOS).
-    pub fn current(driver_payload: bool) -> ViewPlatform {
+    /// driver matched its manifest at startup (macOS); `lang` is the
+    /// language the shell chose at startup.
+    pub fn current(driver_payload: bool, lang: Lang) -> ViewPlatform {
         let setup = platform::virtual_device_setup();
         ViewPlatform {
+            lang,
             style: platform::hotkey_style(),
             keys: platform::hotkey_keys(),
             hotkeys_supported: platform::global_hotkeys_supported(),
             missing_hint: platform::virtual_device_missing_hint(),
-            setup,
             offer: platform_offer(
-                setup,
+                &setup,
                 Installable {
                     pack_embedded: install::embedded_pack().is_some(),
                     one_click_supported: platform::one_click_install_supported(),
                     driver_payload,
-                    driver_backend: platform::driver_backend().is_some(),
+                    driver_backend: platform::driver_backend(lang).is_some(),
                 },
             ),
+            setup,
         }
     }
 }
@@ -294,7 +184,7 @@ pub struct Installable {
 /// The missing-device block's offer for `setup`: the driver's button needs
 /// a matching payload and a backend, VB-CABLE's an embedded pack and a
 /// machine that runs its setup. Pure.
-pub fn platform_offer(setup: DeviceSetup, can: Installable) -> Offer {
+pub fn platform_offer(setup: &DeviceSetup, can: Installable) -> Offer {
     match setup {
         DeviceSetup::Driver { .. } => device_block::offer(can.driver_payload, can.driver_backend),
         DeviceSetup::VbCable | DeviceSetup::Hint(_) => {
@@ -400,7 +290,7 @@ pub struct WindowView<S> {
     last_install_button: Option<(egui::Rect, bool)>,
     /// The install button's text the last frame drew.
     #[cfg(test)]
-    last_install_button_text: Option<&'static str>,
+    last_install_button_text: Option<String>,
     /// The install's lines the last frame drew in the block.
     #[cfg(test)]
     last_install_lines: Vec<String>,
@@ -483,6 +373,8 @@ struct SettingsRecord {
 #[derive(Debug, Clone, PartialEq)]
 struct BannerRecord {
     card: egui::Rect,
+    /// The error as the inset shows it.
+    error: String,
     /// The error's danger-soft inset.
     inset: egui::Rect,
     /// The path as shown, its tooltip (the full path when the view or
@@ -560,7 +452,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             model: WindowModel::new(host.snapshot(), platform.style),
             capture: HotkeyCapture::new(),
             auditions,
-            report: ReportPanel::new(platform.missing_hint),
+            report: ReportPanel::new(platform.missing_hint.clone(), platform.lang),
             platform,
             page: Page::List,
             message: None,
@@ -667,8 +559,8 @@ impl<S: AuditionSpawner> WindowView<S> {
 
     /// An audition's child exited; a failure's message is shown.
     pub fn audition_exited(&mut self, id: u64, report: ExitReport) {
-        if let Some(message) = self.auditions.exited(id, report) {
-            self.message = Some(message);
+        if let Some(failure) = self.auditions.exited(id, report) {
+            self.message = Some(failure.render(self.platform.lang));
         }
     }
 
@@ -691,7 +583,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         match self.model.add_file(&path) {
             Ok(Some(edit)) => self.apply(edit, host),
             Ok(None) => {}
-            Err(message) => self.message = Some(message),
+            Err(err) => self.message = Some(err.text().render(self.platform.lang)),
         }
     }
 
@@ -767,9 +659,10 @@ impl<S: AuditionSpawner> WindowView<S> {
         let block = device_block::block(
             &host.snapshot().map.mic().target(),
             presence,
-            self.platform.setup,
+            &self.platform.setup,
             self.platform.offer,
             device_block::activity(&install.state),
+            self.platform.lang,
         );
         let note = host.note();
         let window_height = ui.max_rect().height();
@@ -953,7 +846,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 match self.auditions.toggle(id, &name, source, volume) {
                     Ok(()) if self.auditions.playing().is_some() => self.message = None,
                     Ok(()) => {}
-                    Err(message) => self.message = Some(message),
+                    Err(err) => self.message = Some(err.text().render(self.platform.lang)),
                 }
             }
             Intent::AddSound => {
@@ -969,7 +862,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                         true
                     }
                     Err(err) => {
-                        self.message = Some(format!("{err:#}"));
+                        self.message = Some(err.text().render(self.platform.lang));
                         false
                     }
                 };
@@ -1004,7 +897,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     fn apply(&mut self, edit: ConfigEdit, host: &mut impl WindowHost) {
         match host.edit(edit) {
             Ok(()) => self.message = None,
-            Err(err) => self.message = Some(format!("{err:#}")),
+            Err(err) => self.message = Some(err.text().render(self.platform.lang)),
         }
         self.report.invalidate();
         self.refresh(host);
@@ -1111,16 +1004,18 @@ impl<S: AuditionSpawner> WindowView<S> {
     ) {
         let enabled = self.model.mic_enabled();
         let indicator = mic_indicator(enabled, status);
+        let mic_box_label = Text::MicBox.render(self.platform.lang);
+        let settings = Text::Settings.render(self.platform.lang);
         ui.horizontal(|ui| {
-            ui.heading(TITLE);
+            ui.heading(Text::WindowTitle.render(self.platform.lang));
             ui.add_space(COLUMN_GAP);
             let mut on = enabled;
             let box_enabled = self.model.editable() && toggle.allowed;
             let mut mic_box = ui
-                .add_enabled(box_enabled, widgets::checkbox(&mut on, MIC_BOX_LABEL))
-                .tip(MIC_BOX_TOOLTIP);
+                .add_enabled(box_enabled, widgets::checkbox(&mut on, &mic_box_label))
+                .tip(&Text::MicBoxTooltip.render(self.platform.lang));
             if let Some(reason) = toggle.refusal {
-                mic_box = mic_box.disabled_tip(reason);
+                mic_box = mic_box.disabled_tip(&reason.text().render(self.platform.lang));
             }
             #[cfg(test)]
             {
@@ -1132,12 +1027,13 @@ impl<S: AuditionSpawner> WindowView<S> {
                 intents.push(Intent::Edit(edit));
             }
             let active = self.page == Page::Settings;
-            let switch = widgets::button(ButtonKind::SettingsSwitch { active }, None, SETTINGS);
+            let switch = widgets::button(ButtonKind::SettingsSwitch { active }, None, &settings);
             let room = ui.available_width() - switch.width(ui) - ui.spacing().item_spacing.x;
             let look = chip_look(indicator.state, self.report.is_open());
-            let text = chip_text(&indicator);
-            let (chip, elided) = widgets::chip(ui, look, text, room.max(0.0));
-            let tooltip = chip_tooltip(text, elided);
+            let lang = self.platform.lang;
+            let text = chip_text(&indicator, lang);
+            let (chip, elided) = widgets::chip(ui, look, &text, room.max(0.0));
+            let tooltip = chip_tooltip(&text, &Text::ChipTooltip.render(lang), elided);
             let chip = chip.tip(&tooltip);
             #[cfg(test)]
             {
@@ -1148,7 +1044,11 @@ impl<S: AuditionSpawner> WindowView<S> {
                 intents.push(Intent::ToggleReport);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(switch).tip(SETTINGS_TOOLTIP).clicked() {
+                if ui
+                    .add(switch)
+                    .tip(&Text::SettingsTooltip.render(lang))
+                    .clicked()
+                {
                     intents.push(Intent::SwitchPage);
                 }
             });
@@ -1160,7 +1060,12 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
         if !self.platform.hotkeys_supported {
             let muted = token_color(ui, Token::TextMuted);
-            let _notice = ui.add(Label::new(RichText::new(WAYLAND_NOTICE).color(muted)).wrap());
+            let _notice = ui.add(
+                Label::new(
+                    RichText::new(Text::WaylandNotice.render(self.platform.lang)).color(muted),
+                )
+                .wrap(),
+            );
             #[cfg(test)]
             {
                 self.last_wayland = Some(_notice.rect);
@@ -1202,7 +1107,12 @@ impl<S: AuditionSpawner> WindowView<S> {
                                 let muted = token_color(ui, Token::TextMuted);
                                 ui.horizontal(|ui| {
                                     widgets::spinner(ui, Token::Accent);
-                                    ui.label(RichText::new(CHECKING).color(muted));
+                                    ui.label(
+                                        RichText::new(
+                                            Text::ReportChecking.render(self.platform.lang),
+                                        )
+                                        .color(muted),
+                                    );
                                 });
                                 true
                             }
@@ -1255,50 +1165,55 @@ impl<S: AuditionSpawner> WindowView<S> {
             return;
         };
         let text = token_color(ui, Token::Text);
-        let error = banner.error.to_owned();
+        let error = banner.error.text().render(self.platform.lang);
         let path = banner.path.display().to_string();
-        let _card = widgets::notice_card(ui, BANNER_LABEL, CardTone::Danger, |ui| {
-            ui.label(RichText::new(BROKEN_TEXT).color(text));
-            let mono = TextStyle::Monospace.resolve(ui.style());
-            let _inset = Frame::new()
-                .fill(token_color(ui, Token::DangerSoft))
-                .corner_radius(tokens::FIELD_RADIUS)
-                .inner_margin(INSET_PADDING)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let error = RichText::new(&error)
-                        .font(mono.clone())
-                        .color(token_color(ui, Token::Danger));
-                    ui.add(Label::new(error).wrap());
-                });
-            let row = ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), CONTROL_HEIGHT),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    // The path's start and its file name stay; the full
-                    // path is the tooltip when it is cut.
-                    let reload = widgets::button(ButtonKind::Secondary, None, RELOAD);
-                    let room = ui.available_width() - reload.width(ui) - COLUMN_GAP;
-                    let elided = elide_middle(&path, room.max(0.0), widgets::measure(ui, &mono));
-                    let muted = token_color(ui, Token::TextMuted);
-                    let shown = RichText::new(&elided.text).font(mono.clone()).color(muted);
-                    let (label, cut) = short_label(ui, shown, &path, elided.tooltip.is_some());
-                    let clicked = ui
-                        .with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(reload))
-                        .inner;
-                    if clicked.clicked() {
-                        intents.push(Intent::Reload);
-                    }
-                    (elided.text, cut, label.rect, room, clicked.rect)
-                },
-            );
-            (_inset.response.rect, row.inner)
-        });
+        let lang = self.platform.lang;
+        let reload_text = Text::ConfigReload.render(lang);
+        let _card =
+            widgets::notice_card(ui, &Text::BannerName.render(lang), CardTone::Danger, |ui| {
+                ui.label(RichText::new(Text::ConfigBroken.render(lang)).color(text));
+                let mono = TextStyle::Monospace.resolve(ui.style());
+                let _inset = Frame::new()
+                    .fill(token_color(ui, Token::DangerSoft))
+                    .corner_radius(tokens::FIELD_RADIUS)
+                    .inner_margin(INSET_PADDING)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let error = RichText::new(&error)
+                            .font(mono.clone())
+                            .color(token_color(ui, Token::Danger));
+                        ui.add(Label::new(error).wrap());
+                    });
+                let row = ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), CONTROL_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        // The path's start and its file name stay; the full
+                        // path is the tooltip when it is cut.
+                        let reload = widgets::button(ButtonKind::Secondary, None, &reload_text);
+                        let room = ui.available_width() - reload.width(ui) - COLUMN_GAP;
+                        let elided =
+                            elide_middle(&path, room.max(0.0), widgets::measure(ui, &mono));
+                        let muted = token_color(ui, Token::TextMuted);
+                        let shown = RichText::new(&elided.text).font(mono.clone()).color(muted);
+                        let (label, cut) = short_label(ui, shown, &path, elided.tooltip.is_some());
+                        let clicked = ui
+                            .with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(reload))
+                            .inner;
+                        if clicked.clicked() {
+                            intents.push(Intent::Reload);
+                        }
+                        (elided.text, cut, label.rect, room, clicked.rect)
+                    },
+                );
+                (_inset.response.rect, row.inner)
+            });
         #[cfg(test)]
         {
             let (inset, (shown, cut, path_rect, room, reload)) = _card.inner;
             self.last_banner = Some(BannerRecord {
                 card: _card.response.rect,
+                error,
                 inset,
                 path: shown,
                 path_tooltip: cut.then(|| path.clone()),
@@ -1331,69 +1246,76 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
         // An install's status shows in any block: the target may have
         // changed while its setup still runs.
-        let lines = device_block::install_lines(install);
+        let lines = device_block::install_lines(install, self.platform.lang);
         let block_style = TextStyle::Name(theme::BLOCK_STYLE.into());
-        let _frame = widgets::notice_card(ui, BLOCK_LABEL, lines.tone(), |ui| {
-            let text = token_color(ui, Token::Text);
-            let muted = token_color(ui, Token::TextMuted);
-            for (index, line) in block.lines().iter().enumerate() {
-                match line {
-                    // The first line says what is missing.
-                    Line::Text(line) if index == 0 => {
-                        ui.label(RichText::new(line.as_str()).color(text));
-                    }
-                    Line::Text(line) => {
-                        let line = RichText::new(line.as_str()).color(muted);
-                        ui.label(line.text_style(block_style.clone()));
-                    }
-                    // The link on its own line, so it never wraps.
-                    Line::TextWithLink { text, link, url } => {
-                        let line = RichText::new(*text).color(muted);
-                        ui.label(line.text_style(block_style.clone()));
-                        let link = widgets::link(link);
-                        let response = ui.add(link).tip(url);
-                        #[cfg(test)]
-                        self.last_block_links.push((*url, response.rect));
-                        if response.clicked() {
-                            intents.push(Intent::OpenUrl(url));
+        let _frame = widgets::notice_card(
+            ui,
+            &Text::BlockName.render(self.platform.lang),
+            lines.tone(),
+            |ui| {
+                let text = token_color(ui, Token::Text);
+                let muted = token_color(ui, Token::TextMuted);
+                for (index, line) in block.lines().iter().enumerate() {
+                    match line {
+                        // The first line says what is missing.
+                        Line::Text(line) if index == 0 => {
+                            ui.label(RichText::new(line.as_str()).color(text));
+                        }
+                        Line::Text(line) => {
+                            let line = RichText::new(line.as_str()).color(muted);
+                            ui.label(line.text_style(block_style.clone()));
+                        }
+                        // The link on its own line, so it never wraps.
+                        Line::TextWithLink { text, link, url } => {
+                            let line = RichText::new(text.as_str()).color(muted);
+                            ui.label(line.text_style(block_style.clone()));
+                            let link = widgets::link(link);
+                            let response = ui.add(link).tip(url);
+                            #[cfg(test)]
+                            self.last_block_links.push((*url, response.rect));
+                            if response.clicked() {
+                                intents.push(Intent::OpenUrl(url));
+                            }
                         }
                     }
                 }
-            }
-            for line in &lines.lines {
-                let look = status_line_look(line.kind);
-                widgets::status_line(ui, look, &line.text, ui.available_width());
-                #[cfg(test)]
-                self.last_install_lines.push(line.text.clone());
-            }
-            match block.offer() {
-                Some(Offer::Button) => {
-                    let text = device_block::install_button_text(self.platform.setup);
-                    let enabled = lines.button_enabled
-                        && device_block::startable(self.platform.setup, presence);
-                    let button = widgets::button(ButtonKind::Primary, None, text);
-                    let response = ui.add_enabled(enabled, button);
+                for line in &lines.lines {
+                    let look = status_line_look(line.kind);
+                    widgets::status_line(ui, look, &line.text, ui.available_width());
                     #[cfg(test)]
-                    {
-                        self.last_install_button = Some((response.rect, enabled));
-                        self.last_install_button_text = Some(text);
-                    }
-                    if response.clicked() {
-                        intents.push(Intent::StartInstall);
-                    }
+                    self.last_install_lines.push(line.text.clone());
                 }
-                Some(Offer::Link) => {
-                    let link = widgets::link(DOWNLOAD_LINK_TEXT);
-                    let response = ui.add(link).tip(VB_CABLE_URL);
-                    #[cfg(test)]
-                    self.last_block_links.push((VB_CABLE_URL, response.rect));
-                    if response.clicked() {
-                        intents.push(Intent::OpenUrl(VB_CABLE_URL));
+                match block.offer() {
+                    Some(Offer::Button) => {
+                        let text = device_block::install_button_text(&self.platform.setup)
+                            .render(self.platform.lang);
+                        let enabled = lines.button_enabled
+                            && device_block::startable(&self.platform.setup, presence);
+                        let button = widgets::button(ButtonKind::Primary, None, &text);
+                        let response = ui.add_enabled(enabled, button);
+                        #[cfg(test)]
+                        {
+                            self.last_install_button = Some((response.rect, enabled));
+                            self.last_install_button_text = Some(text);
+                        }
+                        if response.clicked() {
+                            intents.push(Intent::StartInstall);
+                        }
                     }
+                    Some(Offer::Link) => {
+                        let text = Text::BlockDownloadVbCable.render(self.platform.lang);
+                        let link = widgets::link(&text);
+                        let response = ui.add(link).tip(VB_CABLE_URL);
+                        #[cfg(test)]
+                        self.last_block_links.push((VB_CABLE_URL, response.rect));
+                        if response.clicked() {
+                            intents.push(Intent::OpenUrl(VB_CABLE_URL));
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
-            }
-        });
+            },
+        );
         #[cfg(test)]
         {
             self.last_block_rect = Some(_frame.response.rect);
@@ -1414,41 +1336,42 @@ impl<S: AuditionSpawner> WindowView<S> {
         let Some(note) = note else {
             return;
         };
-        let _frame = widgets::notice_card(ui, NOTE_LABEL, CardTone::Success, |ui| {
-            let text = device_block::note_text(self.platform.setup);
-            ui.label(RichText::new(text).color(token_color(ui, Token::Text)));
-            let denied = note.capture_denied.then_some(MIC_ACCESS_DENIED_NOTE);
-            if let Some(denied) = denied {
-                let look = status_line_look(LineKind::Warning);
-                widgets::status_line(ui, look, denied, ui.available_width());
-            }
-            let failed = note
-                .enable_error
-                .as_deref()
-                .map(device_block::enable_failed_text);
-            if let Some(text) = &failed {
-                let look = status_line_look(LineKind::Problem);
-                widgets::status_line(ui, look, text, ui.available_width());
-            }
-            let response = ui
-                .allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), CONTROL_HEIGHT),
-                    Layout::right_to_left(Align::Center),
-                    |ui| ui.add(widgets::button(ButtonKind::Secondary, None, DISMISS)),
-                )
-                .inner;
-            #[cfg(test)]
-            {
-                let lines = std::iter::once(text.to_owned())
-                    .chain(denied.map(str::to_owned))
-                    .chain(failed)
-                    .collect();
-                self.last_note = Some((lines, response.rect));
-            }
-            if response.clicked() {
-                intents.push(Intent::DismissNote);
-            }
-        });
+        let dismiss = Text::Dismiss.render(self.platform.lang);
+        let _frame = widgets::notice_card(
+            ui,
+            &Text::NoteName.render(self.platform.lang),
+            CardTone::Success,
+            |ui| {
+                let lines = note.lines(&self.platform.setup, self.platform.lang);
+                ui.label(RichText::new(&lines.text).color(token_color(ui, Token::Text)));
+                if let Some(denied) = &lines.denied {
+                    let look = status_line_look(LineKind::Warning);
+                    widgets::status_line(ui, look, denied, ui.available_width());
+                }
+                if let Some(text) = &lines.failed {
+                    let look = status_line_look(LineKind::Problem);
+                    widgets::status_line(ui, look, text, ui.available_width());
+                }
+                let response = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), CONTROL_HEIGHT),
+                        Layout::right_to_left(Align::Center),
+                        |ui| ui.add(widgets::button(ButtonKind::Secondary, None, &dismiss)),
+                    )
+                    .inner;
+                #[cfg(test)]
+                {
+                    let lines = std::iter::once(lines.text)
+                        .chain(lines.denied)
+                        .chain(lines.failed)
+                        .collect();
+                    self.last_note = Some((lines, response.rect));
+                }
+                if response.clicked() {
+                    intents.push(Intent::DismissNote);
+                }
+            },
+        );
         #[cfg(test)]
         {
             self.last_note_rect = Some(_frame.response.rect);
@@ -1463,16 +1386,17 @@ impl<S: AuditionSpawner> WindowView<S> {
         let Some(message) = self.message.clone() else {
             return;
         };
+        let dismiss_text = Text::Dismiss.render(self.platform.lang);
         let _row = ui.horizontal(|ui| {
             widgets::icon(ui, Icon::Alert, Token::Danger);
-            let dismiss = widgets::cross_button(DISMISS).min_width(REMOVE_WIDTH);
+            let dismiss = widgets::cross_button(&dismiss_text).min_width(REMOVE_WIDTH);
             let gaps = 2.0 * ui.spacing().item_spacing.x;
             let room = ui.available_width() - dismiss.width(ui) - gaps;
             let (text, elided) = widgets::message_text(ui, &message, room);
             if elided {
                 text.tip(&message);
             }
-            let dismiss = ui.add(dismiss).tip(DISMISS);
+            let dismiss = ui.add(dismiss).tip(&dismiss_text);
             if dismiss.clicked() {
                 intents.push(Intent::DismissMessage);
             }
@@ -1499,19 +1423,21 @@ impl<S: AuditionSpawner> WindowView<S> {
         // the rows under it stop at the scroll gutter.
         let width = ui.available_width().max(0.0);
         let count = self.model.rows().len().to_string();
+        let lang = self.platform.lang;
+        let add_text = Text::AddSound.render(lang);
         let mut add = None;
         let _bar = ui.allocate_ui_with_layout(
             Vec2::new(width, CONTROL_HEIGHT),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_width(width);
-                widgets::caption(ui, LIST_CAPTION, Some(&count), false);
+                widgets::caption(ui, &Text::ListCaption.render(lang), Some(&count), false);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let button =
-                        widgets::button(ButtonKind::Secondary, Some(Icon::Plus), ADD_SOUND);
+                        widgets::button(ButtonKind::Secondary, Some(Icon::Plus), &add_text);
                     if ui
                         .add_enabled(self.model.editable() && !self.picker_open, button)
-                        .tip(ADD_SOUND_TOOLTIP)
+                        .tip(&Text::AddSoundTooltip.render(lang))
                         .clicked()
                     {
                         add = Some(Intent::AddSound);
@@ -1530,7 +1456,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     /// its right; it never scrolls horizontally.
     fn list(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
         let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
-        let columns = columns(width);
+        let columns = columns(width, self.platform.lang);
         self.last_columns = Some(columns);
         let rows = self.model.rows();
         #[cfg(test)]
@@ -1597,11 +1523,12 @@ impl<S: AuditionSpawner> WindowView<S> {
         let mut play = None;
         let play_rect = cell_rect(offsets.play, columns.play);
         in_cell(ui, "play", play_rect, &mut |ui| {
-            let button = widgets::play_button(playing).exact_width(columns.play);
+            let text = if playing { Text::Stop } else { Text::Play }.render(self.platform.lang);
+            let button = widgets::play_button(playing, &text).exact_width(columns.play);
             let response = ui.add_enabled(row.playable.is_ok(), button);
             let response = match &row.playable {
-                Ok(()) => response.tip(PLAY_TOOLTIP),
-                Err(reason) => response.disabled_tip(reason),
+                Ok(()) => response.tip(&Text::PlayTooltip.render(self.platform.lang)),
+                Err(reason) => response.disabled_tip(&reason.text().render(self.platform.lang)),
             };
             if response.clicked() {
                 play = Some(Intent::Audition(row.id));
@@ -1669,8 +1596,11 @@ impl<S: AuditionSpawner> WindowView<S> {
         if row.removable {
             in_cell(ui, "remove", remove_rect, &mut |ui| {
                 if ui
-                    .add(widgets::cross_button(REMOVE).min_width(columns.remove))
-                    .tip(REMOVE_TOOLTIP)
+                    .add(
+                        widgets::cross_button(&Text::Remove.render(self.platform.lang))
+                            .min_width(columns.remove),
+                    )
+                    .tip(&Text::RemoveTooltip.render(self.platform.lang))
                     .clicked()
                 {
                     remove = Some(Intent::Remove(row.id));
@@ -1686,7 +1616,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         let indent = offsets.name;
         let mut _under = Vec::new();
         for problem in &row.problems {
-            let text = self.model.describe(problem);
+            let text = self.model.describe(problem, self.platform.lang);
             _under.push(under_row(ui, indent, width, UnderRow::Problem, &text));
         }
         if row.refused {
@@ -1695,7 +1625,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 indent,
                 width,
                 UnderRow::Refused,
-                REFUSED_TEXT,
+                &Text::HotkeyRefused.render(self.platform.lang),
             ));
         }
 
@@ -1734,6 +1664,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     /// problem line and the "saved but unavailable" note with the list's
     /// dots).
     fn settings(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
+        let settings = Text::Settings.render(self.platform.lang);
         let _scroll = ScrollArea::vertical()
             .id_salt("settings")
             .auto_shrink([false, false])
@@ -1741,9 +1672,9 @@ impl<S: AuditionSpawner> WindowView<S> {
             .show(ui, |ui| {
                 let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
                 ui.set_width(width);
-                widgets::caption(ui, SETTINGS, None, false);
+                widgets::caption(ui, &settings, None, false);
                 ui.add_space(ITEM_GAP);
-                widgets::card(ui, SETTINGS, |ui| {
+                widgets::card(ui, &settings, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let padding = Margin::same(widgets::CARD_PADDING as i8);
                     let minimize = Frame::new()
@@ -1790,9 +1721,12 @@ impl<S: AuditionSpawner> WindowView<S> {
         if ui
             .add_enabled(
                 self.model.editable(),
-                widgets::checkbox(&mut minimize, MINIMIZE_LABEL),
+                widgets::checkbox(
+                    &mut minimize,
+                    &Text::MinimizeToTray.render(self.platform.lang),
+                ),
             )
-            .tip(MINIMIZE_TOOLTIP)
+            .tip(&Text::MinimizeTooltip.render(self.platform.lang))
             .changed()
             && let Some(edit) = self.model.set_minimize_to_tray(minimize)
         {
@@ -1801,7 +1735,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(widgets::CHECKBOX_LABEL_INDENT);
-            muted_lines(ui, MINIMIZE_TOOLTIP)
+            muted_lines(ui, &Text::MinimizeTooltip.render(self.platform.lang))
         })
         .inner
     }
@@ -1814,7 +1748,8 @@ impl<S: AuditionSpawner> WindowView<S> {
         let stop_all = self.model.stop_all();
         let width = ui.available_width();
         let top = ui.cursor().min;
-        let text_width = (width - HOTKEY_WIDTH - COLUMN_GAP).max(0.0);
+        let field_width = Widths::of(self.platform.lang).hotkey;
+        let text_width = (width - field_width - COLUMN_GAP).max(0.0);
         let text_rect = Rect::from_min_size(
             top,
             Vec2::new(text_width, ui.available_height().max(CONTROL_HEIGHT)),
@@ -1826,15 +1761,18 @@ impl<S: AuditionSpawner> WindowView<S> {
                 .layout(Layout::top_down(Align::Min)),
         );
         text_ui.spacing_mut().item_spacing.y = LABEL_GAP;
-        text_ui.label(RichText::new(STOP_ALL_LABEL).color(token_color(ui, Token::Text)));
-        let help = muted_lines(&mut text_ui, STOP_ALL_HELP);
+        text_ui.label(
+            RichText::new(Text::StopAllHotkey.render(self.platform.lang))
+                .color(token_color(ui, Token::Text)),
+        );
+        let help = muted_lines(&mut text_ui, &Text::StopAllHelp.render(self.platform.lang));
         let height = text_ui.min_rect().height().max(CONTROL_HEIGHT);
         let field_rect = Rect::from_min_size(
             egui::pos2(
-                top.x + width - HOTKEY_WIDTH,
+                top.x + width - field_width,
                 top.y + (height - CONTROL_HEIGHT) / 2.0,
             ),
-            Vec2::new(HOTKEY_WIDTH, CONTROL_HEIGHT),
+            Vec2::new(field_width, CONTROL_HEIGHT),
         );
         let mut field_ui = ui.new_child(
             UiBuilder::new()
@@ -1847,7 +1785,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             CaptureTarget::StopAll,
             &stop_all.hotkey_label,
             stop_all.hotkey_draft || stop_all.problem.is_some(),
-            HOTKEY_WIDTH,
+            field_width,
         ) {
             intents.push(Intent::Capture(CaptureTarget::StopAll));
         }
@@ -1855,11 +1793,19 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         let mut under = Vec::new();
         if let Some(problem) = stop_all.problem {
-            let text = self.model.describe(&Problem::Hotkey(problem));
+            let text = self
+                .model
+                .describe(&Problem::Hotkey(problem), self.platform.lang);
             under.push(under_row(ui, 0.0, width, UnderRow::Problem, &text));
         }
         if stop_all.refused {
-            under.push(under_row(ui, 0.0, width, UnderRow::Refused, REFUSED_TEXT));
+            under.push(under_row(
+                ui,
+                0.0,
+                width,
+                UnderRow::Refused,
+                &Text::HotkeyRefused.render(self.platform.lang),
+            ));
         }
         (field_rect, help, under)
     }
@@ -1871,11 +1817,13 @@ impl<S: AuditionSpawner> WindowView<S> {
     /// broken.
     fn volumes(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
         ui.set_width(ui.available_width());
-        let columns = volume_columns(ui.available_width());
+        let columns = volume_columns(ui.available_width(), self.platform.lang);
         ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, VOLUME_ROW_GAP);
         self.volume_row(ui, VolumeControl::Sounds, columns, false, intents);
         let off = !self.model.mic_enabled();
-        widgets::caption(ui, MIC_BOX_LABEL, off.then_some(MIC_OFF_SUFFIX), true);
+        let lang = self.platform.lang;
+        let suffix = off.then(|| Text::MicOffSuffix.render(lang));
+        widgets::caption(ui, &Text::MicBox.render(lang), suffix.as_deref(), true);
         for control in [VolumeControl::CallSounds, VolumeControl::CallMic] {
             self.volume_row(ui, control, columns, off, intents);
         }
@@ -1893,6 +1841,10 @@ impl<S: AuditionSpawner> WindowView<S> {
         intents: &mut Vec<Intent>,
     ) {
         let (label, tooltip) = volume_texts(control);
+        let (label, tooltip) = (
+            label.render(self.platform.lang),
+            tooltip.render(self.platform.lang),
+        );
         let volume = self.model.volume(control);
         let draft = self
             .volume_draft
@@ -1908,14 +1860,21 @@ impl<S: AuditionSpawner> WindowView<S> {
         let readout_ink = token_color(ui, look.readout());
         ui.horizontal(|ui| {
             sized_cell(ui, columns.label, CONTROL_HEIGHT, |ui| {
-                ui.label(RichText::new(label).color(label_ink)).tip(tooltip);
+                // The cell, before a label wider than it could grow it.
+                #[cfg(test)]
+                let cell = ui.max_rect();
+                let _response = ui
+                    .label(RichText::new(&label).color(label_ink))
+                    .tip(&tooltip);
+                #[cfg(test)]
+                widgets::record_label(&label, &_response, cell);
             });
             sized_cell(ui, columns.slider, CONTROL_HEIGHT, |ui| {
                 ui.spacing_mut().slider_width = columns.slider;
                 let mut position = draft.unwrap_or(volume.position);
                 let response =
                     widgets::volume_slider(ui, &mut position, SLIDER_MAX, editable, look)
-                        .tip(tooltip);
+                        .tip(&tooltip);
                 #[cfg(test)]
                 self.last_sliders.push(SliderRecord {
                     control,
@@ -1966,13 +1925,13 @@ impl<S: AuditionSpawner> WindowView<S> {
         let enabled = self.model.editable();
         let look = hotkey_field_look(capture, has_problem, label.is_empty(), enabled);
         let text = match look {
-            HotkeyFieldLook::Armed => PRESS_A_KEY,
-            HotkeyFieldLook::Requested => WAITING,
-            HotkeyFieldLook::Empty { .. } => NO_HOTKEY,
-            HotkeyFieldLook::Problem | HotkeyFieldLook::Binding { .. } => label,
+            HotkeyFieldLook::Armed => Text::HotkeyPressAKey.render(self.platform.lang),
+            HotkeyFieldLook::Requested => Text::HotkeyWaiting.render(self.platform.lang),
+            HotkeyFieldLook::Empty { .. } => Text::HotkeyNone.render(self.platform.lang),
+            HotkeyFieldLook::Problem | HotkeyFieldLook::Binding { .. } => label.to_owned(),
         };
-        ui.add_enabled(enabled, widgets::hotkey_field(look, text, width))
-            .tip(HOTKEY_TOOLTIP)
+        ui.add_enabled(enabled, widgets::hotkey_field(look, &text, width))
+            .tip(&Text::HotkeyTooltip.render(self.platform.lang))
             .clicked()
     }
 }
@@ -1985,17 +1944,17 @@ pub fn setup_context(ctx: &egui::Context) {
 }
 
 /// The label and the tooltip of `control`'s row. Pure.
-fn volume_texts(control: VolumeControl) -> (&'static str, &'static str) {
+fn volume_texts(control: VolumeControl) -> (Text, Text) {
     match control {
-        VolumeControl::Sounds => (SOUNDS_LABEL, SOUNDS_TOOLTIP),
-        VolumeControl::CallSounds => (CALL_SOUNDS_LABEL, CALL_SOUNDS_TOOLTIP),
-        VolumeControl::CallMic => (CALL_MIC_LABEL, CALL_MIC_TOOLTIP),
+        VolumeControl::Sounds => (Text::VolumeSounds, Text::VolumeSoundsTooltip),
+        VolumeControl::CallSounds => (Text::VolumeCallSounds, Text::VolumeCallSoundsTooltip),
+        VolumeControl::CallMic => (Text::VolumeCallMic, Text::VolumeCallMicTooltip),
     }
 }
 
-/// The indicator chip's text, beside its painted dot. Pure.
-pub fn chip_text(indicator: &Indicator) -> &str {
-    &indicator.text
+/// The indicator chip's text in `lang`, beside its painted dot. Pure.
+pub fn chip_text(indicator: &Indicator, lang: Lang) -> String {
+    indicator.text.render(lang)
 }
 
 /// A line under a list row (or the Stop all field): `indent` points in
@@ -2066,10 +2025,19 @@ fn token_color(ui: &Ui, token: Token) -> Color32 {
 
 /// The "Add sound…" picker: one audio file. The shell sets the window as
 /// its parent and creates its future on the loop thread.
-pub fn audio_file_dialog() -> rfd::AsyncFileDialog {
+pub fn audio_file_dialog(lang: Lang) -> rfd::AsyncFileDialog {
+    let (title, filter) = picker_texts(lang);
     rfd::AsyncFileDialog::new()
-        .set_title("Add sound")
-        .add_filter("Audio", AUDIO_EXTENSIONS)
+        .set_title(title)
+        .add_filter(filter, AUDIO_EXTENSIONS)
+}
+
+/// The picker's title and its filter's name in `lang`. Pure.
+pub fn picker_texts(lang: Lang) -> (String, String) {
+    (
+        Text::PickerTitle.render(lang),
+        Text::PickerFilter.render(lang),
+    )
 }
 
 /// Wakes the thread blocked in [`block_on`].

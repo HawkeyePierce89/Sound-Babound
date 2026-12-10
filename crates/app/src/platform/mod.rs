@@ -27,8 +27,8 @@ pub use linux::{
 pub use linux::{
     VirtualMic, attach_parent_console, create_virtual_mic, default_virtual_device,
     default_virtual_device_preference, global_hotkeys_supported, hotkey_keys, hotkey_style,
-    open_platform, start_tray, virtual_device_missing_hint, virtual_input_exclusions,
-    virtual_mic_hint, virtual_mic_not_found, with_activation_token,
+    open_platform, start_tray, system_language, virtual_device_missing_hint,
+    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found, with_activation_token,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{InstanceTransport, instance_endpoint};
@@ -37,8 +37,8 @@ pub use macos::{
     activate, attach_parent_console, default_virtual_device, default_virtual_device_preference,
     default_virtual_device_uid, hotkey_keys, hotkey_style, install_reopen_handler,
     microphone_access, native_arch, open_platform, prepare_event_loop, set_accessory, set_regular,
-    start_tray, virtual_device_missing_hint, virtual_device_setup, virtual_input_exclusions,
-    virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
+    start_tray, system_language, virtual_device_missing_hint, virtual_device_setup,
+    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found, with_tray_icon,
 };
 #[cfg(target_os = "macos")]
 pub use macos_driver::driver_backend;
@@ -47,8 +47,8 @@ pub use windows::{InstanceTransport, instance_endpoint};
 #[cfg(target_os = "windows")]
 pub use windows::{
     attach_parent_console, default_virtual_device, default_virtual_device_preference, hotkey_keys,
-    hotkey_style, open_platform, start_tray, virtual_device_missing_hint, virtual_input_exclusions,
-    virtual_mic_hint, virtual_mic_not_found,
+    hotkey_style, open_platform, start_tray, system_language, virtual_device_missing_hint,
+    virtual_input_exclusions, virtual_mic_hint, virtual_mic_not_found,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{one_click_install_supported, virtual_device_setup, window_owner};
@@ -69,7 +69,9 @@ pub fn driver_payload() -> Option<Result<DriverPayload, Unavailable>> {
 /// fails a driver install attempt just as a missing [`installer_os`] fails a
 /// VB-CABLE one.
 #[cfg(not(target_os = "macos"))]
-pub fn driver_backend() -> Option<Box<dyn crate::install::driver::DriverBackend>> {
+pub fn driver_backend(
+    _lang: crate::lang::Lang,
+) -> Option<Box<dyn crate::install::driver::DriverBackend>> {
     None
 }
 
@@ -89,11 +91,11 @@ pub fn detects_virtual_device() -> bool {
 
 /// How the user gets the virtual device the app plays into, for the main
 /// window's missing-device block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceSetup {
     /// Only advice: the platform's [`virtual_mic_hint`].
     #[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
-    Hint(&'static str),
+    Hint(crate::text::Text),
     /// VB-CABLE, which the app can install (Windows).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     VbCable,
@@ -101,7 +103,7 @@ pub enum DeviceSetup {
     /// can install (macOS). `hint` is the advice the block shows when the
     /// bundle carries no installable driver.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Driver { hint: &'static str },
+    Driver { hint: crate::text::Text },
 }
 
 /// On Linux and other OSes the block shows the platform's hint.
@@ -206,23 +208,29 @@ pub fn virtual_input_exclusions(pattern: &str) -> Vec<String> {
     vec![pattern.to_string()]
 }
 
+/// Fallback for every other OS: the UI language is English.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn system_language() -> crate::lang::Lang {
+    crate::lang::Lang::En
+}
+
 /// Fallback for every other OS.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn virtual_mic_hint() -> &'static str {
-    "set [mic] virtual_device to a virtual audio cable's playback device"
+pub fn virtual_mic_hint() -> crate::text::Text {
+    crate::text::Text::MicHintOther
 }
 
 /// Fallback for every other OS: the tray status when nothing matches.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn virtual_mic_not_found() -> &'static str {
-    "not found, check [mic] virtual_device"
+pub fn virtual_mic_not_found() -> crate::text::Text {
+    crate::text::Text::MicNotFoundOther
 }
 
 /// Fallback for every other OS: what `mic-check` suggests when nothing
 /// matches.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn virtual_device_missing_hint() -> &'static str {
-    "set [mic] virtual_device to a virtual audio cable's playback device"
+pub fn virtual_device_missing_hint() -> crate::text::Text {
+    crate::text::Text::MissingHintOther
 }
 
 /// Everywhere but Linux the app creates no virtual device: the user installs
@@ -496,6 +504,50 @@ fn activation_token(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<
         .into_iter()
         .filter_map(|key| var(key)?.into_string().ok())
         .find(|value| !value.is_empty())
+}
+
+/// The language tag of the POSIX locale, read through `var` (the raw
+/// bytes of an environment variable). The locale is the first non-empty of
+/// `LC_ALL`, `LC_MESSAGES` and `LANG`; none, or `C` or `POSIX` (with or
+/// without an encoding suffix), gives `None`, and `LANGUAGE` is then
+/// ignored, as gettext does. Otherwise a non-empty `LANGUAGE` decides: only
+/// its first non-empty colon-separated entry is decoded as UTF-8 (an
+/// invalid one, or separators only, give `None`). Without it, the locale
+/// itself, decoded, is the tag.
+#[cfg(any(target_os = "linux", test))]
+fn posix_language_tag(var: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(&var)
+        .find(|value| !value.is_empty())?;
+    let base = locale
+        .split(|byte| *byte == b'.')
+        .next()
+        .unwrap_or_default();
+    if base == b"C" || base == b"POSIX" {
+        return None;
+    }
+    match var("LANGUAGE").filter(|value| !value.is_empty()) {
+        Some(language) => {
+            let first = language
+                .split(|byte| *byte == b':')
+                .find(|entry| !entry.is_empty())?;
+            String::from_utf8(first.to_vec()).ok()
+        }
+        None => String::from_utf8(locale).ok(),
+    }
+}
+
+/// The first string of a Win32 multi-string (`REG_MULTI_SZ` style: strings
+/// each ended by a NUL, the list by an empty one): `None` for an empty
+/// list or a first string that is not valid UTF-16.
+#[cfg(any(target_os = "windows", test))]
+fn first_multi_sz(list: &[u16]) -> Option<String> {
+    let first = list.split(|unit| *unit == 0).next().unwrap_or_default();
+    if first.is_empty() {
+        return None;
+    }
+    String::from_utf16(first).ok()
 }
 
 /// The null sink the Linux mic sink plays into.
@@ -846,6 +898,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::lang::Lang;
+    use crate::text::Text;
 
     /// A runtime and a cache directory that are absolute on the running OS
     /// (a Unix literal such as `/run/user/1000` is not absolute on Windows).
@@ -981,14 +1035,61 @@ mod tests {
         );
         assert_eq!(plist_value("LSUIElement"), "<true/>");
         let usage = plist_value("NSMicrophoneUsageDescription");
-        assert!(usage.starts_with("<string>") && usage.ends_with("</string>"));
-        assert!(usage.len() > "<string></string>".len() + 20, "{usage}");
+        assert_eq!(
+            usage,
+            format!(
+                "<string>{}</string>",
+                Text::MicUsageDescription.render(Lang::En)
+            ),
+            "the plist's prompt text is the catalogue's English"
+        );
         assert!(plist_value("CFBundleIdentifier").starts_with("<string>"));
         assert_eq!(
             plist_value("CFBundleShortVersionString"),
             "<string>@VERSION@</string>",
             "the bundle script substitutes the version"
         );
+    }
+
+    #[test]
+    fn info_plist_declares_english_and_russian() {
+        assert_eq!(
+            plist_value("CFBundleDevelopmentRegion"),
+            "<string>en</string>"
+        );
+        let tag = "<key>CFBundleLocalizations</key>";
+        let start = INFO_PLIST.find(tag).expect("no CFBundleLocalizations") + tag.len();
+        let rest = INFO_PLIST[start..].trim_start();
+        let end = rest.find("</array>").expect("not an array") + "</array>".len();
+        let languages: Vec<&str> = rest[..end]
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("<string>"))
+            .collect();
+        assert!(rest.starts_with("<array>"), "{rest}");
+        assert_eq!(languages, ["<string>en</string>", "<string>ru</string>"]);
+    }
+
+    /// The Russian strings file the bundle script copies to
+    /// `Contents/Resources/ru.lproj`.
+    const RU_INFO_PLIST_STRINGS: &str = include_str!("../../macos/ru.lproj/InfoPlist.strings");
+
+    #[test]
+    fn the_russian_strings_file_holds_the_catalogue_prompt_text() {
+        // Its one key-value line; the rest is a comment.
+        let lines: Vec<&str> = RU_INFO_PLIST_STRINGS
+            .lines()
+            .filter(|line| line.starts_with('"'))
+            .collect();
+        assert_eq!(
+            lines,
+            [format!(
+                "\"NSMicrophoneUsageDescription\" = \"{}\";",
+                Text::MicUsageDescription.render(Lang::Ru)
+            )]
+        );
+        let ru = Text::MicUsageDescription.render(Lang::Ru);
+        assert!(!ru.contains(['"', '\\']), "nothing to escape: {ru}");
     }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
@@ -1120,6 +1221,101 @@ mod tests {
             "instance-_0"
         );
         assert_eq!(instance_name(env(&[])), "instance-none");
+    }
+
+    /// An environment of raw byte values, for `posix_language_tag`.
+    fn bytes_env<'a>(pairs: &'a [(&'a str, &'a [u8])]) -> impl Fn(&str) -> Option<Vec<u8>> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_vec())
+        }
+    }
+
+    #[test]
+    fn the_posix_language_comes_from_the_locale_or_language() {
+        let tag = |pairs: &[(&str, &[u8])]| posix_language_tag(bytes_env(pairs));
+        // The first non-empty locale variable is the tag.
+        assert_eq!(tag(&[("LANG", b"ru_RU.UTF-8")]), Some("ru_RU.UTF-8".into()));
+        assert_eq!(
+            tag(&[
+                ("LC_ALL", b"de_DE"),
+                ("LC_MESSAGES", b"ru_RU"),
+                ("LANG", b"en_US")
+            ]),
+            Some("de_DE".into())
+        );
+        assert_eq!(
+            tag(&[
+                ("LC_ALL", b""),
+                ("LC_MESSAGES", b"ru_RU"),
+                ("LANG", b"en_US")
+            ]),
+            Some("ru_RU".into())
+        );
+        assert_eq!(
+            tag(&[("LC_MESSAGES", b""), ("LANG", b"ru_RU")]),
+            Some("ru_RU".into())
+        );
+        // No locale, or C or POSIX: no tag, and LANGUAGE is ignored.
+        assert_eq!(tag(&[]), None);
+        assert_eq!(tag(&[("LANGUAGE", b"ru")]), None);
+        assert_eq!(tag(&[("LANG", b""), ("LANGUAGE", b"ru")]), None);
+        for locale in [&b"C"[..], b"C.UTF-8", b"POSIX", b"POSIX.UTF-8"] {
+            assert_eq!(tag(&[("LANG", locale), ("LANGUAGE", b"ru")]), None);
+            assert_eq!(tag(&[("LC_ALL", locale), ("LANG", b"ru_RU")]), None);
+        }
+        // Otherwise LANGUAGE's first non-empty entry decides.
+        assert_eq!(
+            tag(&[("LANG", b"en_US.UTF-8"), ("LANGUAGE", b"ru:en")]),
+            Some("ru".into())
+        );
+        assert_eq!(
+            tag(&[("LANG", b"ru_RU.UTF-8"), ("LANGUAGE", b"en_GB:ru")]),
+            Some("en_GB".into())
+        );
+        assert_eq!(
+            tag(&[("LANG", b"en_US"), ("LANGUAGE", b"::ru:en")]),
+            Some("ru".into())
+        );
+        // Separators only, or an invalid first entry: no tag.
+        assert_eq!(tag(&[("LANG", b"ru_RU"), ("LANGUAGE", b"::")]), None);
+        assert_eq!(
+            tag(&[("LANG", b"ru_RU"), ("LANGUAGE", b"\xff\xfe:ru")]),
+            None
+        );
+        // An empty LANGUAGE does not count.
+        assert_eq!(
+            tag(&[("LANG", b"ru_RU"), ("LANGUAGE", b"")]),
+            Some("ru_RU".into())
+        );
+        // An invalid locale gives no tag.
+        assert_eq!(tag(&[("LANG", b"ru_\xff")]), None);
+        // Through `Lang`.
+        let lang = |pairs: &[(&str, &[u8])]| crate::lang::Lang::from_preferred(tag(pairs));
+        assert_eq!(lang(&[("LANG", b"ru_RU.UTF-8")]), crate::lang::Lang::Ru);
+        assert_eq!(
+            lang(&[("LANG", b"C"), ("LANGUAGE", b"ru")]),
+            crate::lang::Lang::En
+        );
+        assert_eq!(lang(&[]), crate::lang::Lang::En);
+    }
+
+    #[test]
+    fn the_first_multi_string_entry_is_the_preferred_language() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(
+            first_multi_sz(&units("ru-RU\0en-US\0\0")),
+            Some("ru-RU".into())
+        );
+        assert_eq!(first_multi_sz(&units("en-US\0\0")), Some("en-US".into()));
+        // No terminator still reads the one string.
+        assert_eq!(first_multi_sz(&units("ru")), Some("ru".into()));
+        assert_eq!(first_multi_sz(&units("\0\0")), None);
+        assert_eq!(first_multi_sz(&[]), None);
+        // A lone surrogate is not text.
+        assert_eq!(first_multi_sz(&[0xD800, 0, 0]), None);
     }
 
     #[test]

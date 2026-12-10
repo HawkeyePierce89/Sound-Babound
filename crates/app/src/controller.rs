@@ -26,10 +26,12 @@ use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::hotkey::HotKey;
 
 use crate::actions::{self, ActionMap, AudioControl, CaptureGate, Soundboard};
-use crate::config::{self, RawConfig};
-use crate::config_edit::{ConfigEdit, EntryTarget, edit_config};
+use crate::config::{self, ConfigLoadError, RawConfig};
+use crate::config_edit::{ConfigEdit, EditFailure, EntryTarget, edit_config};
+use crate::lang::Lang;
 use crate::platform::{self, MicrophoneAccess};
 use crate::sound_list::{ListChange, SoundId, SoundList};
+use crate::text::Text;
 
 /// One committed version of the config file.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,8 +50,9 @@ pub enum ConfigState {
     Ok(Revision),
     /// The file did not load (it does not parse, or cannot be read). The
     /// board is the one in use before (the built-in default config at
-    /// startup) and edits are refused until a reload succeeds.
-    Broken { error: String, path: PathBuf },
+    /// startup) and edits are refused until a reload succeeds. The error
+    /// names the file.
+    Broken(ConfigLoadError),
 }
 
 /// Why the controller refused an edit or a reload without trying it.
@@ -63,15 +66,20 @@ pub enum Refusal {
     ShuttingDown,
 }
 
+impl Refusal {
+    /// The refusal as a UI text.
+    pub fn text(self) -> Text {
+        match self {
+            Refusal::Broken => Text::RefusalBroken,
+            Refusal::NoConfigFile => Text::RefusalNoConfigFile,
+            Refusal::ShuttingDown => Text::RefusalShuttingDown,
+        }
+    }
+}
+
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Refusal::Broken => {
-                "the config file has an error; fix it and reload the config before editing"
-            }
-            Refusal::NoConfigFile => "the config file location is unknown",
-            Refusal::ShuttingDown => "the app is quitting",
-        })
+        f.write_str(&self.text().render(Lang::En))
     }
 }
 
@@ -461,7 +469,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     pub fn revision(&self) -> Option<&Revision> {
         match &self.state {
             ConfigState::Ok(revision) => Some(revision),
-            ConfigState::Broken { .. } => None,
+            ConfigState::Broken(_) => None,
         }
     }
 
@@ -492,7 +500,8 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     ///
     /// Refused (with a [`Refusal`]) while the file is broken, without a
     /// config file and once shutting down. A failed save changes nothing at
-    /// runtime and returns its error (an `EditError` for a refused target).
+    /// runtime and returns its error ([`EditFailure::Edit`] for a refused
+    /// target).
     /// On success the revision grows and only the diff is applied: changed
     /// hotkeys, a changed master gain and a changed `[mic]` table. Sounds
     /// already decoded are reused, and playing voices continue.
@@ -502,13 +511,13 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     /// diff would keep ids for entries that moved, so the result is applied
     /// in full instead, as a reload does: fresh ids (the window sees every
     /// old row as removed), every hotkey, the gain and the mic settings.
-    pub fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+    pub fn edit(&mut self, edit: ConfigEdit) -> Result<(), EditFailure> {
         let path = self.editable_path()?;
         let change = list_change(&edit);
         let committed = edit_config(&path, edit)?;
         let changed_on_disk = match &self.state {
             ConfigState::Ok(revision) => !same_config(&revision.raw, &committed.before),
-            ConfigState::Broken { .. } => true,
+            ConfigState::Broken(_) => true,
         };
         if changed_on_disk {
             tracing::info!("the config file changed on disk since it was loaded; applied in full");
@@ -522,7 +531,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     /// The tray's "Mic to call" toggle: flips `[mic] enabled` through
     /// [`Controller::edit`]. A save that fails applies nothing. Returns
     /// whether the mic is now enabled.
-    pub fn toggle_mic(&mut self) -> Result<bool> {
+    pub fn toggle_mic(&mut self) -> Result<bool, EditFailure> {
         let enabled = !self.board.map().mic().enabled;
         self.edit(ConfigEdit::SetMicEnabled(enabled))?;
         let enabled = self.board.map().mic().enabled;
@@ -538,7 +547,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
     /// A file that does not load keeps the current board and makes the
     /// state [`ConfigState::Broken`]; its error is returned. A successful
     /// reload makes the state `Ok` again and reports what it invalidated.
-    pub fn reload(&mut self) -> Result<Invalidated> {
+    pub fn reload(&mut self) -> Result<Invalidated, EditFailure> {
         if self.shutting_down {
             return Err(Refusal::ShuttingDown.into());
         }
@@ -548,11 +557,8 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         let raw = match config::load(&path) {
             Ok(raw) => raw,
             Err(err) => {
-                self.state = ConfigState::Broken {
-                    error: format!("{err:#}"),
-                    path,
-                };
-                return Err(err);
+                self.state = ConfigState::Broken(err.clone());
+                return Err(err.into());
             }
         };
         self.apply_in_full(&path, raw);
@@ -630,7 +636,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         if self.shutting_down {
             return Err(Refusal::ShuttingDown);
         }
-        if let ConfigState::Broken { .. } = self.state {
+        if let ConfigState::Broken(_) = self.state {
             return Err(Refusal::Broken);
         }
         self.path.clone().ok_or(Refusal::NoConfigFile)
@@ -655,7 +661,7 @@ impl<A: AudioControl, H: HotkeyBackend> Controller<A, H> {
         let old_gain = self.board.map().master_gain();
         let mic_changed = match &self.state {
             ConfigState::Ok(revision) => revision.raw.mic != raw.mic,
-            ConfigState::Broken { .. } => true,
+            ConfigState::Broken(_) => true,
         };
         self.board
             .rebuild(&raw, actions::config_dir_of(path), change);
@@ -748,11 +754,7 @@ fn initial_board(path: Option<&Path>) -> Result<(Soundboard, ConfigState)> {
             tracing::error!(
                 "{err:#}; using the built-in default config until the file is fixed and reloaded"
             );
-            let state = ConfigState::Broken {
-                error: format!("{err:#}"),
-                path: path.to_owned(),
-            };
-            Ok((actions::fallback_board()?, state))
+            Ok((actions::fallback_board()?, ConfigState::Broken(err)))
         }
     }
 }
@@ -934,8 +936,11 @@ mod tests {
         controller.revision().map(|revision| revision.number)
     }
 
-    fn refusal(err: &anyhow::Error) -> Option<Refusal> {
-        err.downcast_ref::<Refusal>().copied()
+    fn refusal(err: &EditFailure) -> Option<Refusal> {
+        match err {
+            EditFailure::Refused(refusal) => Some(*refusal),
+            _ => None,
+        }
     }
 
     const MIC_CONFIG: &str = "# my comment\nmaster_gain = 0.5\n\n\
@@ -1147,10 +1152,7 @@ mod tests {
     fn a_broken_file_at_start_sends_the_default_master_gain() {
         let dir = TempDir::new("controller-broken-start-gain");
         let (controller, _) = started(&dir, "master_gain = 0.8\n[[sound]\n");
-        assert!(matches!(
-            controller.config_state(),
-            ConfigState::Broken { .. }
-        ));
+        assert!(matches!(controller.config_state(), ConfigState::Broken(_)));
         assert_eq!(controller.map().master_gain(), 0.5);
         assert_eq!(*audio(&controller).gains.borrow(), [0.5]);
     }
@@ -1196,9 +1198,9 @@ mod tests {
             assert_eq!(controller.revision(), None, "{tag}");
             assert_eq!(controller.config_path(), Some(path.as_path()), "{tag}");
             match controller.config_state() {
-                ConfigState::Broken { error, path: at } => {
-                    assert!(error.contains("config.toml"), "{tag}: {error}");
-                    assert_eq!(at, &path, "{tag}");
+                ConfigState::Broken(error) => {
+                    assert!(error.to_string().contains("config.toml"), "{tag}: {error}");
+                    assert_eq!(error.path, path, "{tag}");
                 }
                 state => panic!("{tag}: {state:?}"),
             }
@@ -1340,9 +1342,15 @@ mod tests {
                 name: "Ours".into(),
             })
             .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<EditError>(),
-            Some(&EditError::TargetChanged)
+        assert!(
+            matches!(
+                &err,
+                EditFailure::Edit {
+                    error: EditError::TargetChanged,
+                    ..
+                }
+            ),
+            "{err:?}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), EDITABLE);
         assert!(labels(&controller).contains(&"Mine".to_string()));
@@ -1900,10 +1908,7 @@ mod tests {
         let err = controller.reload().unwrap_err();
         assert!(format!("{err:#}").contains("config"), "{err:#}");
         assert_eq!(ids_by_label(&controller), ids);
-        assert!(matches!(
-            controller.config_state(),
-            ConfigState::Broken { .. }
-        ));
+        assert!(matches!(controller.config_state(), ConfigState::Broken(_)));
         assert_eq!(*audio(&controller).gains.borrow(), [DEFAULT_MASTER_GAIN]);
         assert_eq!(audio(&controller).mics, [None]);
         // Editing waits for the fix.
@@ -2072,5 +2077,214 @@ mod tests {
         let id = ids_by_label(&controller)["Rimshot"];
         controller.play(id);
         assert_eq!(audio(&controller).plays.borrow().len(), 1);
+    }
+
+    // --- English messages ------------------------------------------------
+
+    /// The logs' text of an edit or reload error: the whole chain.
+    fn shown(err: &EditFailure) -> String {
+        format!("{err:#}")
+    }
+
+    /// The broken state's error.
+    fn broken_error(controller: &TestController) -> &ConfigLoadError {
+        match controller.config_state() {
+            ConfigState::Broken(error) => error,
+            state => panic!("not broken: {state:?}"),
+        }
+    }
+
+    #[test]
+    fn the_banner_of_a_config_that_cannot_be_read() {
+        let dir = TempDir::new("controller-english-read");
+        // A directory where the file should be: reading it fails.
+        let path = dir.path().join("config.toml");
+        fs::create_dir(&path).unwrap();
+        let io = fs::read_to_string(&path).unwrap_err();
+        let mut controller = None;
+        let logs = crate::test_support::capture_logs(|| {
+            controller =
+                Some(TestController::start(Some(path.clone()), FakeAudio::new(), granted).unwrap());
+        });
+        let controller = controller.unwrap();
+        let expected = format!("failed to read config {}: {io}", path.display());
+        let error = broken_error(&controller);
+        assert_eq!(
+            error,
+            &ConfigLoadError {
+                path: path.clone(),
+                kind: config::ConfigLoadKind::Read(io.to_string()),
+            }
+        );
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(error.text().render(Lang::En), expected);
+        assert_eq!(
+            error.text().render(Lang::Ru),
+            format!("не удалось прочитать конфигурацию {}: {io}", path.display())
+        );
+        let errors: Vec<&String> = logs
+            .iter()
+            .filter(|line| line.starts_with("ERROR"))
+            .collect();
+        assert_eq!(
+            errors,
+            [&format!(
+                "ERROR {expected}; using the built-in default config until the file is fixed \
+                 and reloaded"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_banner_and_the_reload_error_of_a_config_that_does_not_parse() {
+        let dir = TempDir::new("controller-english-parse");
+        let text = "master_gain = [\n";
+        let (mut controller, path) = started(&dir, text);
+        let toml = toml::from_str::<RawConfig>(text).unwrap_err();
+        let expected = format!(
+            "failed to parse config {}: invalid config: {toml}",
+            path.display()
+        );
+        let russian = format!(
+            "не удалось разобрать конфигурацию {}: ошибка в конфигурации: {toml}",
+            path.display()
+        );
+        let error = broken_error(&controller).clone();
+        assert_eq!(error.path, path);
+        assert_eq!(error.kind, config::ConfigLoadKind::Parse(toml.to_string()));
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(error.text().render(Lang::Ru), russian);
+        // A failed reload shows the same chain, and the banner keeps it.
+        let err = controller.reload().unwrap_err();
+        assert_eq!(err, EditFailure::Load(error.clone()));
+        assert_eq!(shown(&err), expected);
+        assert_eq!(err.text().render(Lang::En), expected);
+        assert_eq!(err.text().render(Lang::Ru), russian);
+        assert_eq!(broken_error(&controller), &error);
+    }
+
+    #[test]
+    fn every_refusal_reads_as_today() {
+        assert_eq!(
+            Refusal::Broken.to_string(),
+            "the config file has an error; fix it and reload the config before editing"
+        );
+        assert_eq!(
+            Refusal::NoConfigFile.to_string(),
+            "the config file location is unknown"
+        );
+        assert_eq!(Refusal::ShuttingDown.to_string(), "the app is quitting");
+
+        // The window shows them as the whole chain, which is the refusal.
+        let mut without = TestController::start(None, FakeAudio::new(), granted).unwrap();
+        let err = without.edit(ConfigEdit::SetMasterGain(0.25)).unwrap_err();
+        assert_eq!(shown(&err), "the config file location is unknown");
+        let dir = TempDir::new("controller-english-refusals");
+        let (mut broken, _) = started(&dir, "master_gain = [\n");
+        let err = broken.edit(ConfigEdit::SetMasterGain(0.25)).unwrap_err();
+        assert_eq!(
+            shown(&err),
+            "the config file has an error; fix it and reload the config before editing"
+        );
+        let (mut quitting, _) = started(&dir, EDITABLE);
+        quitting.begin_shutdown();
+        let err = quitting.edit(ConfigEdit::SetMasterGain(0.25)).unwrap_err();
+        assert_eq!(shown(&err), "the app is quitting");
+        let err = quitting.reload().unwrap_err();
+        assert_eq!(shown(&err), "the app is quitting");
+        assert_eq!(err, EditFailure::Refused(Refusal::ShuttingDown));
+    }
+
+    #[test]
+    fn every_refusal_renders_in_both_languages() {
+        let cases = [
+            (
+                Refusal::Broken,
+                "the config file has an error; fix it and reload the config before editing",
+                "в файле конфигурации ошибка; исправьте её и перезагрузите конфигурацию, \
+                 прежде чем что-то менять",
+            ),
+            (
+                Refusal::NoConfigFile,
+                "the config file location is unknown",
+                "расположение файла конфигурации неизвестно",
+            ),
+            (
+                Refusal::ShuttingDown,
+                "the app is quitting",
+                "приложение завершает работу",
+            ),
+        ];
+        for (refusal, en, ru) in cases {
+            let failure = EditFailure::Refused(refusal);
+            assert_eq!(failure.text().render(Lang::En), en);
+            assert_eq!(failure.to_string(), en);
+            assert_eq!(failure.text().render(Lang::Ru), ru);
+        }
+    }
+
+    #[test]
+    fn every_edit_error_reads_as_today() {
+        let dir = TempDir::new("controller-english-edit-errors");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let canonical = fs::canonicalize(&path).unwrap();
+        let failed =
+            |reason: &str| format!("failed to update config {}: {reason}", canonical.display());
+
+        let stale = RawSound {
+            name: "Theirs".into(),
+            ..mine()
+        };
+        let err = controller
+            .edit(ConfigEdit::SetName {
+                target: EntryTarget::Entry {
+                    index: 1,
+                    expected: stale,
+                },
+                name: "Ours".into(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            shown(&err),
+            failed(
+                "the sound changed in the config file meanwhile; reload the config and try again"
+            )
+        );
+
+        let rim = RawSound {
+            name: "Rim".into(),
+            path: "builtin:rimshot".into(),
+            hotkey: Some("Ctrl+Shift+1".into()),
+            gain: 1.0,
+        };
+        let err = controller
+            .edit(ConfigEdit::RemoveSound {
+                target: EntryTarget::Canonical {
+                    builtin: builtin("rimshot").unwrap(),
+                    expected: Some((0, rim)),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(
+            shown(&err),
+            failed("a built-in sound's row cannot be renamed or removed")
+        );
+
+        let err = controller
+            .edit(ConfigEdit::SetMasterGain(f32::NAN))
+            .unwrap_err();
+        assert_eq!(shown(&err), failed("the gain NaN is not a number"));
+        let err = controller
+            .edit(ConfigEdit::SetMicSoundGain(f32::INFINITY))
+            .unwrap_err();
+        assert_eq!(shown(&err), failed("the gain inf is not a number"));
+        assert_eq!(
+            err.text().render(Lang::Ru),
+            format!(
+                "не удалось изменить конфигурацию {}: громкость inf не является числом",
+                canonical.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), EDITABLE);
     }
 }

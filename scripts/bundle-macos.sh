@@ -16,10 +16,15 @@
 #    chooses when both Rust targets are installed), the app is built for both
 #    targets and combined with lipo; otherwise for the host only. The app's
 #    slices must equal the driver's.
-# 4. The driver is copied into the bundle without resource forks, extended
+# 4. The Info.plist (English, declaring en and ru in CFBundleLocalizations)
+#    is written and linted, then the Russian microphone permission text,
+#    crates/app/macos/ru.lproj/InfoPlist.strings, is copied to
+#    Contents/Resources/ru.lproj without resource forks, extended
+#    attributes, ACLs or quarantine and linted.
+# 5. The driver is copied into the bundle without resource forks, extended
 #    attributes, ACLs or quarantine, its manifest regenerated from the copy
 #    and compared with the bound one, and its signature verified.
-# 5. The app is signed last (never with --deep), with the driver's identity
+# 6. The app is signed last (never with --deep), with the driver's identity
 #    rule: Developer ID when SOUND_BABOUND_SIGN_IDENTITY is set, otherwise ad
 #    hoc (`codesign --sign -`, for the machine that built it), and verified
 #    with --strict --deep.
@@ -90,6 +95,13 @@ app_archs="$(lipo -archs "$app_exe")" || die "cannot read the slices of $app_exe
 sed "s/@VERSION@/$version/g" crates/app/macos/Info.plist >"$app/Contents/Info.plist"
 printf 'APPL????' >"$app/Contents/PkgInfo"
 plutil -lint "$app/Contents/Info.plist"
+
+# The Russian microphone permission text, before the app is signed, so its
+# seal covers it.
+mkdir -p "$app/Contents/Resources/ru.lproj"
+strings_ru="$app/Contents/Resources/ru.lproj/InfoPlist.strings"
+ditto --norsrc --noextattr --noacl --noqtn crates/app/macos/ru.lproj/InfoPlist.strings "$strings_ru"
+plutil -lint "$strings_ru"
 
 # The driver, as signed, and nothing else in PlugIns.
 copy="$app/Contents/PlugIns/$DRIVER_BUNDLE"

@@ -10,14 +10,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use babound_engine::{LoadError, Sound};
 use global_hotkey::hotkey::HotKey;
 use serde::Deserialize;
 use toml_edit::{DocumentMut, Value};
 
-use crate::config_edit::Committed;
+use crate::config_edit::{Committed, EditError, EditFailure};
+use crate::lang::Lang;
 use crate::platform;
+use crate::text::Text;
 
 /// Prefix shared by all built-in sound paths.
 const BUILTIN_PREFIX: &str = "builtin:";
@@ -320,14 +322,241 @@ pub struct RawSound {
 /// Parses config text. The error message names the offending line and
 /// column.
 pub fn parse(text: &str) -> Result<RawConfig> {
-    toml::from_str(text).map_err(|err| anyhow::anyhow!("invalid config: {err}"))
+    parse_detail(text).map_err(|detail| anyhow!("invalid config: {detail}"))
+}
+
+/// Parses config text; the error is the TOML parser's message.
+fn parse_detail(text: &str) -> Result<RawConfig, String> {
+    toml::from_str(text).map_err(|err: toml::de::Error| err.to_string())
 }
 
 /// Reads and parses the config file at `path`.
-pub fn load(path: &Path) -> Result<RawConfig> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("failed to read config {}", path.display()))?;
-    parse(&text).with_context(|| format!("failed to parse config {}", path.display()))
+pub fn load(path: &Path) -> Result<RawConfig, ConfigLoadError> {
+    let text = fs::read_to_string(path).map_err(|err| ConfigLoadError {
+        path: path.to_owned(),
+        kind: ConfigLoadKind::Read(err.to_string()),
+    })?;
+    parse_at(path, &text)
+}
+
+/// Why the config file at `path` did not load. Its `Display` is the
+/// English text the logs show; the window renders [`ConfigLoadError::text`]
+/// in its language, the io and TOML details as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLoadError {
+    pub path: PathBuf,
+    pub kind: ConfigLoadKind,
+}
+
+/// What failed while loading the config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoadKind {
+    /// The file could not be read: the io error's text.
+    Read(String),
+    /// The file is not a valid config: the TOML parser's message.
+    Parse(String),
+}
+
+impl ConfigLoadError {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
+        let path = self.path.display().to_string();
+        match &self.kind {
+            ConfigLoadKind::Read(detail) => Text::ConfigReadFailed {
+                path,
+                detail: detail.clone(),
+            },
+            ConfigLoadKind::Parse(detail) => Text::ConfigParseFailed {
+                path,
+                detail: detail.clone(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+impl std::error::Error for ConfigLoadError {}
+
+/// Why a headless read of the config fell back to the defaults or adjusted
+/// a value: the notes `mic-check`, the window's mic report and `play` show.
+/// Its `Display` is the English text the CLI and the logs show; the
+/// window's report renders [`ConfigNote::text`] in its language, with the
+/// paths, config keys and io or TOML details as they are.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigNote {
+    /// There is no config file at `path`.
+    NoFile { path: PathBuf },
+    /// The file at `path` could not be read: the io error's text.
+    Unreadable { path: PathBuf, detail: String },
+    /// The file is not a valid config.
+    Malformed(ConfigLoadError),
+    /// The config file's location is unknown: the error's text.
+    CannotLocate { detail: String },
+    /// The gain `what` (a config key) is NaN, so 1.0 is used.
+    GainNaN { what: String },
+    /// The gain `what` is outside [`MIN_GAIN`, `MAX_GAIN`] and clamped.
+    ///
+    /// [`MIN_GAIN`]: crate::hotkeys::MIN_GAIN
+    /// [`MAX_GAIN`]: crate::hotkeys::MAX_GAIN
+    GainClamped {
+        what: String,
+        value: f32,
+        clamped: f32,
+    },
+    /// `master_gain` is NaN, so its `default` is used.
+    MasterGainNaN { default: f32 },
+    /// `[mic] virtual_device` is blank, so the platform's `default` is used.
+    EmptyVirtualDevice { default: String },
+}
+
+impl ConfigNote {
+    /// The note as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            ConfigNote::NoFile { path } => Text::NoteNoConfigFile {
+                path: path.display().to_string(),
+            },
+            ConfigNote::Unreadable { path, detail } => Text::NoteUnreadable {
+                path: path.display().to_string(),
+                detail: detail.clone(),
+            },
+            ConfigNote::Malformed(err) => {
+                let detail = match &err.kind {
+                    ConfigLoadKind::Read(detail) | ConfigLoadKind::Parse(detail) => detail,
+                };
+                Text::NoteMalformed {
+                    path: err.path.display().to_string(),
+                    detail: detail.clone(),
+                }
+            }
+            ConfigNote::CannotLocate { detail } => Text::NoteCannotLocate {
+                detail: detail.clone(),
+            },
+            ConfigNote::GainNaN { what } => Text::NoteGainNaN { what: what.clone() },
+            ConfigNote::GainClamped {
+                what,
+                value,
+                clamped,
+            } => Text::NoteGainClamped {
+                what: what.clone(),
+                value: value.to_string(),
+                clamped: clamped.to_string(),
+            },
+            ConfigNote::MasterGainNaN { default } => Text::NoteMasterGainNaN {
+                default: default.to_string(),
+            },
+            ConfigNote::EmptyVirtualDevice { default } => Text::NoteEmptyVirtualDevice {
+                default: default.clone(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+/// Parses config text read from `path`, without the file's own read: the
+/// error is the typed [`ConfigLoadError`] (its kind
+/// [`ConfigLoadKind::Parse`]).
+pub fn parse_at(path: &Path, text: &str) -> Result<RawConfig, ConfigLoadError> {
+    parse_detail(text).map_err(|detail| ConfigLoadError {
+        path: path.to_owned(),
+        kind: ConfigLoadKind::Parse(detail),
+    })
+}
+
+/// The step of [`update_config`] that failed, with its io or TOML detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStep {
+    /// Another editor held the edit lock past the timeout.
+    LockBusy,
+    /// The edit lock could not be taken: the io error's text.
+    Lock(String),
+    /// The path has no file name, so it has no lock file.
+    NoFileName,
+    /// The file could not be read: the io error's text.
+    Read(String),
+    /// The file is not a valid config: the TOML parser's message.
+    Parse(String),
+    /// The edit would leave an invalid config: the TOML parser's message.
+    WouldBeInvalid(String),
+    /// The file could not be written: the io error's text.
+    Write(String),
+}
+
+impl UpdateStep {
+    /// The failure of this step on the config at `path`, as a UI text.
+    pub fn text(&self, path: &Path) -> Text {
+        let path = path.display().to_string();
+        match self {
+            UpdateStep::LockBusy => Text::ConfigLockBusy { path },
+            UpdateStep::Lock(detail) => Text::ConfigLockFailed {
+                path,
+                detail: detail.clone(),
+            },
+            UpdateStep::NoFileName => Text::ConfigNoFileName { path },
+            UpdateStep::Read(detail) => Text::ConfigReadFailed {
+                path,
+                detail: detail.clone(),
+            },
+            UpdateStep::Parse(detail) => Text::ConfigUpdateParse {
+                path,
+                detail: detail.clone(),
+            },
+            UpdateStep::WouldBeInvalid(detail) => Text::ConfigUpdateInvalid {
+                path,
+                detail: detail.clone(),
+            },
+            UpdateStep::Write(detail) => Text::ConfigWriteFailed {
+                path,
+                detail: detail.clone(),
+            },
+        }
+    }
+}
+
+/// Why a config `path` value does not resolve to a sound. Its `Display`
+/// is the English text the logs and the CLI show; the window renders
+/// [`ResolveError::text`] in its language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    /// The path is empty or only whitespace.
+    EmptyPath,
+    /// `builtin:<name>` names no built-in sound: the trimmed value.
+    UnknownBuiltin { raw: String },
+}
+
+impl ResolveError {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            ResolveError::EmptyPath => Text::SoundPathEmpty,
+            ResolveError::UnknownBuiltin { raw } => Text::SoundUnknownBuiltin { raw: raw.clone() },
+        }
+    }
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// Every built-in's `builtin:<name>` path, comma-separated, in registry
+/// order: the names an unknown built-in's message lists.
+pub fn available_builtins() -> String {
+    let available: Vec<&str> = BUILTIN_SOUNDS.iter().map(|entry| entry.path).collect();
+    available.join(", ")
 }
 
 /// Where a sound's audio comes from.
@@ -343,10 +572,10 @@ impl SoundSource {
     /// Resolves a config `path` value. `builtin:<name>` (prefix and name
     /// ignoring case) maps to an embedded sound, absolute paths are used as-is
     /// and relative paths are joined to `config_dir`.
-    pub fn resolve(raw: &str, config_dir: &Path) -> Result<SoundSource, String> {
+    pub fn resolve(raw: &str, config_dir: &Path) -> Result<SoundSource, ResolveError> {
         let raw = raw.trim();
         if raw.is_empty() {
-            return Err("path is empty".to_string());
+            return Err(ResolveError::EmptyPath);
         }
         if raw
             .get(..BUILTIN_PREFIX.len())
@@ -354,14 +583,9 @@ impl SoundSource {
         {
             return match builtin(&raw[BUILTIN_PREFIX.len()..]) {
                 Some(entry) => Ok(SoundSource::Builtin(entry)),
-                None => {
-                    let available: Vec<&str> =
-                        BUILTIN_SOUNDS.iter().map(|entry| entry.path).collect();
-                    Err(format!(
-                        "unknown built-in sound {raw:?}; available: {}",
-                        available.join(", ")
-                    ))
-                }
+                None => Err(ResolveError::UnknownBuiltin {
+                    raw: raw.to_owned(),
+                }),
             };
         }
         let path = Path::new(raw);
@@ -423,7 +647,7 @@ pub struct ResolvedSound {
     pub name: String,
     /// `Err(reason)` when the path does not resolve (an unknown built-in or
     /// an empty path); such an entry is listed but cannot play.
-    pub source: Result<SoundSource, String>,
+    pub source: Result<SoundSource, ResolveError>,
     pub hotkey: HotkeyOutcome,
     /// Clamped to [`crate::hotkeys::MIN_GAIN`, `crate::hotkeys::MAX_GAIN`].
     pub gain: f32,
@@ -530,8 +754,8 @@ pub struct DeviceTarget {
 /// the file it points at. Every key, comment and blank line that `edit`
 /// leaves alone is kept. A file that does not parse as a config (bad TOML or
 /// a wrong field type), an `edit` that fails, or a result that would not
-/// parse, leaves the file untouched and is reported as an error naming the
-/// path. Returns the new text, its typed config and the typed config the
+/// parse, leaves the file untouched and is reported as an
+/// [`EditFailure`] naming the path. Returns the new text, its typed config and the typed config the
 /// edit was made on.
 ///
 /// The whole read, edit and write runs under an exclusive lock on a lock
@@ -541,26 +765,28 @@ pub struct DeviceTarget {
 /// file the first one wrote.
 pub fn update_config(
     path: &Path,
-    edit: impl FnOnce(&mut DocumentMut, &RawConfig) -> Result<()>,
-) -> Result<Committed> {
+    edit: impl FnOnce(&mut DocumentMut, &RawConfig) -> Result<(), EditError>,
+) -> Result<Committed, EditFailure> {
     // Write through a symlink to the file it points at.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let failed = || format!("failed to update config {}", path.display());
-    let _lock =
-        lock_config(&path).with_context(|| format!("failed to lock config {}", path.display()))?;
-    let text = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read config {}", path.display()))?;
-    let before = parse(&text).with_context(failed)?;
+    let failed = |step| EditFailure::Update {
+        path: path.clone(),
+        step,
+    };
+    let _lock = lock_config(&path).map_err(failed)?;
+    let text =
+        fs::read_to_string(&path).map_err(|err| failed(UpdateStep::Read(err.to_string())))?;
+    let before = parse_detail(&text).map_err(|detail| failed(UpdateStep::Parse(detail)))?;
     let mut doc: DocumentMut = text
         .parse()
-        .map_err(|err| anyhow!("invalid config: {err}"))
-        .with_context(failed)?;
-    edit(&mut doc, &before).with_context(failed)?;
+        .map_err(|err: toml_edit::TomlError| failed(UpdateStep::Parse(err.to_string())))?;
+    edit(&mut doc, &before).map_err(|error| EditFailure::Edit {
+        path: path.clone(),
+        error,
+    })?;
     let text = doc.to_string();
-    let raw = parse(&text)
-        .context("the edit would leave an invalid config")
-        .with_context(failed)?;
-    write_atomically(&path, &text)?;
+    let raw = parse_detail(&text).map_err(|detail| failed(UpdateStep::WouldBeInvalid(detail)))?;
+    replace_file(&path, &text).map_err(|err| failed(UpdateStep::Write(err.to_string())))?;
     Ok(Committed { text, raw, before })
 }
 
@@ -579,15 +805,14 @@ const LOCK_RETRY: Duration = Duration::from_millis(10);
 /// two editors lock different files). A separate file, because the config
 /// itself is replaced by a rename on every save. Released when the returned
 /// file is dropped, also when the process dies.
-fn lock_config(path: &Path) -> std::io::Result<File> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "no file name"))?;
+fn lock_config(path: &Path) -> Result<File, UpdateStep> {
+    let name = path.file_name().ok_or(UpdateStep::NoFileName)?;
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path.with_file_name(lock_name(name)))?;
+        .open(path.with_file_name(lock_name(name)))
+        .map_err(|err| UpdateStep::Lock(err.to_string()))?;
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {
         match file.try_lock() {
@@ -595,13 +820,8 @@ fn lock_config(path: &Path) -> std::io::Result<File> {
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(LOCK_RETRY);
             }
-            Err(TryLockError::WouldBlock) => {
-                return Err(std::io::Error::new(
-                    ErrorKind::TimedOut,
-                    "another editor holds the config lock",
-                ));
-            }
-            Err(TryLockError::Error(err)) => return Err(err),
+            Err(TryLockError::WouldBlock) => return Err(UpdateStep::LockBusy),
+            Err(TryLockError::Error(err)) => return Err(UpdateStep::Lock(err.to_string())),
         }
     }
 }
@@ -622,20 +842,18 @@ pub fn replace_value(value: &mut Value, new: Value) {
     *value.decor_mut() = decor;
 }
 
-/// Replaces the config at `path` with `text` through [`replace_file`].
-fn write_atomically(path: &Path, text: &str) -> Result<()> {
-    replace_file(path, text).with_context(|| format!("failed to write config {}", path.display()))
-}
-
 /// Replaces `path` with `text` through a temp file and a rename.
 ///
 /// The temp file has a name no other writer uses (see [`create_temp`]), so
 /// even writers that do not share [`update_config`]'s lock each rename a
 /// complete file of their own and the file is never a mix of two.
-pub fn replace_file(path: &Path, text: &str) -> Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("path {} has no file name", path.display()))?;
+pub fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("path {} has no file name", path.display()),
+        )
+    })?;
     let pid = std::process::id();
     let candidates = std::iter::repeat_with(|| TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed))
         .take(TEMP_ATTEMPTS)
@@ -652,7 +870,7 @@ pub fn replace_file(path: &Path, text: &str) -> Result<()> {
     })();
     if let Err(err) = written {
         let _ = fs::remove_file(&tmp);
-        return Err(err.into());
+        return Err(err);
     }
     Ok(())
 }
@@ -699,8 +917,19 @@ mod tests {
     use crate::test_support::TempDir;
 
     /// Sets `[mic] enabled` through the one edit path.
-    fn set_mic_enabled(path: &Path, enabled: bool) -> Result<()> {
+    fn set_mic_enabled(path: &Path, enabled: bool) -> Result<(), EditFailure> {
         crate::config_edit::edit_config(path, ConfigEdit::SetMicEnabled(enabled)).map(drop)
+    }
+
+    /// The failed step of `err`, an update of the config at `path`.
+    fn step_of(err: &EditFailure, path: &Path) -> UpdateStep {
+        match err {
+            EditFailure::Update { path: at, step } => {
+                assert_eq!(at, &fs::canonicalize(path).unwrap());
+                step.clone()
+            }
+            other => panic!("not an update failure: {other:?}"),
+        }
     }
 
     fn write_config(dir: &TempDir, text: &str) -> PathBuf {
@@ -922,7 +1151,14 @@ mod tests {
         let started = Instant::now();
         let err = set_mic_enabled(&path, true).unwrap_err();
         assert!(started.elapsed() >= LOCK_TIMEOUT);
-        assert!(format!("{err:#}").contains("lock"), "{err:#}");
+        assert_eq!(step_of(&err, &path), UpdateStep::LockBusy);
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "failed to lock config {}: another editor holds the config lock",
+                fs::canonicalize(&path).unwrap().display()
+            )
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
         drop(held);
         set_mic_enabled(&path, true).unwrap();
@@ -941,7 +1177,7 @@ mod tests {
         let target = dir.path().join("config.toml");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("keep"), "x").unwrap();
-        assert!(write_atomically(&target, "[mic]\n").is_err());
+        assert!(replace_file(&target, "[mic]\n").is_err());
         assert_eq!(files_in(&dir), ["config.toml"]);
     }
 
@@ -1084,18 +1320,25 @@ mod tests {
     #[test]
     fn resolve_rejects_empty_and_unknown_builtin() {
         let dir = Path::new("/cfg");
-        assert!(SoundSource::resolve("  ", dir).is_err());
-        let err = SoundSource::resolve("builtin:nope", dir).unwrap_err();
+        assert_eq!(
+            SoundSource::resolve("  ", dir),
+            Err(ResolveError::EmptyPath)
+        );
+        let err = SoundSource::resolve("builtin:nope", dir)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("builtin:nope"), "{err}");
         for text in ["builtin:", "builtin: airhorn"] {
-            let err = SoundSource::resolve(text, dir).unwrap_err();
+            let err = SoundSource::resolve(text, dir).unwrap_err().to_string();
             assert!(err.contains("available:"), "{text}: {err}");
         }
     }
 
     #[test]
     fn unknown_builtin_lists_the_available_names() {
-        let err = SoundSource::resolve("builtin:nope", Path::new("/cfg")).unwrap_err();
+        let err = SoundSource::resolve("builtin:nope", Path::new("/cfg"))
+            .unwrap_err()
+            .to_string();
         for entry in BUILTIN_SOUNDS {
             assert!(err.contains(entry.path), "{err} lacks {}", entry.path);
         }
@@ -1246,5 +1489,227 @@ mod tests {
     fn missing_file_source_fails_to_load() {
         let src = SoundSource::File(PathBuf::from("/definitely/not/here.wav"));
         assert!(matches!(src.load(), Err(LoadError::Io { .. })));
+    }
+
+    #[test]
+    fn an_update_of_a_file_that_cannot_be_read_names_the_read() {
+        let dir = TempDir::new("config-english-update-read");
+        // A directory where the file should be: the lock is taken, the read
+        // fails.
+        let path = dir.path().join("config.toml");
+        fs::create_dir(&path).unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        let io = fs::read_to_string(&canonical).unwrap_err();
+        let err = set_mic_enabled(&path, true).unwrap_err();
+        assert_eq!(step_of(&err, &path), UpdateStep::Read(io.to_string()));
+        assert_eq!(
+            format!("{err:#}"),
+            format!("failed to read config {}: {io}", canonical.display())
+        );
+    }
+
+    #[test]
+    fn an_update_of_a_file_that_does_not_parse_names_the_update() {
+        let dir = TempDir::new("config-english-update-parse");
+        let text = "master_gain = [\n";
+        let path = write_config(&dir, text);
+        let canonical = fs::canonicalize(&path).unwrap();
+        let toml = toml::from_str::<RawConfig>(text).unwrap_err();
+        let err = set_mic_enabled(&path, true).unwrap_err();
+        assert_eq!(step_of(&err, &path), UpdateStep::Parse(toml.to_string()));
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "failed to update config {}: invalid config: {toml}",
+                canonical.display()
+            )
+        );
+    }
+
+    #[test]
+    fn an_update_that_would_leave_an_invalid_config_says_so() {
+        let dir = TempDir::new("config-english-update-invalid");
+        let path = write_config(&dir, DEFAULT_CONFIG);
+        let canonical = fs::canonicalize(&path).unwrap();
+        let mut written = String::new();
+        let err = update_config(&path, |doc, _| {
+            doc["master_gain"] = toml_edit::value("loud");
+            written = doc.to_string();
+            Ok(())
+        })
+        .unwrap_err();
+        let toml = toml::from_str::<RawConfig>(&written).unwrap_err();
+        assert_eq!(
+            step_of(&err, &path),
+            UpdateStep::WouldBeInvalid(toml.to_string())
+        );
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "failed to update config {}: the edit would leave an invalid config: \
+                 invalid config: {toml}",
+                canonical.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_cannot_write_names_the_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("config-english-update-write");
+        let path = write_config(&dir, DEFAULT_CONFIG);
+        let canonical = fs::canonicalize(&path).unwrap();
+        // The lock file exists; then no temp file can be created.
+        set_mic_enabled(&path, false).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let io = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("probe"))
+            .unwrap_err();
+        let result = set_mic_enabled(&path, true);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(step_of(&err, &path), UpdateStep::Write(io.to_string()));
+        assert_eq!(
+            format!("{err:#}"),
+            format!("failed to write config {}: {io}", canonical.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_without_a_file_name_fails_at_the_lock() {
+        let err = set_mic_enabled(Path::new("/"), true).unwrap_err();
+        assert_eq!(
+            err,
+            EditFailure::Update {
+                path: PathBuf::from("/"),
+                step: UpdateStep::NoFileName
+            }
+        );
+        assert_eq!(err.to_string(), "failed to lock config /: no file name");
+    }
+
+    #[test]
+    fn every_update_step_renders_in_both_languages() {
+        let path = Path::new("/cfg/config.toml");
+        let cases = [
+            (
+                UpdateStep::LockBusy,
+                "failed to lock config /cfg/config.toml: another editor holds the config lock",
+                "не удалось заблокировать конфигурацию /cfg/config.toml: её заблокировал \
+                 другой редактор",
+            ),
+            (
+                UpdateStep::Lock("Permission denied".to_owned()),
+                "failed to lock config /cfg/config.toml: Permission denied",
+                "не удалось заблокировать конфигурацию /cfg/config.toml: Permission denied",
+            ),
+            (
+                UpdateStep::NoFileName,
+                "failed to lock config /cfg/config.toml: no file name",
+                "не удалось заблокировать конфигурацию /cfg/config.toml: в пути нет имени файла",
+            ),
+            (
+                UpdateStep::Read("Is a directory".to_owned()),
+                "failed to read config /cfg/config.toml: Is a directory",
+                "не удалось прочитать конфигурацию /cfg/config.toml: Is a directory",
+            ),
+            (
+                UpdateStep::Parse("expected `=`".to_owned()),
+                "failed to update config /cfg/config.toml: invalid config: expected `=`",
+                "не удалось изменить конфигурацию /cfg/config.toml: ошибка в конфигурации: \
+                 expected `=`",
+            ),
+            (
+                UpdateStep::WouldBeInvalid("expected `=`".to_owned()),
+                "failed to update config /cfg/config.toml: the edit would leave an invalid \
+                 config: invalid config: expected `=`",
+                "не удалось изменить конфигурацию /cfg/config.toml: после изменения \
+                 конфигурация стала бы недопустимой: ошибка в конфигурации: expected `=`",
+            ),
+            (
+                UpdateStep::Write("disk full".to_owned()),
+                "failed to write config /cfg/config.toml: disk full",
+                "не удалось записать конфигурацию /cfg/config.toml: disk full",
+            ),
+        ];
+        for (step, en, ru) in cases {
+            let failure = EditFailure::Update {
+                path: path.to_owned(),
+                step: step.clone(),
+            };
+            assert_eq!(failure.to_string(), en, "{step:?}");
+            assert_eq!(failure.text().render(Lang::En), en, "{step:?}");
+            assert_eq!(failure.text().render(Lang::Ru), ru, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_load_error_renders_in_both_languages() {
+        let read = ConfigLoadError {
+            path: PathBuf::from("/cfg/config.toml"),
+            kind: ConfigLoadKind::Read("Is a directory".to_owned()),
+        };
+        assert_eq!(
+            read.to_string(),
+            "failed to read config /cfg/config.toml: Is a directory"
+        );
+        assert_eq!(
+            read.text().render(Lang::Ru),
+            "не удалось прочитать конфигурацию /cfg/config.toml: Is a directory"
+        );
+        let parse = ConfigLoadError {
+            path: PathBuf::from("/cfg/config.toml"),
+            kind: ConfigLoadKind::Parse("expected `=`".to_owned()),
+        };
+        assert_eq!(
+            parse.to_string(),
+            "failed to parse config /cfg/config.toml: invalid config: expected `=`"
+        );
+        assert_eq!(
+            parse.text().render(Lang::Ru),
+            "не удалось разобрать конфигурацию /cfg/config.toml: ошибка в конфигурации: \
+             expected `=`"
+        );
+        // A reload's failure is the load error, unchanged.
+        let failure = EditFailure::Load(parse.clone());
+        assert_eq!(failure.to_string(), parse.to_string());
+        assert_eq!(failure.text(), parse.text());
+    }
+
+    #[test]
+    fn an_unknown_built_in_and_an_empty_path_read_as_today() {
+        let unknown = SoundSource::resolve("builtin:nope", Path::new("/cfg")).unwrap_err();
+        assert_eq!(
+            unknown,
+            ResolveError::UnknownBuiltin {
+                raw: "builtin:nope".to_owned()
+            }
+        );
+        assert_eq!(
+            unknown.to_string(),
+            "unknown built-in sound \"builtin:nope\"; available: builtin:demo, \
+             builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
+             builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, \
+             builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
+        );
+        assert_eq!(unknown.text().render(Lang::En), unknown.to_string());
+        assert_eq!(
+            unknown.text().render(Lang::Ru),
+            "неизвестный встроенный звук \"builtin:nope\"; доступны: builtin:demo, \
+             builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
+             builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, \
+             builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
+        );
+        let empty = SoundSource::resolve("  ", Path::new("/cfg")).unwrap_err();
+        assert_eq!(empty, ResolveError::EmptyPath);
+        assert_eq!(empty.to_string(), "path is empty");
+        assert_eq!(empty.text().render(Lang::En), "path is empty");
+        assert_eq!(empty.text().render(Lang::Ru), "путь пуст");
     }
 }

@@ -1,0 +1,7 @@
+Config file: unknown
+Mic to call: on
+Virtual device pattern: "BlackHole" (prefers a "2ch" device)
+Virtual device: BlackHole 2ch (48000 Hz, 2 ch, f32)
+Microphone input: Built-in Microphone (44100 Hz, 1 ch, i16)
+Microphone permission: granted
+Virtual mic: available

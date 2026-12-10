@@ -43,9 +43,12 @@
 
 use std::time::{Duration, Instant};
 
+use super::driver::{TxStep, UnknownCause};
+use super::fail::FailReason;
 use super::intent::IntentTracker;
 use super::runner::{InstallEvent, Step};
 use crate::config::DeviceTarget;
+use crate::config_edit::EditFailure;
 use crate::presence::Presence;
 
 /// How long the flow waits for the device after the setup exited: with 0,
@@ -63,7 +66,7 @@ pub const SETUP_SLOW_AFTER: Duration = Duration::from_secs(5 * 60);
 pub enum OfferNote {
     None,
     /// The last attempt failed, with the reason.
-    Failed(String),
+    Failed(FailReason),
     /// The last attempt's setup exited with this non-zero code and no device
     /// showed up within its window.
     Exited(u32),
@@ -73,11 +76,11 @@ pub enum OfferNote {
     /// macOS: the administrator authorization was denied.
     Denied,
     /// macOS: the installer's result is unknown (whether the driver files
-    /// were copied is not known), with a one-line diagnostic.
-    Unknown(String),
+    /// were copied is not known), for this cause.
+    Unknown(UnknownCause),
     /// macOS: the transaction stopped before the commit at this step; an
     /// installed driver was left as it was.
-    NotCommitted(String),
+    NotCommitted(TxStep),
     /// macOS: the transaction did not get administrator rights; nothing was
     /// installed.
     NoPrivileges,
@@ -101,7 +104,7 @@ pub enum Unconfirmed {
 }
 
 /// What the missing-device block shows of the install.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InstallState {
     /// The install button, with a note.
     Offer { note: OfferNote },
@@ -122,7 +125,9 @@ pub enum InstallState {
     Exited { code: u32, until: Instant },
     /// The device is there. `enable` is the result of turning the mic on
     /// afterwards, if the flow asked for it.
-    Installed { enable: Option<Result<(), String>> },
+    Installed {
+        enable: Option<Result<(), EditFailure>>,
+    },
     /// The setup exited with 0 but the device did not show up in time.
     RestartNeeded,
     /// macOS: the authorization prompt is up, or the privileged
@@ -140,7 +145,7 @@ pub enum InstallState {
 }
 
 /// What the window shows of the install.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstallView {
     pub state: InstallState,
     /// Whether an attempt runs ([`InstallFlow::attempt_running`]): the
@@ -223,7 +228,7 @@ impl InstallFlow {
     }
 
     /// Why turning the mic on after the install failed, if it did.
-    pub fn enable_error(&self) -> Option<&str> {
+    pub fn enable_error(&self) -> Option<&EditFailure> {
         match &self.state {
             InstallState::Installed {
                 enable: Some(Err(error)),
@@ -405,7 +410,7 @@ impl InstallFlow {
 
     /// The result of the [`Effect::EnableMic`] edit, shown apart from the
     /// install's own result.
-    pub fn enable_result(&mut self, result: Result<(), String>) {
+    pub fn enable_result(&mut self, result: Result<(), EditFailure>) {
         if let InstallState::Installed { enable } = &mut self.state {
             *enable = Some(result);
         }
@@ -452,7 +457,7 @@ mod tests {
     use crate::install::fake::{FakeOs, Launch, SETUP, clean_pack, pack_of, test_pin};
     use crate::install::runner::{self, CLEANUP_ATTEMPT};
     use crate::install::{ElevationOwner, InstallerOs};
-    use crate::test_support::TempDir;
+    use crate::test_support::{TempDir, read_only_config};
 
     fn target(pattern: &str) -> DeviceTarget {
         DeviceTarget {
@@ -540,11 +545,11 @@ mod tests {
         }
     }
 
-    fn failure(state: &InstallState) -> &str {
+    fn failure(state: &InstallState) -> String {
         match state {
             InstallState::Offer {
                 note: OfferNote::Failed(reason),
-            } => reason,
+            } => reason.to_string(),
             other => panic!("not a failure: {other:?}"),
         }
     }
@@ -660,7 +665,10 @@ mod tests {
         );
 
         let mut flow = slow();
-        flow.event(event(1, Step::Failed("lost".to_owned())), later);
+        flow.event(
+            event(1, Step::Failed(FailReason::Extract("lost".to_owned()))),
+            later,
+        );
         assert_eq!(failure(flow.state()), "lost");
         assert!(!flow.attempt_running());
     }
@@ -1028,7 +1036,10 @@ mod tests {
         assert_eq!(flow.start(cable(), false), Some(Effect::Run(2)));
 
         // A failure ends an attempt, so the next click starts another.
-        flow.event(event(2, Step::Failed("no".to_owned())), now);
+        flow.event(
+            event(2, Step::Failed(FailReason::Extract("no".to_owned()))),
+            now,
+        );
         assert_eq!(flow.start(cable(), false), Some(Effect::Run(3)));
     }
 
@@ -1037,7 +1048,10 @@ mod tests {
         let mut flow = InstallFlow::new();
         let now = Instant::now();
         flow.start(cable(), false);
-        flow.event(event(1, Step::Failed("x".to_owned())), now);
+        flow.event(
+            event(1, Step::Failed(FailReason::Extract("x".to_owned()))),
+            now,
+        );
         flow.start(cable(), false);
         assert!(flow.event(event(1, Step::Exited(0)), now).is_empty());
         flow.event(event(1, Step::Finished), now);
@@ -1101,8 +1115,8 @@ mod tests {
         };
         for (step, note) in [
             (
-                Step::Failed("no".to_owned()),
-                OfferNote::Failed("no".to_owned()),
+                Step::Failed(FailReason::Extract("no".to_owned())),
+                OfferNote::Failed(FailReason::Extract("no".to_owned())),
             ),
             (Step::Busy, OfferNote::AlreadyRunning),
         ] {
@@ -1175,7 +1189,7 @@ mod tests {
         // device's block.
         for step in [
             Step::Exited(3),
-            Step::Failed("no pack".to_owned()),
+            Step::Failed(FailReason::Extract("no pack".to_owned())),
             Step::Busy,
         ] {
             for presence_first in [true, false] {
@@ -1223,12 +1237,11 @@ mod tests {
         let mut rig = Rig::new("flow-enable-failed");
         rig.install(&clean_pack(), false);
         rig.presence(Presence::Present);
-        rig.flow
-            .enable_result(Err("the config is read-only".to_owned()));
+        rig.flow.enable_result(Err(read_only_config()));
         assert_eq!(
             rig.flow.state(),
             &InstallState::Installed {
-                enable: Some(Err("the config is read-only".to_owned()))
+                enable: Some(Err(read_only_config()))
             }
         );
         // Outside `Installed`, a result is dropped.

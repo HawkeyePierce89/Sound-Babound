@@ -14,7 +14,8 @@ use global_hotkey::hotkey::HotKey;
 
 use crate::config::{self, DEFAULT_CONFIG, MicConfig, RawConfig, ResolvedConfig};
 use crate::platform::MicrophoneAccess;
-use crate::sound_list::{self, DecodeCache, IdCounter, SoundId, SoundList};
+use crate::sound_list::{self, DecodeCache, IdCounter, SoundId, SoundList, Unplayable};
+use crate::text::Text;
 use crate::{hotkeys, platform};
 
 /// Something the tray can do.
@@ -61,7 +62,7 @@ pub struct SoundItem {
     pub hotkey: Option<HotKey>,
     /// Why it cannot play (an unknown built-in, or a missing or undecodable
     /// file); `None` if it can.
-    pub unplayable: Option<String>,
+    pub unplayable: Option<Unplayable>,
 }
 
 impl SoundItem {
@@ -69,7 +70,7 @@ impl SoundItem {
         id: SoundId,
         label: &str,
         hotkey: Option<HotKey>,
-        unplayable: Option<String>,
+        unplayable: Option<Unplayable>,
     ) -> SoundItem {
         SoundItem {
             id,
@@ -317,16 +318,14 @@ pub fn apply_mic(control: &mut impl AudioControl, mic: &MicConfig, capture: bool
     }
 }
 
-/// The tray's "Mic to call" item while turning the mic on is refused
-/// (`presence::mic_toggle`): the virtual device is absent.
-pub const MIC_TOGGLE_REFUSED_LABEL: &str = "Mic to call: off (no virtual device)";
-
-/// The text of the tray's "Mic to call" item.
-pub fn mic_toggle_label(enabled: bool) -> &'static str {
+/// The text of the tray's "Mic to call" item. While turning the mic on is
+/// refused (`presence::mic_toggle`), the item reads
+/// [`Text::MicToggleRefused`] instead.
+pub fn mic_toggle_label(enabled: bool) -> Text {
     if enabled {
-        "Mic to call: on"
+        Text::MicToggleOn
     } else {
-        "Mic to call: off"
+        Text::MicToggleOff
     }
 }
 
@@ -335,23 +334,25 @@ pub fn mic_toggle_label(enabled: bool) -> &'static str {
 /// `platform::virtual_mic_not_found`). The capture state is appended only
 /// when the microphone cannot be heard, with a short reason when the capture
 /// is unavailable ([`capture_unavailable_reason`]).
-pub fn mic_status_label(status: &MicStatus, not_found: &str) -> String {
+pub fn mic_status_label(status: &MicStatus, not_found: Text) -> Text {
     match status {
-        MicStatus::Off => "Virtual mic: off".to_string(),
-        MicStatus::Starting => "Virtual mic: starting".to_string(),
-        MicStatus::NotFound(_) => format!("Virtual mic: {not_found}"),
-        MicStatus::Failed(_) => "Virtual mic: error, see log".to_string(),
+        MicStatus::Off => Text::MicStatusOff,
+        MicStatus::Starting => Text::MicStatusStarting,
+        MicStatus::NotFound(_) => Text::MicStatusNotFound {
+            note: Box::new(not_found),
+        },
+        MicStatus::Failed(_) => Text::MicStatusError,
         MicStatus::Active { device, capture } => match capture {
-            CaptureStatus::Running(_) | CaptureStatus::Starting => {
-                format!("Virtual mic: {device} (active)")
-            }
-            CaptureStatus::Disabled => {
-                format!("Virtual mic: {device} (active, microphone access denied)")
-            }
-            CaptureStatus::Unavailable { kind, .. } => format!(
-                "Virtual mic: {device} (active, microphone unavailable: {})",
-                capture_unavailable_reason(*kind)
-            ),
+            CaptureStatus::Running(_) | CaptureStatus::Starting => Text::MicStatusActive {
+                device: device.clone(),
+            },
+            CaptureStatus::Disabled => Text::MicStatusActiveDenied {
+                device: device.clone(),
+            },
+            CaptureStatus::Unavailable { kind, .. } => Text::MicStatusActiveUnavailable {
+                device: device.clone(),
+                kind: *kind,
+            },
         },
     }
 }
@@ -359,12 +360,12 @@ pub fn mic_status_label(status: &MicStatus, not_found: &str) -> String {
 /// A short reason, for the tray's status line and the mic indicator, why
 /// the capture failed to build with this kind of error. The full error is in
 /// the log.
-pub fn capture_unavailable_reason(kind: BuildErrorKind) -> &'static str {
+pub fn capture_unavailable_reason(kind: BuildErrorKind) -> Text {
     match kind {
-        BuildErrorKind::FeedbackExcluded => "default input is the virtual mic device",
-        BuildErrorKind::NoDevice => "no input device",
-        BuildErrorKind::DeviceNotFound => "input device not found",
-        BuildErrorKind::UnsupportedFormat | BuildErrorKind::Backend => "error, see log",
+        BuildErrorKind::FeedbackExcluded => Text::CaptureFeedbackExcluded,
+        BuildErrorKind::NoDevice => Text::CaptureNoDevice,
+        BuildErrorKind::DeviceNotFound => Text::CaptureDeviceNotFound,
+        BuildErrorKind::UnsupportedFormat | BuildErrorKind::Backend => Text::CaptureError,
     }
 }
 
@@ -381,7 +382,7 @@ pub struct Soundboard {
     map: ActionMap,
     list: SoundList,
     /// Every row's sound, or why it cannot play.
-    sounds: HashMap<SoundId, Result<LoadedSound, String>>,
+    sounds: HashMap<SoundId, Result<LoadedSound, Unplayable>>,
     ids: IdCounter,
     cache: DecodeCache,
 }
@@ -405,11 +406,14 @@ impl Soundboard {
         let mut items = Vec::with_capacity(list.rows().len());
         for row in list.rows() {
             let loaded = match &row.source {
-                Ok(source) => cache.get(source, &row.name).map(|sound| LoadedSound {
-                    sound,
-                    gain: row.gain,
-                }),
-                Err(reason) => Err(reason.clone()),
+                Ok(source) => cache
+                    .get(source, &row.name)
+                    .map(|sound| LoadedSound {
+                        sound,
+                        gain: row.gain,
+                    })
+                    .map_err(Unplayable::Load),
+                Err(reason) => Err(Unplayable::Resolve(reason.clone())),
             };
             // An unplayable row keeps its claim but registers nothing, so
             // its hotkey stays free for other apps.
@@ -545,6 +549,7 @@ mod tests {
 
     use super::*;
     use crate::config::DEMO;
+    use crate::lang::Lang;
     use crate::test_support::TempDir;
 
     /// Records every call; `accept` decides the return value of the queue
@@ -613,7 +618,12 @@ mod tests {
             SoundItem::new(SoundId(7), "one", Some(hk(Code::Digit1)), None),
             SoundItem::new(SoundId(3), "no hotkey", None, None),
             SoundItem::new(SoundId(12), "three", Some(hk(Code::Digit3)), None),
-            SoundItem::new(SoundId(5), "gone", None, Some("missing".into())),
+            SoundItem::new(
+                SoundId(5),
+                "gone",
+                None,
+                Some(Unplayable::Resolve(crate::config::ResolveError::EmptyPath)),
+            ),
         ]
     }
 
@@ -778,6 +788,27 @@ mod tests {
     }
 
     #[test]
+    fn playing_an_unplayable_sound_logs_its_reason_as_today() {
+        let dir = TempDir::new("actions-unplayable-log");
+        let path = write_config(
+            &dir,
+            "[[sound]]\nname = \"gone\"\npath = \"builtin:nope\"\n",
+        );
+        let board = load_board(&path).unwrap();
+        let gone = item(&board, "gone").id;
+        let audio = FakeAudio::new();
+        let logs = crate::test_support::capture_logs(|| board.play(gone, &audio));
+        assert_eq!(
+            logs,
+            [format!(
+                "WARN unknown built-in sound \"builtin:nope\"; available: {}; \
+                 the sound cannot play id={gone}",
+                crate::config::available_builtins()
+            )]
+        );
+    }
+
+    #[test]
     fn unplayable_sounds_are_listed_with_their_reason_and_register_no_hotkey() {
         let dir = TempDir::new("actions-decode");
         fs::write(dir.path().join("junk.wav"), b"not audio").unwrap();
@@ -816,6 +847,7 @@ mod tests {
                 .unplayable
                 .as_ref()
                 .unwrap()
+                .to_string()
                 .contains("builtin:nope")
         );
 
@@ -1107,13 +1139,20 @@ mod tests {
 
     #[test]
     fn mic_toggle_label_names_the_state() {
-        assert_eq!(mic_toggle_label(true), "Mic to call: on");
-        assert_eq!(mic_toggle_label(false), "Mic to call: off");
+        assert_eq!(mic_toggle_label(true).render(Lang::En), "Mic to call: on");
+        assert_eq!(mic_toggle_label(false).render(Lang::En), "Mic to call: off");
+        assert_eq!(
+            mic_toggle_label(true).render(Lang::Ru),
+            "Микрофон в звонок: вкл."
+        );
+        assert_eq!(
+            mic_toggle_label(false).render(Lang::Ru),
+            "Микрофон в звонок: выкл."
+        );
     }
 
-    #[test]
-    fn mic_status_labels_cover_every_status() {
-        let hint = "not found, install BlackHole";
+    /// Every mic status, with its status line in English and in Russian.
+    fn every_status_label() -> Vec<(MicStatus, &'static str, &'static str)> {
         let active = |capture| MicStatus::Active {
             device: "BlackHole 2ch".into(),
             capture,
@@ -1124,62 +1163,197 @@ mod tests {
                 error: "the full error".into(),
             })
         };
-        let cases = [
-            (MicStatus::Off, "Virtual mic: off"),
-            (MicStatus::Starting, "Virtual mic: starting"),
+        vec![
+            (
+                MicStatus::Off,
+                "Virtual mic: off",
+                "Виртуальный микрофон: выключен",
+            ),
+            (
+                MicStatus::Starting,
+                "Virtual mic: starting",
+                "Виртуальный микрофон: запуск",
+            ),
             (
                 MicStatus::NotFound("BlackHole".into()),
-                "Virtual mic: not found, install BlackHole",
+                "Virtual mic: not found, install the Sound-Babound Mic driver",
+                "Виртуальный микрофон: не найден, установите драйвер Sound-Babound Mic",
             ),
             (
                 MicStatus::Failed("device busy".into()),
                 "Virtual mic: error, see log",
+                "Виртуальный микрофон: ошибка, см. журнал",
             ),
             (
                 active(CaptureStatus::Running("MacBook Mic".into())),
                 "Virtual mic: BlackHole 2ch (active)",
+                "Виртуальный микрофон: BlackHole 2ch (активен)",
             ),
             (
                 active(CaptureStatus::Starting),
                 "Virtual mic: BlackHole 2ch (active)",
+                "Виртуальный микрофон: BlackHole 2ch (активен)",
             ),
             (
                 active(CaptureStatus::Disabled),
                 "Virtual mic: BlackHole 2ch (active, microphone access denied)",
+                "Виртуальный микрофон: BlackHole 2ch (активен, доступ к микрофону запрещён)",
             ),
             (
                 unavailable(BuildErrorKind::FeedbackExcluded),
                 "Virtual mic: BlackHole 2ch (active, microphone unavailable: \
                  default input is the virtual mic device)",
+                "Виртуальный микрофон: BlackHole 2ch (активен, микрофон недоступен: \
+                 вход по умолчанию — виртуальный микрофон)",
             ),
             (
                 unavailable(BuildErrorKind::NoDevice),
                 "Virtual mic: BlackHole 2ch (active, microphone unavailable: no input device)",
+                "Виртуальный микрофон: BlackHole 2ch (активен, микрофон недоступен: \
+                 нет устройства ввода)",
             ),
             (
                 unavailable(BuildErrorKind::DeviceNotFound),
                 "Virtual mic: BlackHole 2ch (active, microphone unavailable: \
                  input device not found)",
+                "Виртуальный микрофон: BlackHole 2ch (активен, микрофон недоступен: \
+                 устройство ввода не найдено)",
             ),
             (
                 unavailable(BuildErrorKind::UnsupportedFormat),
                 "Virtual mic: BlackHole 2ch (active, microphone unavailable: error, see log)",
+                "Виртуальный микрофон: BlackHole 2ch (активен, микрофон недоступен: \
+                 ошибка, см. журнал)",
             ),
             (
                 unavailable(BuildErrorKind::Backend),
                 "Virtual mic: BlackHole 2ch (active, microphone unavailable: error, see log)",
+                "Виртуальный микрофон: BlackHole 2ch (активен, микрофон недоступен: \
+                 ошибка, см. журнал)",
             ),
-        ];
-        for (status, label) in cases {
-            assert_eq!(mic_status_label(&status, hint), label, "{status:?}");
+        ]
+    }
+
+    #[test]
+    fn mic_status_labels_cover_every_status() {
+        for (status, en, ru) in every_status_label() {
+            let label = mic_status_label(&status, Text::MicNotFoundMacos);
+            assert_eq!(label.render(Lang::En), en, "{status:?}");
+            assert_eq!(label.render(Lang::Ru), ru, "{status:?}");
         }
         // The platform note is used verbatim, so Linux reads naturally.
+        let linux = mic_status_label(
+            &MicStatus::NotFound("sound_babound_sink".into()),
+            Text::MicNotFoundLinux,
+        );
         assert_eq!(
-            mic_status_label(
-                &MicStatus::NotFound("sound_babound_sink".into()),
-                "could not create it, see log"
-            ),
+            linux.render(Lang::En),
             "Virtual mic: could not create it, see log"
         );
+        assert_eq!(
+            linux.render(Lang::Ru),
+            "Виртуальный микрофон: не удалось создать, см. журнал"
+        );
+    }
+
+    #[test]
+    fn the_status_shows_a_real_name_as_it_is_and_no_name_translated() {
+        use babound_engine::DeviceName;
+
+        let active = |device| MicStatus::Active {
+            device,
+            capture: CaptureStatus::Starting,
+        };
+        // A device without a name: the placeholder in the language.
+        let unknown = mic_status_label(&active(DeviceName::Unknown), Text::MicNotFoundMacos);
+        assert_eq!(
+            unknown.render(Lang::En),
+            "Virtual mic: <unknown device> (active)"
+        );
+        assert_eq!(
+            unknown.render(Lang::Ru),
+            "Виртуальный микрофон: <неизвестное устройство> (активен)"
+        );
+        // A real device named exactly like the placeholder keeps its name.
+        let lookalike = mic_status_label(
+            &active(DeviceName::Named("<unknown device>".into())),
+            Text::MicNotFoundMacos,
+        );
+        assert_eq!(
+            lookalike.render(Lang::Ru),
+            "Виртуальный микрофон: <unknown device> (активен)"
+        );
+    }
+
+    #[test]
+    fn every_platform_note_reads_in_both_languages() {
+        for (note, en, ru) in [
+            (
+                Text::MicNotFoundMacos,
+                "not found, install the Sound-Babound Mic driver",
+                "не найден, установите драйвер Sound-Babound Mic",
+            ),
+            (
+                Text::MicNotFoundWindows,
+                "not found, install VB-CABLE from the Sound-Babound window",
+                "не найден, установите VB-CABLE из окна Sound-Babound",
+            ),
+            (
+                Text::MicNotFoundLinux,
+                "could not create it, see log",
+                "не удалось создать, см. журнал",
+            ),
+            (
+                Text::MicNotFoundOther,
+                "not found, check [mic] virtual_device",
+                "не найден, проверьте [mic] virtual_device",
+            ),
+        ] {
+            assert_eq!(note.render(Lang::En), en);
+            assert_eq!(note.render(Lang::Ru), ru);
+        }
+        // This platform's note is one of them.
+        assert!(matches!(
+            platform::virtual_mic_not_found(),
+            Text::MicNotFoundMacos
+                | Text::MicNotFoundWindows
+                | Text::MicNotFoundLinux
+                | Text::MicNotFoundOther
+        ));
+    }
+
+    #[test]
+    fn every_capture_unavailable_reason_reads_as_today() {
+        for (kind, en, ru) in [
+            (
+                BuildErrorKind::FeedbackExcluded,
+                "default input is the virtual mic device",
+                "вход по умолчанию — виртуальный микрофон",
+            ),
+            (
+                BuildErrorKind::NoDevice,
+                "no input device",
+                "нет устройства ввода",
+            ),
+            (
+                BuildErrorKind::DeviceNotFound,
+                "input device not found",
+                "устройство ввода не найдено",
+            ),
+            (
+                BuildErrorKind::UnsupportedFormat,
+                "error, see log",
+                "ошибка, см. журнал",
+            ),
+            (
+                BuildErrorKind::Backend,
+                "error, see log",
+                "ошибка, см. журнал",
+            ),
+        ] {
+            let reason = capture_unavailable_reason(kind);
+            assert_eq!(reason.render(Lang::En), en, "{kind:?}");
+            assert_eq!(reason.render(Lang::Ru), ru, "{kind:?}");
+        }
     }
 }

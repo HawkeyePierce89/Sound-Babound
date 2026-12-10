@@ -40,9 +40,12 @@
 
 use std::time::Instant;
 
+use super::driver::{TxStep, UnknownCause};
+use super::fail::FailReason;
 use super::flow::{DEVICE_WAIT, Effect, InstallState, InstallView, OfferNote, Unconfirmed};
 use super::intent::IntentTracker;
 use crate::config::DeviceTarget;
+use crate::config_edit::EditFailure;
 use crate::presence::Presence;
 
 /// Whether the transaction's restart request of the audio server went out.
@@ -71,16 +74,16 @@ pub enum DriverStep {
     Busy,
     /// The attempt failed before the authorization (the payload no longer
     /// matches, the wrapper could not start, …), with the reason.
-    Failed(String),
+    Failed(FailReason),
     /// The user cancelled the authorization prompt.
     Cancelled,
     /// The authorization was denied.
     Denied,
     /// The result is missing or unparsable: whether the files were copied
-    /// is unknown. With a one-line diagnostic.
-    Unknown(String),
+    /// is unknown, for this cause.
+    Unknown(UnknownCause),
     /// The transaction stopped before the commit at this step.
-    NotCommitted(String),
+    NotCommitted(TxStep),
     /// The transaction did not run with administrator rights.
     NoPrivileges,
     /// A reinstall's rollback failed: no driver is in place.
@@ -104,9 +107,6 @@ pub struct DriverEvent {
     pub attempt: u64,
     pub step: DriverStep,
 }
-
-/// The diagnostic of a runner that finished without sending a result.
-pub const NO_RESULT: &str = "the installer ended without a result";
 
 /// The driver install flow. One per process, owned by the shell beside the
 /// VB-CABLE flow, so hiding the window cancels nothing.
@@ -154,7 +154,7 @@ impl DriverFlow {
     }
 
     /// Why turning the mic on after the install failed, if it did.
-    pub fn enable_error(&self) -> Option<&str> {
+    pub fn enable_error(&self) -> Option<&EditFailure> {
         match &self.state {
             InstallState::Installed {
                 enable: Some(Err(error)),
@@ -211,7 +211,7 @@ impl DriverFlow {
             DriverStep::Finished => {
                 self.runner_running = false;
                 if self.state == InstallState::Authorizing {
-                    self.offer(OfferNote::Unknown(NO_RESULT.to_owned()));
+                    self.offer(OfferNote::Unknown(UnknownCause::RunnerEnded));
                 }
                 return Vec::new();
             }
@@ -318,7 +318,7 @@ impl DriverFlow {
 
     /// The result of the [`Effect::EnableMic`] edit, shown apart from the
     /// install's own result.
-    pub fn enable_result(&mut self, result: Result<(), String>) {
+    pub fn enable_result(&mut self, result: Result<(), EditFailure>) {
         if let InstallState::Installed { enable } = &mut self.state {
             *enable = Some(result);
         }
@@ -387,6 +387,7 @@ mod tests {
 
     use super::*;
     use crate::presence::PresenceTracker;
+    use crate::test_support::read_only_config;
 
     fn mic() -> DeviceTarget {
         DeviceTarget {
@@ -515,8 +516,8 @@ mod tests {
             InstallState::Installed { enable: None }
         );
 
-        rig.flow.enable_result(Err("disk full".to_owned()));
-        assert_eq!(rig.flow.enable_error(), Some("disk full"));
+        rig.flow.enable_result(Err(read_only_config()));
+        assert_eq!(rig.flow.enable_error(), Some(&read_only_config()));
         // Told again, the presence changes nothing.
         assert!(rig.presence(Presence::Present).is_empty());
         // A device gone after the install shows the offer again.
@@ -578,18 +579,22 @@ mod tests {
         let cases = [
             (DriverStep::Busy, OfferNote::AlreadyRunning),
             (
-                DriverStep::Failed("gone".into()),
-                OfferNote::Failed("gone".into()),
+                DriverStep::Failed(FailReason::Extract("gone".to_owned())),
+                OfferNote::Failed(FailReason::Extract("gone".to_owned())),
             ),
             (DriverStep::Cancelled, OfferNote::None),
             (DriverStep::Denied, OfferNote::Denied),
             (
-                DriverStep::Unknown("exit 1".into()),
-                OfferNote::Unknown("exit 1".into()),
+                DriverStep::Unknown(UnknownCause::UnexpectedOutput {
+                    excerpt: "exit 1".to_owned(),
+                }),
+                OfferNote::Unknown(UnknownCause::UnexpectedOutput {
+                    excerpt: "exit 1".to_owned(),
+                }),
             ),
             (
-                DriverStep::NotCommitted("signature".into()),
-                OfferNote::NotCommitted("signature".into()),
+                DriverStep::NotCommitted(TxStep::Signature),
+                OfferNote::NotCommitted(TxStep::Signature),
             ),
             (DriverStep::NoPrivileges, OfferNote::NoPrivileges),
             (DriverStep::NothingInPlace, OfferNote::NothingInPlace),
@@ -612,17 +617,17 @@ mod tests {
         // A device seen while authorizing is ignored.
         assert!(rig.presence(Presence::Present).is_empty());
         assert_eq!(rig.flow.state(), &InstallState::Authorizing);
-        assert!(rig.step(DriverStep::NotCommitted("copy".into())).is_empty());
+        assert!(rig.step(DriverStep::NotCommitted(TxStep::Copy)).is_empty());
         assert_eq!(
             rig.flow.state(),
-            &offer(OfferNote::NotCommitted("copy".into()))
+            &offer(OfferNote::NotCommitted(TxStep::Copy))
         );
         // Told after the failure, the presence changes nothing either.
         assert!(rig.presence(Presence::Present).is_empty());
         assert!(rig.presence(Presence::Absent).is_empty());
         assert_eq!(
             rig.flow.state(),
-            &offer(OfferNote::NotCommitted("copy".into()))
+            &offer(OfferNote::NotCommitted(TxStep::Copy))
         );
     }
 
@@ -641,7 +646,7 @@ mod tests {
         assert!(rig.step(DriverStep::Finished).is_empty());
         assert_eq!(
             rig.flow.state(),
-            &offer(OfferNote::Unknown(NO_RESULT.to_owned()))
+            &offer(OfferNote::Unknown(UnknownCause::RunnerEnded))
         );
         assert!(!rig.flow.attempt_running());
     }

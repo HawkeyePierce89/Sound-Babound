@@ -1,0 +1,13 @@
+Config file: /cfg/config.toml
+  note: /cfg/config.toml is malformed (invalid config: TOML parse error at line 1, column 5
+  |
+1 | [mic
+  |     ^
+unclosed table, expected `]`
+); using the defaults (mic off)
+Mic to call: off (turn it on from the tray, or set [mic] enabled = true)
+Virtual device pattern: "BlackHole"
+Virtual device: BlackHole 2ch (48000 Hz, 2 ch, f32)
+Microphone input: Built-in Microphone (44100 Hz, 1 ch, i16)
+Microphone permission: granted
+Virtual mic: available

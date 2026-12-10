@@ -1,0 +1,9 @@
+Config file: /cfg/config.toml
+Mic to call: on
+Virtual device pattern: "BlackHole"
+Virtual device: error (audio backend error: device busy (code -50))
+Microphone input: error (audio backend error: input busy)
+Microphone permission: granted
+Virtual mic: unavailable
+  - cannot open the virtual device: audio backend error: device busy (code -50)
+  - cannot open the microphone: audio backend error: input busy

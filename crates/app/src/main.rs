@@ -11,6 +11,7 @@ mod hotkeys;
 mod icon;
 mod install;
 mod instance;
+mod lang;
 mod lifecycle;
 mod logging;
 mod mic_report;
@@ -20,6 +21,7 @@ mod presence;
 mod sound_list;
 #[cfg(test)]
 mod test_support;
+mod text;
 mod tray;
 mod tray_menu;
 mod virtual_mic;

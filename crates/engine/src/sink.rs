@@ -90,13 +90,65 @@ impl fmt::Display for DeviceIdentity {
     }
 }
 
+/// A device's human-readable name, as the backend gives it, or none: a
+/// device the backend can neither describe nor identify (one that just went
+/// away). Its `Display` is the name, or `<unknown device>` for none, for
+/// logs and the CLI; a UI renders [`DeviceName::Unknown`] in its own
+/// language.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DeviceName {
+    /// The name the backend gave, shown as it is.
+    Named(String),
+    /// The device has neither a description nor an id.
+    Unknown,
+}
+
+impl DeviceName {
+    /// The English text of [`DeviceName::Unknown`].
+    pub const UNKNOWN_TEXT: &'static str = "<unknown device>";
+}
+
+impl fmt::Display for DeviceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeviceName::Named(name) => f.write_str(name),
+            DeviceName::Unknown => f.write_str(Self::UNKNOWN_TEXT),
+        }
+    }
+}
+
+/// A name equals the text it is; [`DeviceName::Unknown`] equals no text.
+impl PartialEq<str> for DeviceName {
+    fn eq(&self, other: &str) -> bool {
+        matches!(self, DeviceName::Named(name) if name == other)
+    }
+}
+
+impl PartialEq<&str> for DeviceName {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
+    }
+}
+
+impl From<String> for DeviceName {
+    fn from(name: String) -> DeviceName {
+        DeviceName::Named(name)
+    }
+}
+
+impl From<&str> for DeviceName {
+    fn from(name: &str) -> DeviceName {
+        DeviceName::Named(name.to_owned())
+    }
+}
+
 /// What a stream was built on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamInfo {
     /// Identity of the device the stream runs on.
     pub identity: DeviceIdentity,
     /// Human-readable device name.
-    pub device_name: String,
+    pub device_name: DeviceName,
     /// Stream sample rate in Hz.
     pub sample_rate: u32,
     /// Stream channel count.
@@ -324,6 +376,19 @@ mod tests {
     use super::*;
     use crate::mixer::Command;
     use crate::sound::Sound;
+
+    #[test]
+    fn device_names_display_as_today() {
+        let named = DeviceName::from("MacBook Pro Speakers");
+        assert_eq!(named.to_string(), "MacBook Pro Speakers");
+        assert_eq!(named, "MacBook Pro Speakers");
+        assert_eq!(DeviceName::Unknown.to_string(), "<unknown device>");
+        // A real device named like the placeholder is still a name.
+        let lookalike = DeviceName::from(String::from("<unknown device>"));
+        assert_eq!(lookalike.to_string(), "<unknown device>");
+        assert_ne!(lookalike, DeviceName::Unknown);
+        assert_ne!(DeviceName::Unknown, "<unknown device>");
+    }
 
     #[test]
     fn identities_compare_by_value() {

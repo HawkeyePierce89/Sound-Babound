@@ -5,31 +5,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use anyhow::Result;
 use babound_engine::{BuildErrorKind, CaptureStatus};
 use egui::{FontFamily, FontId};
 
 use super::*;
 use crate::actions::Soundboard;
-use crate::config::{self, BUILTIN_SOUNDS};
+use crate::config::{self, BUILTIN_SOUNDS, ConfigLoadError, ConfigLoadKind, UpdateStep};
 use crate::config_edit::EntryTarget;
-use crate::controller::{ConfigState, Revision};
+use crate::controller::{ConfigState, Refusal, Revision};
 use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
 use crate::hotkeys;
+use crate::install::driver::{TxStep, UnknownCause};
 use crate::install::driver_flow::{Cleanup, DriverEvent, DriverFlow, DriverStep, RestartRequest};
+use crate::install::fail::FailReason;
 use crate::install::flow::{InstallFlow, InstallState, OfferNote, SETUP_SLOW_AFTER, Unconfirmed};
 use crate::install::runner::{InstallEvent, Step};
-use crate::presence::MIC_ON_REFUSAL;
+use crate::lang::Lang;
+use crate::presence::MicRefusal;
 use crate::sound_list::ListChange;
+use crate::test_support::{en, read_only_config};
+use crate::text::Text;
 use crate::tray::IndicatorState;
-use crate::window::audition::RunningAudition;
-use crate::window::device_block::{
-    DRIVER_INSTALL_BUTTON, DRIVER_NOTE_TEXT, INSTALL_BUTTON, InstallActivity, NOTE_TEXT,
-};
+use crate::window::audition::{AuditionError, RunningAudition, SpawnError};
+use crate::window::device_block::InstallActivity;
 use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
-use crate::window::layout::{
-    DEFAULT_SIZE, MIN_SIZE, MIN_SLIDER_WIDTH, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
-};
-use crate::window::style::{ButtonLook, CHIP_TOOLTIP, ChipDot, ControlState};
+use crate::window::layout::{DEFAULT_SIZE, MIN_SIZE, MIN_SLIDER_WIDTH, Size, Widths, list_width};
+use crate::window::style::{ButtonLook, ChipDot, ControlState};
+
+/// The chip's hint in English.
+fn chip_hint() -> String {
+    Text::ChipTooltip.render(Lang::En)
+}
 
 /// Measures text in `font` outside a frame, as the view's elision does.
 fn measure(ctx: &egui::Context, font: &FontId) -> impl Fn(&str) -> f32 {
@@ -103,13 +110,26 @@ impl AuditionSpawner for FakeSpawner {
         id: u64,
         target: &OsStr,
         volume: AuditionVolume,
-    ) -> Result<Box<dyn RunningAudition>> {
+    ) -> Result<Box<dyn RunningAudition>, SpawnError> {
         self.spawned
             .push((id, target.to_string_lossy().into_owned()));
         self.log.borrow_mut().push("spawn");
         self.volumes.push(volume);
         Ok(Box::new(Killed))
     }
+}
+
+/// A config at `path` that does not parse, for `detail`.
+fn parse_error(detail: &str, path: impl Into<PathBuf>) -> ConfigLoadError {
+    ConfigLoadError {
+        path: path.into(),
+        kind: ConfigLoadKind::Parse(detail.to_owned()),
+    }
+}
+
+/// The state of a config at `path` that does not parse, for `detail`.
+fn broken_state(detail: &str, path: impl Into<PathBuf>) -> ConfigState {
+    ConfigState::Broken(parse_error(detail, path))
 }
 
 /// The committed state of a config text, and a record of the calls.
@@ -142,9 +162,9 @@ struct FakeHost {
     note: Option<PostInstallNote>,
     /// How many times the view dismissed the note.
     dismissals: usize,
-    /// What the next `edit` does: fail with this text, or commit this
+    /// What the next `edit` does: fail with this failure, or commit this
     /// config text with this list change. `None`: commit nothing new.
-    next_edit: Option<Result<(String, ListChange), String>>,
+    next_edit: Option<Result<(String, ListChange), EditFailure>>,
     /// What the next `reload` does: install this config text with fresh
     /// ids, or fail and leave the config broken with this error.
     /// `None`: succeed without a change.
@@ -191,12 +211,12 @@ impl WindowHost for FakeHost {
         }
     }
 
-    fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+    fn edit(&mut self, edit: ConfigEdit) -> Result<(), EditFailure> {
         self.edits.push(edit);
         self.log.borrow_mut().push("edit");
         match self.next_edit.take() {
             None => Ok(()),
-            Some(Err(error)) => Err(anyhow::anyhow!(error)),
+            Some(Err(failure)) => Err(failure),
             Some(Ok((text, change))) => {
                 let raw = config::parse(&text).unwrap();
                 self.board.rebuild(&raw, Path::new("/cfg"), change);
@@ -206,15 +226,13 @@ impl WindowHost for FakeHost {
         }
     }
 
-    fn reload(&mut self) -> Result<Invalidated> {
+    fn reload(&mut self) -> Result<Invalidated, EditFailure> {
         match self.next_reload.take() {
             None => Ok(Invalidated),
-            Some(Err(error)) => {
-                self.state = ConfigState::Broken {
-                    error: error.clone(),
-                    path: PathBuf::from("/cfg/config.toml"),
-                };
-                Err(anyhow::anyhow!(error))
+            Some(Err(detail)) => {
+                let error = parse_error(&detail, "/cfg/config.toml");
+                self.state = ConfigState::Broken(error.clone());
+                Err(EditFailure::Load(error))
             }
             Some(Ok(text)) => {
                 let raw = config::parse(&text).unwrap();
@@ -282,9 +300,10 @@ const PLATFORM: ViewPlatform = ViewPlatform {
     style: HotkeyStyle::Text { meta: "Super" },
     keys: HotkeyKeys::Layout,
     hotkeys_supported: true,
-    missing_hint: "install the cable",
+    missing_hint: Text::MissingHintWindows,
     setup: DeviceSetup::VbCable,
     offer: Offer::Button,
+    lang: Lang::En,
 };
 
 /// The macOS platform with an installable driver.
@@ -292,11 +311,12 @@ const DRIVER_PLATFORM: ViewPlatform = ViewPlatform {
     style: HotkeyStyle::Symbols,
     keys: HotkeyKeys::Position,
     hotkeys_supported: true,
-    missing_hint: "install the driver",
+    missing_hint: Text::MissingHintMacos,
     setup: DeviceSetup::Driver {
-        hint: "install the Sound-Babound Mic driver",
+        hint: Text::MicHintMacos,
     },
     offer: Offer::Button,
+    lang: Lang::En,
 };
 
 fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
@@ -305,14 +325,16 @@ fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
 
 #[test]
 fn the_driver_button_needs_a_payload_and_a_backend() {
-    let driver = DeviceSetup::Driver { hint: "hint" };
+    let driver = DeviceSetup::Driver {
+        hint: Text::MicHintMacos,
+    };
     let all = Installable {
         pack_embedded: true,
         one_click_supported: true,
         driver_payload: true,
         driver_backend: true,
     };
-    assert_eq!(platform_offer(driver, all), Offer::Button);
+    assert_eq!(platform_offer(&driver, all), Offer::Button);
     for can in [
         Installable {
             driver_payload: false,
@@ -323,7 +345,7 @@ fn the_driver_button_needs_a_payload_and_a_backend() {
             ..all
         },
     ] {
-        assert_eq!(platform_offer(driver, can), Offer::Link, "{can:?}");
+        assert_eq!(platform_offer(&driver, can), Offer::Link, "{can:?}");
     }
     // The VB-CABLE pack and setup do not make a driver installable.
     let vbcable_only = Installable {
@@ -331,7 +353,7 @@ fn the_driver_button_needs_a_payload_and_a_backend() {
         one_click_supported: true,
         ..Installable::default()
     };
-    assert_eq!(platform_offer(driver, vbcable_only), Offer::Link);
+    assert_eq!(platform_offer(&driver, vbcable_only), Offer::Link);
 }
 
 #[test]
@@ -342,18 +364,22 @@ fn the_vbcable_button_ignores_the_driver() {
         driver_payload: true,
         driver_backend: true,
     };
-    assert_eq!(platform_offer(DeviceSetup::VbCable, all), Offer::Button);
+    assert_eq!(platform_offer(&DeviceSetup::VbCable, all), Offer::Button);
     let driver_only = Installable {
         driver_payload: true,
         driver_backend: true,
         ..Installable::default()
     };
-    for setup in [DeviceSetup::VbCable, DeviceSetup::Hint("hint")] {
-        assert_eq!(platform_offer(setup, driver_only), Offer::Link, "{setup:?}");
+    for setup in [DeviceSetup::VbCable, DeviceSetup::Hint(Text::MicHintOther)] {
+        assert_eq!(
+            platform_offer(&setup, driver_only),
+            Offer::Link,
+            "{setup:?}"
+        );
     }
     assert_eq!(
         platform_offer(
-            DeviceSetup::VbCable,
+            &DeviceSetup::VbCable,
             Installable {
                 one_click_supported: false,
                 ..all
@@ -407,29 +433,36 @@ fn key(key: egui::Key, modifiers: egui::Modifiers) -> Event {
 /// every built-in label fits its name column without elision.
 #[test]
 fn the_built_in_labels_fit_the_default_size() {
+    for lang in [Lang::En, Lang::Ru] {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        // Two frames: the first one lays the panels out.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+
+        let columns = view.last_columns.unwrap();
+        let expected = columns_at(DEFAULT_SIZE.width, lang);
+        assert!(
+            (columns.name - expected.name).abs() < 1.0,
+            "{lang:?}: name column {} in the view, {} from the layout",
+            columns.name,
+            expected.name
+        );
+        let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
+        let listed: Vec<_> = config::listed_builtins().iter().collect();
+        assert_eq!(listed.len(), 12);
+        for entry in listed {
+            let elided = elide_end(entry.label, columns.name, measure(&ctx, &font));
+            assert_eq!(elided.tooltip, None, "{lang:?}: {} is elided", entry.label);
+        }
+    }
     let ctx = egui::Context::default();
     setup_context(&ctx);
     let mut host = FakeHost::of(config::DEFAULT_CONFIG);
     let mut view = view(&host);
-    // Two frames: the first one lays the panels out.
     frame(&ctx, &mut view, &mut host, Vec::new());
-    frame(&ctx, &mut view, &mut host, Vec::new());
-
-    let columns = view.last_columns.unwrap();
-    let expected = columns_at(DEFAULT_SIZE.width);
-    assert!(
-        (columns.name - expected.name).abs() < 1.0,
-        "name column {} in the view, {} from the layout",
-        columns.name,
-        expected.name
-    );
-    let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
-    let listed: Vec<_> = config::listed_builtins().iter().collect();
-    assert_eq!(listed.len(), 12);
-    for entry in listed {
-        let elided = elide_end(entry.label, columns.name, measure(&ctx, &font));
-        assert_eq!(elided.tooltip, None, "{} is elided", entry.label);
-    }
     // The default list shows every built-in, Rimshot first.
     let rows = view.model.rows();
     assert_eq!(rows[0].name, "Rimshot");
@@ -525,16 +558,16 @@ fn the_box_is_available_in_the_first_frame_after_the_device_appears() {
 #[test]
 fn a_refused_edit_shows_on_the_message_line() {
     let (_ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
-    host.next_edit = Some(Err(crate::presence::MIC_ON_REFUSAL.to_owned()));
+    host.next_edit = Some(Err(EditFailure::Mic(MicRefusal)));
     view.carry_out(Intent::Edit(ConfigEdit::SetMicEnabled(true)), &mut host);
     assert_eq!(
         view.message.as_deref(),
-        Some(crate::presence::MIC_ON_REFUSAL)
+        Some("No virtual mic device: install it first")
     );
 }
 
-fn columns_at(window_width: f32) -> Columns {
-    columns(list_width(window_width))
+fn columns_at(window_width: f32, lang: Lang) -> Columns {
+    columns(list_width(window_width), lang)
 }
 
 #[test]
@@ -691,12 +724,115 @@ const WITH_MINE: &str = "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\n";
 fn a_failed_edit_shows_its_error_until_an_edit_succeeds() {
     let mut host = FakeHost::of(config::DEFAULT_CONFIG);
     let mut view = view(&host);
-    host.next_edit = Some(Err("disk full".to_string()));
+    host.next_edit = Some(Err(write_failure()));
     view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.75), &mut host);
-    assert_eq!(view.message.as_deref(), Some("disk full"));
+    assert_eq!(
+        view.message.as_deref(),
+        Some("failed to write config /cfg/config.toml: disk full")
+    );
 
     view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.25), &mut host);
     assert_eq!(view.message, None);
+}
+
+/// A save of `/cfg/config.toml` that failed to write: the disk is full.
+fn write_failure() -> EditFailure {
+    EditFailure::Update {
+        path: PathBuf::from("/cfg/config.toml"),
+        step: UpdateStep::Write("disk full".to_owned()),
+    }
+}
+
+/// The message bar shows a failed edit in the view's language: the
+/// app-written layers translated, the path and the io detail as they are.
+#[test]
+fn the_message_bar_shows_a_failed_edit_in_the_views_language() {
+    let cases = [
+        (
+            Lang::En,
+            write_failure(),
+            "failed to write config /cfg/config.toml: disk full",
+        ),
+        (
+            Lang::Ru,
+            write_failure(),
+            "не удалось записать конфигурацию /cfg/config.toml: disk full",
+        ),
+        (
+            Lang::En,
+            EditFailure::Refused(Refusal::Broken),
+            "the config file has an error; fix it and reload the config before editing",
+        ),
+        (
+            Lang::Ru,
+            EditFailure::Refused(Refusal::Broken),
+            "в файле конфигурации ошибка; исправьте её и перезагрузите конфигурацию, \
+             прежде чем что-то менять",
+        ),
+        (
+            Lang::Ru,
+            EditFailure::Edit {
+                path: PathBuf::from("/cfg/config.toml"),
+                error: crate::config_edit::EditError::TargetChanged,
+            },
+            "не удалось изменить конфигурацию /cfg/config.toml: звук тем временем изменился \
+             в файле конфигурации; перезагрузите конфигурацию и попробуйте снова",
+        ),
+        (
+            Lang::Ru,
+            EditFailure::Mic(MicRefusal),
+            "Нет виртуального микрофона: сначала установите его",
+        ),
+    ];
+    for (lang, failure, expected) in cases {
+        let ctx = themed(egui::Theme::Light);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        host.next_edit = Some(Err(failure));
+        view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.75), &mut host);
+        assert_eq!(view.message.as_deref(), Some(expected), "{lang:?}");
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(
+            matches!(painted(expected).look, widgets::Look::Message { .. }),
+            "{lang:?}"
+        );
+    }
+}
+
+/// A failed reload shows its error on the message bar and in the banner,
+/// both in the view's language; the TOML detail and the path stay as
+/// they are.
+#[test]
+fn a_failed_reload_shows_in_the_banner_and_the_message_bar_in_the_views_language() {
+    let detail = "TOML parse error at line 3, column 7";
+    let cases = [
+        (
+            Lang::En,
+            format!("failed to parse config /cfg/config.toml: invalid config: {detail}"),
+        ),
+        (
+            Lang::Ru,
+            format!(
+                "не удалось разобрать конфигурацию /cfg/config.toml: ошибка в конфигурации: \
+                 {detail}"
+            ),
+        ),
+    ];
+    for (lang, expected) in cases {
+        let ctx = themed(egui::Theme::Dark);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        host.next_reload = Some(Err(detail.to_owned()));
+        view.carry_out(Intent::Reload, &mut host);
+        assert_eq!(view.message.as_deref(), Some(expected.as_str()), "{lang:?}");
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let banner = view.last_banner.clone().expect("the banner was drawn");
+        assert_eq!(banner.error, expected, "{lang:?}");
+        assert!(
+            matches!(painted(&expected).look, widgets::Look::Message { .. }),
+            "{lang:?}"
+        );
+    }
 }
 
 #[test]
@@ -788,7 +924,10 @@ fn a_failed_reload_shows_the_error_and_ends_the_capture_of_the_broken_config() {
 
     host.next_reload = Some(Err("bad toml".to_string()));
     view.carry_out(Intent::Reload, &mut host);
-    assert_eq!(view.message.as_deref(), Some("bad toml"));
+    assert_eq!(
+        view.message.as_deref(),
+        Some("failed to parse config /cfg/config.toml: invalid config: bad toml")
+    );
     assert_eq!(view.capture.target(), None);
     assert_eq!(host.resumes, 1);
     // The board was kept, so its ids and the audition still stand.
@@ -1150,22 +1289,25 @@ fn the_volume_texts_fit_their_cells() {
     let (ctx, _view) = volume_view(&mut host);
     let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
     let width = measure(&ctx, &font);
-    for control in CONTROLS {
-        let (label, _) = volume_texts(control);
-        assert!(
-            width(label) <= VOLUME_LABEL_WIDTH,
-            "{label} is {} wide",
-            width(label)
-        );
-    }
     // The readouts are monospace.
     let mono = ctx.global_style().text_styles[&TextStyle::Monospace].clone();
     let mono_width = measure(&ctx, &mono);
-    assert!(
-        mono_width("400%") <= PERCENT_WIDTH,
-        "400% is {}",
-        mono_width("400%")
-    );
+    for lang in [Lang::En, Lang::Ru] {
+        let widths = Widths::of(lang);
+        for control in CONTROLS {
+            let label = volume_texts(control).0.render(lang);
+            assert!(
+                width(&label) <= widths.volume_label,
+                "{lang:?}: {label} is {} wide",
+                width(&label)
+            );
+        }
+        assert!(
+            mono_width("400%") <= widths.percent,
+            "{lang:?}: 400% is {}",
+            mono_width("400%")
+        );
+    }
 }
 
 /// The volume panel at the minimum size, without and with the
@@ -1376,7 +1518,7 @@ fn block_on_waits_for_a_wake_from_another_thread() {
 /// and the mic off.
 fn every_indicator() -> Vec<Indicator> {
     let active = |capture| MicStatus::Active {
-        device: "Cable".to_string(),
+        device: "Cable".into(),
         capture,
     };
     let mut statuses = vec![
@@ -1384,7 +1526,7 @@ fn every_indicator() -> Vec<Indicator> {
         MicStatus::Starting,
         MicStatus::NotFound("Cable".to_string()),
         MicStatus::Failed("boom".to_string()),
-        active(CaptureStatus::Running("Built-in".to_string())),
+        active(CaptureStatus::Running("Built-in".into())),
         active(CaptureStatus::Starting),
         active(CaptureStatus::Disabled),
     ];
@@ -1423,9 +1565,11 @@ fn every_indicator_state_has_a_chip_text_without_a_glyph_dot() {
         );
     }
     for indicator in &indicators {
-        let text = chip_text(indicator);
-        assert_eq!(text, indicator.text);
-        assert!(!text.contains('●'), "{text:?} draws the dot as a glyph");
+        for lang in Lang::ALL {
+            let text = chip_text(indicator, lang);
+            assert_eq!(text, indicator.text.render(lang));
+            assert!(!text.contains('●'), "{text:?} draws the dot as a glyph");
+        }
     }
 }
 
@@ -1487,90 +1631,58 @@ fn every_hotkey_label() -> Vec<String> {
 /// rendered in. Add each new fixed text here.
 fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
     let proportional = [
-        TITLE,
-        MIC_BOX_LABEL,
-        MIC_BOX_TOOLTIP,
-        MIC_ON_REFUSAL,
-        CHIP_TOOLTIP,
-        SETTINGS_TOOLTIP,
-        SETTINGS,
-        CHECKING,
-        MIC_OFF_SUFFIX,
-        WAYLAND_NOTICE,
-        BROKEN_TEXT,
-        RELOAD,
-        DISMISS,
-        ADD_SOUND,
-        ADD_SOUND_TOOLTIP,
-        PLAY,
-        STOP,
-        PLAY_TOOLTIP,
-        REMOVE,
-        REMOVE_TOOLTIP,
-        REFUSED_TEXT,
-        MINIMIZE_LABEL,
-        MINIMIZE_TOOLTIP,
-        STOP_ALL_LABEL,
-        STOP_ALL_HELP,
-        SOUNDS_LABEL,
-        SOUNDS_TOOLTIP,
-        CALL_SOUNDS_LABEL,
-        CALL_SOUNDS_TOOLTIP,
-        CALL_MIC_LABEL,
-        CALL_MIC_TOOLTIP,
         "350%",
-        HOTKEY_TOOLTIP,
-        WAITING,
-        PRESS_A_KEY,
-        NO_HOTKEY,
-        INSTALL_BUTTON,
-        DOWNLOAD_LINK_TEXT,
-        NOTE_TEXT,
-        device_block::RESTART_NEEDED,
-        device_block::SETUP_SLOW,
-        device_block::ALREADY_RUNNING,
-        DRIVER_INSTALL_BUTTON,
-        DRIVER_NOTE_TEXT,
-        MIC_ACCESS_DENIED_NOTE,
-        device_block::DRIVER_TEXT,
-        device_block::DRIVER_APPROVAL,
-        device_block::DRIVER_ENABLES,
-        device_block::AUTHORIZING,
-        device_block::CONFIRMING_RESTART,
-        device_block::DETECTING_DRIVER,
-        device_block::RESTART_FAILED_TEXT,
-        device_block::REPLACEMENT_UNCONFIRMED_TEXT,
-        device_block::DEVICE_NOT_DETECTED_TEXT,
-        device_block::DENIED_TEXT,
-        device_block::NOTHING_IN_PLACE_TEXT,
-        device_block::DRIVER_NO_PRIVILEGES_TEXT,
+        en(Text::BlockInstallVbCable),
+        en(Text::BlockDownloadVbCable),
+        en(Text::NoteVbCableInstalled),
+        en(Text::BlockRestartNeeded),
+        en(Text::BlockSetupSlow),
+        en(Text::BlockAlreadyRunning),
+        en(Text::BlockInstallDriver),
+        en(Text::NoteDriverInstalled),
+        en(Text::NoteMicAccessDenied),
+        en(Text::BlockDriverLine),
+        en(Text::BlockDriverApproval),
+        en(Text::BlockEnablesWhenDone),
+        en(Text::BlockAuthorizing),
+        en(Text::BlockConfirmingRestart),
+        en(Text::BlockDetectingDriver),
+        en(Text::BlockRestartFailed),
+        en(Text::BlockReplacementUnconfirmed),
+        en(Text::BlockDeviceNotDetected),
+        en(Text::BlockDenied),
+        en(Text::BlockNothingInPlace),
+        en(Text::BlockNoPrivileges),
     ];
     let mut strings: Vec<(String, FontFamily)> = proportional
         .iter()
         .map(|text| (text.to_string(), FontFamily::Proportional))
         .collect();
     // Captions are drawn upper-cased; the list's count is digits.
-    for text in [
-        LIST_CAPTION.to_uppercase(),
-        SETTINGS.to_uppercase(),
-        MIC_BOX_LABEL.to_uppercase(),
-        "0123456789".to_owned(),
-    ] {
-        strings.push((text, FontFamily::Proportional));
+    for lang in Lang::ALL {
+        for caption in [Text::ListCaption, Text::Settings, Text::MicBox] {
+            strings.push((
+                caption.render(lang).to_uppercase(),
+                FontFamily::Proportional,
+            ));
+        }
     }
+    strings.push(("0123456789".to_owned(), FontFamily::Proportional));
     // The monospace texts: the volume readouts, the mic report (with this
     // platform's missing-device hint), the banner's error and paths, whole
     // and elided.
     for gain in [0.0, 0.05, 0.5, 1.0, 1.35, SLIDER_MAX, 4.0] {
         strings.push((percent_text(gain), FontFamily::Monospace));
     }
-    for hint in [
-        PLATFORM.missing_hint,
-        DRIVER_PLATFORM.missing_hint,
-        crate::platform::virtual_device_missing_hint(),
-    ] {
-        let report = crate::mic_report::format_mic_check(&probe_result(0, 3).check, hint);
-        strings.push((report.text, FontFamily::Monospace));
+    for lang in Lang::ALL {
+        for hint in [
+            PLATFORM.missing_hint,
+            DRIVER_PLATFORM.missing_hint,
+            crate::platform::virtual_device_missing_hint(),
+        ] {
+            let report = crate::mic_report::format_mic_check(&probe_result(0, 3).check, hint, lang);
+            strings.push((report.text, FontFamily::Monospace));
+        }
     }
     strings.push((
         "TOML parse error at line 3, column 7\n  |\n3 | name = \"Rimshot\n  |       ^\n\
@@ -1588,34 +1700,112 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         assert!(elided.tooltip.is_some(), "{path} was cut");
         strings.push((elided.text, FontFamily::Monospace));
     }
-    for indicator in every_indicator() {
-        strings.push((chip_text(&indicator).to_owned(), FontFamily::Proportional));
+    // The texts converted to the catalogue, in both languages.
+    for lang in Lang::ALL {
+        for indicator in every_indicator() {
+            strings.push((chip_text(&indicator, lang), FontFamily::Proportional));
+        }
+        for text in [MicRefusal.text(), Text::ChipTooltip] {
+            strings.push((text.render(lang), FontFamily::Proportional));
+        }
+        for sample in Text::samples() {
+            match sample.paint {
+                crate::text::Paint::Proportional => {
+                    strings.push((sample.text.render(lang), FontFamily::Proportional));
+                }
+                crate::text::Paint::Caption => strings.push((
+                    sample.text.render(lang).to_uppercase(),
+                    FontFamily::Proportional,
+                )),
+                crate::text::Paint::Monospace => {
+                    strings.push((sample.text.render(lang), FontFamily::Monospace));
+                }
+                crate::text::Paint::NotPainted => {}
+            }
+        }
+    }
+    // The formatted error messages, in both languages: the message bar's
+    // (proportional) and the banner's inset (monospace), with real io,
+    // TOML and path details.
+    let load_errors = [
+        parse_error(
+            "TOML parse error at line 3, column 7\nexpected `=`",
+            "/Users/someone/Library/Application Support/sound-babound/config.toml",
+        ),
+        ConfigLoadError {
+            path: PathBuf::from("C:\\Users\\someone\\AppData\\Roaming\\config.toml"),
+            kind: ConfigLoadKind::Read("Access is denied. (os error 5)".to_owned()),
+        },
+    ];
+    for lang in Lang::ALL {
+        let mut messages = vec![
+            write_failure().text().render(lang),
+            read_only_config().text().render(lang),
+            EditFailure::Refused(Refusal::Broken).text().render(lang),
+            EditFailure::Refused(Refusal::NoConfigFile)
+                .text()
+                .render(lang),
+            EditFailure::Refused(Refusal::ShuttingDown)
+                .text()
+                .render(lang),
+            EditFailure::Mic(MicRefusal).text().render(lang),
+            AuditionError::CannotPlay {
+                name: "Ёжик «Тест»".to_owned(),
+                reason: crate::config::ResolveError::UnknownBuiltin {
+                    raw: "builtin:nope".to_owned(),
+                },
+            }
+            .text()
+            .render(lang),
+            AuditionError::Spawn(SpawnError::Start("No such file or directory".to_owned()))
+                .text()
+                .render(lang),
+            crate::window::audition::AuditionFailure::NoOutput {
+                status: "exit status: 1".to_owned(),
+            }
+            .render(lang),
+            crate::window::model::NotUtf8Path(PathBuf::from("/tmp/sound.wav"))
+                .text()
+                .render(lang),
+        ];
+        for error in &load_errors {
+            let banner = error.text().render(lang);
+            strings.push((banner, FontFamily::Monospace));
+            messages.push(EditFailure::Load(error.clone()).text().render(lang));
+        }
+        for message in messages {
+            strings.push((message, FontFamily::Proportional));
+        }
     }
     // Hotkey labels show in the monospace field, and in problem lines.
     for label in every_hotkey_label() {
         strings.push((label.clone(), FontFamily::Monospace));
         strings.push((label, FontFamily::Proportional));
     }
-    for state in every_install_state() {
-        for line in device_block::install_lines(&InstallView {
-            state,
-            running: false,
-        })
-        .lines
-        {
-            strings.push((line.text, FontFamily::Proportional));
+    for lang in [Lang::En, Lang::Ru] {
+        for state in every_install_state() {
+            let view = InstallView {
+                state,
+                running: false,
+            };
+            for line in device_block::install_lines(&view, lang).lines {
+                strings.push((line.text, FontFamily::Proportional));
+            }
         }
+        strings.push((
+            device_block::enable_failed_text(&read_only_config()).render(lang),
+            FontFamily::Proportional,
+        ));
     }
-    strings.push((
-        device_block::enable_failed_text("the config is read-only"),
-        FontFamily::Proportional,
-    ));
-    for block in every_block() {
+    for block in every_block(Lang::En)
+        .into_iter()
+        .chain(every_block(Lang::Ru))
+    {
         for line in block.lines() {
             match line {
                 Line::Text(text) => strings.push((text.clone(), FontFamily::Proportional)),
                 Line::TextWithLink { text, link, url } => {
-                    for text in [text, link, url] {
+                    for text in [text.as_str(), link, url] {
                         strings.push((text.to_string(), FontFamily::Proportional));
                     }
                 }
@@ -1632,7 +1822,9 @@ fn every_install_state() -> Vec<InstallState> {
             note: OfferNote::None,
         },
         InstallState::Offer {
-            note: OfferNote::Failed("VB-CABLE setup exited with code 1".to_owned()),
+            note: OfferNote::Failed(FailReason::Extract(
+                "VB-CABLE setup exited with code 1".to_owned(),
+            )),
         },
         InstallState::Offer {
             note: OfferNote::Exited(1),
@@ -1659,10 +1851,12 @@ fn every_install_state() -> Vec<InstallState> {
             note: OfferNote::Denied,
         },
         InstallState::Offer {
-            note: OfferNote::Unknown("osascript exited with 1".to_owned()),
+            note: OfferNote::Unknown(UnknownCause::UnexpectedOutput {
+                excerpt: "osascript exited with 1".to_owned(),
+            }),
         },
         InstallState::Offer {
-            note: OfferNote::NotCommitted("signature".to_owned()),
+            note: OfferNote::NotCommitted(TxStep::Signature),
         },
         InstallState::Offer {
             note: OfferNote::NoPrivileges,
@@ -1683,8 +1877,9 @@ fn every_install_state() -> Vec<InstallState> {
     ]
 }
 
-/// Every variant of the missing-device block, with this platform's hint.
-fn every_block() -> Vec<BlockView> {
+/// Every variant of the missing-device block, with this platform's hint,
+/// in `lang`.
+fn every_block(lang: Lang) -> Vec<BlockView> {
     let default = config::MicConfig::default().target();
     let explicit = crate::config::DeviceTarget {
         explicit: true,
@@ -1702,9 +1897,10 @@ fn every_block() -> Vec<BlockView> {
         blocks.extend(device_block::block(
             target,
             Presence::Absent,
-            setup,
+            &setup,
             offer,
             InstallActivity::Idle,
+            lang,
         ));
     }
     assert_eq!(blocks.len(), 6);
@@ -1800,7 +1996,7 @@ fn the_windows_block_with_the_link_opens_the_vendor_page() {
 #[test]
 fn the_hint_block_is_drawn_without_an_offer() {
     let platform = ViewPlatform {
-        setup: DeviceSetup::Hint("install the cable"),
+        setup: DeviceSetup::Hint(Text::MicHintOther),
         offer: Offer::Link,
         ..PLATFORM
     };
@@ -1809,7 +2005,9 @@ fn the_hint_block_is_drawn_without_an_offer() {
     assert_eq!(block.offer(), None);
     assert_eq!(
         block.lines().last(),
-        Some(&Line::Text("Install the cable.".to_string()))
+        Some(&Line::Text(
+            "Set [mic] virtual_device to a virtual audio cable's playback device.".to_string()
+        ))
     );
     assert!(view.last_block_links.is_empty());
     assert_eq!(view.last_install_button, None);
@@ -1855,8 +2053,8 @@ fn an_install_started_before_an_explicit_pattern_keeps_its_status() {
         assert_eq!(
             view.last_install_lines,
             [
-                device_block::AWAITING_APPROVAL,
-                device_block::DEVICE_SOFTWARE_NOTE
+                en(Text::BlockAwaitingApproval),
+                en(Text::BlockDeviceSoftwareNote)
             ],
             "{presence:?}"
         );
@@ -1901,7 +2099,7 @@ fn every_install_state_is_drawn_in_the_block() {
         };
         let (_ctx, view, _host) = install_view(install.clone(), presence);
         assert!(view.last_block.is_some(), "{state:?}");
-        let expected: Vec<String> = device_block::install_lines(&install)
+        let expected: Vec<String> = device_block::install_lines(&install, Lang::En)
             .lines
             .into_iter()
             .map(|line| line.text)
@@ -1971,7 +2169,7 @@ fn hiding_and_reopening_during_an_install_shows_its_state() {
     frame(&ctx, &mut view, &mut host, Vec::new());
     frame(&ctx, &mut view, &mut host, Vec::new());
     assert!(view.last_block.is_some());
-    let expected: Vec<String> = device_block::install_lines(&host.install)
+    let expected: Vec<String> = device_block::install_lines(&host.install, Lang::En)
         .lines
         .into_iter()
         .map(|line| line.text)
@@ -1993,7 +2191,7 @@ fn the_restart_text_shows_with_the_vendor_link() {
     let (ctx, mut view, mut host) = install_view(install, Presence::Absent);
     // In the same frame: the restart text, the vendor link and an
     // enabled button.
-    assert_eq!(view.last_install_lines, [device_block::RESTART_NEEDED]);
+    assert_eq!(view.last_install_lines, [en(Text::BlockRestartNeeded)]);
     assert_eq!(view.last_block_links.len(), 1);
     let (url, rect) = view.last_block_links[0];
     assert_eq!(url, VB_CABLE_URL);
@@ -2017,7 +2215,7 @@ fn the_busy_text_is_drawn() {
     };
     let (_ctx, view, _host) = install_view(install, Presence::Absent);
     assert!(view.last_block.is_some());
-    assert_eq!(view.last_install_lines, [device_block::ALREADY_RUNNING]);
+    assert_eq!(view.last_install_lines, [en(Text::BlockAlreadyRunning)]);
     assert_eq!(
         view.last_install_button.map(|(_, enabled)| enabled),
         Some(true)
@@ -2080,17 +2278,17 @@ fn the_slow_setup_warning_shows_survives_a_hide_and_clears_on_the_exit() {
 
         assert!(!flow_of(&mut host).tick(slow_at - Duration::from_nanos(1)));
         redraw(&ctx, &mut view, &mut host);
-        assert_eq!(view.last_install_lines, [device_block::INSTALLING]);
+        assert_eq!(view.last_install_lines, [en(Text::BlockInstalling)]);
         assert_eq!(button_enabled(&view), Some(false));
 
         assert!(flow_of(&mut host).tick(slow_at));
         redraw(&ctx, &mut view, &mut host);
-        assert_eq!(view.last_install_lines, [device_block::SETUP_SLOW]);
+        assert_eq!(view.last_install_lines, [en(Text::BlockSetupSlow)]);
         assert_eq!(button_enabled(&view), Some(false));
 
         // Hiding cancels nothing; the reopened window still warns.
         hide_and_reopen(&ctx, &mut view, &mut host);
-        assert_eq!(view.last_install_lines, [device_block::SETUP_SLOW]);
+        assert_eq!(view.last_install_lines, [en(Text::BlockSetupSlow)]);
         assert_eq!(button_enabled(&view), Some(false));
         assert_eq!(host.installs, 0);
 
@@ -2104,22 +2302,23 @@ fn the_slow_setup_warning_shows_survives_a_hide_and_clears_on_the_exit() {
             exited,
         );
         redraw(&ctx, &mut view, &mut host);
-        let expected: Vec<String> = device_block::install_lines(&flow_of(&mut host).view())
-            .lines
-            .into_iter()
-            .map(|line| line.text)
-            .collect();
+        let expected: Vec<String> =
+            device_block::install_lines(&flow_of(&mut host).view(), Lang::En)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect();
         assert!(!expected.is_empty(), "{code}");
         assert_eq!(view.last_install_lines, expected, "{code}");
         assert!(
             !view
                 .last_install_lines
                 .iter()
-                .any(|line| line == device_block::SETUP_SLOW),
+                .any(|line| line == en(Text::BlockSetupSlow)),
             "{code}"
         );
         if code == 0 {
-            assert_eq!(view.last_install_lines, [device_block::FINISHING]);
+            assert_eq!(view.last_install_lines, [en(Text::BlockFinishing)]);
         } else {
             assert_eq!(
                 view.last_install_lines,
@@ -2133,11 +2332,11 @@ fn the_slow_setup_warning_shows_survives_a_hide_and_clears_on_the_exit() {
 fn hiding_and_reopening_while_preparing_keeps_the_attempt() {
     let (ctx, mut view, mut host) = flow_view();
     redraw(&ctx, &mut view, &mut host);
-    assert_eq!(view.last_install_lines, [device_block::PREPARING]);
+    assert_eq!(view.last_install_lines, [en(Text::BlockPreparing)]);
     assert_eq!(button_enabled(&view), Some(false));
 
     hide_and_reopen(&ctx, &mut view, &mut host);
-    assert_eq!(view.last_install_lines, [device_block::PREPARING]);
+    assert_eq!(view.last_install_lines, [en(Text::BlockPreparing)]);
     assert_eq!(button_enabled(&view), Some(false));
     assert!(flow_of(&mut host).attempt_running());
     assert_eq!(host.installs, 0);
@@ -2154,8 +2353,8 @@ fn hiding_and_reopening_while_preparing_keeps_the_attempt() {
     assert_eq!(
         view.last_install_lines,
         [
-            device_block::AWAITING_APPROVAL,
-            device_block::DEVICE_SOFTWARE_NOTE
+            en(Text::BlockAwaitingApproval),
+            en(Text::BlockDeviceSoftwareNote)
         ]
     );
 }
@@ -2172,7 +2371,7 @@ fn the_note_is_dismissed_and_gone_in_the_next_frame() {
     // The device is there: no block, only the note.
     assert_eq!(view.last_block, None);
     let (lines, rect) = view.last_note.clone().expect("the note was drawn");
-    assert_eq!(lines, [NOTE_TEXT]);
+    assert_eq!(lines, [en(Text::NoteVbCableInstalled)]);
     click_at(&ctx, &mut view, &mut host, rect.center());
     assert_eq!(host.dismissals, 1);
     frame(&ctx, &mut view, &mut host, Vec::new());
@@ -2186,12 +2385,12 @@ fn a_failed_enable_shows_under_the_note() {
     let mut host = FakeHost::of(config::DEFAULT_CONFIG);
     host.install = InstallView {
         state: InstallState::Installed {
-            enable: Some(Err("the config is read-only".to_owned())),
+            enable: Some(Err(read_only_config())),
         },
         running: false,
     };
     host.note = Some(PostInstallNote {
-        enable_error: Some("the config is read-only".to_owned()),
+        enable_error: Some(read_only_config()),
         ..Default::default()
     });
     let mut view = view(&host);
@@ -2200,8 +2399,8 @@ fn a_failed_enable_shows_under_the_note() {
     assert_eq!(
         lines,
         [
-            NOTE_TEXT.to_owned(),
-            device_block::enable_failed_text("the config is read-only"),
+            en(Text::NoteVbCableInstalled).to_owned(),
+            en(device_block::enable_failed_text(&read_only_config())).to_owned(),
         ]
     );
     // Apart from the install's own result: no block, no failure line.
@@ -2236,7 +2435,7 @@ fn driver_view(
 }
 
 fn lines_of(install: &InstallView) -> Vec<String> {
-    device_block::install_lines(install)
+    device_block::install_lines(install, Lang::En)
         .lines
         .into_iter()
         .map(|line| line.text)
@@ -2251,10 +2450,13 @@ fn the_driver_block_with_its_button_starts_an_install() {
     assert!(
         block
             .lines()
-            .contains(&Line::Text(device_block::DRIVER_APPROVAL.to_owned()))
+            .contains(&Line::Text(en(Text::BlockDriverApproval).to_owned()))
     );
     assert!(view.last_block_links.is_empty());
-    assert_eq!(view.last_install_button_text, Some(DRIVER_INSTALL_BUTTON));
+    assert_eq!(
+        view.last_install_button_text,
+        Some(en(Text::BlockInstallDriver).to_owned())
+    );
     let (rect, enabled) = view.last_install_button.expect("the button was drawn");
     assert!(enabled);
     click_at(&ctx, &mut view, &mut host, rect.center());
@@ -2275,7 +2477,9 @@ fn the_driver_block_without_a_payload_shows_the_hint_and_no_button() {
     assert_eq!(
         block.lines().last(),
         Some(&Line::Text(
-            "Install the Sound-Babound Mic driver.".to_string()
+            "Install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), then choose \
+             \"Sound-Babound Mic\" as the microphone in the call app."
+                .to_string()
         ))
     );
     assert!(view.last_block_links.is_empty());
@@ -2322,13 +2526,15 @@ fn every_driver_state_is_drawn_in_the_block() {
         ),
         (
             InstallState::Offer {
-                note: OfferNote::Unknown("osascript exited with 1".to_owned()),
+                note: OfferNote::Unknown(UnknownCause::UnexpectedOutput {
+                    excerpt: "osascript exited with 1".to_owned(),
+                }),
             },
             false,
         ),
         (
             InstallState::Offer {
-                note: OfferNote::NotCommitted("signature".to_owned()),
+                note: OfferNote::NotCommitted(TxStep::Signature),
             },
             false,
         ),
@@ -2361,7 +2567,10 @@ fn every_driver_state_is_drawn_in_the_block() {
         assert_eq!(expected.len(), 1, "{state:?}");
         assert_eq!(view.last_install_lines, expected, "{state:?}");
         assert_eq!(button_enabled(&view), Some(!running), "{state:?}");
-        assert_eq!(view.last_install_button_text, Some(DRIVER_INSTALL_BUTTON));
+        assert_eq!(
+            view.last_install_button_text,
+            Some(en(Text::BlockInstallDriver).to_owned())
+        );
     }
 }
 
@@ -2370,20 +2579,20 @@ fn the_driver_failure_lines_are_drawn() {
     for (note, text) in [
         (
             OfferNote::NoPrivileges,
-            device_block::DRIVER_NO_PRIVILEGES_TEXT.to_owned(),
+            en(Text::BlockNoPrivileges).to_owned(),
         ),
-        (OfferNote::Denied, device_block::DENIED_TEXT.to_owned()),
+        (OfferNote::Denied, en(Text::BlockDenied).to_owned()),
         (
-            OfferNote::NotCommitted("copy".to_owned()),
-            device_block::driver_failed_text("copy"),
+            OfferNote::NotCommitted(TxStep::Copy),
+            en(device_block::driver_failed_text(TxStep::Copy)).to_owned(),
         ),
         (
-            OfferNote::Unknown("no result".to_owned()),
-            device_block::commit_unknown_text("no result"),
+            OfferNote::Unknown(UnknownCause::NoResult),
+            en(device_block::commit_unknown_text(&UnknownCause::NoResult)).to_owned(),
         ),
         (
             OfferNote::NothingInPlace,
-            device_block::NOTHING_IN_PLACE_TEXT.to_owned(),
+            en(Text::BlockNothingInPlace).to_owned(),
         ),
     ] {
         let install = InstallView {
@@ -2443,7 +2652,7 @@ fn the_driver_statuses_follow_the_flow() {
     }
 
     redraw(&ctx, &mut view, &mut host);
-    assert_eq!(view.last_install_lines, [device_block::AUTHORIZING]);
+    assert_eq!(view.last_install_lines, [en(Text::BlockAuthorizing)]);
     assert_eq!(button_enabled(&view), Some(false));
 
     let t0 = Instant::now();
@@ -2458,14 +2667,14 @@ fn the_driver_statuses_follow_the_flow() {
     );
     flow_of(&mut host).event(step(DriverStep::Finished), t0);
     redraw(&ctx, &mut view, &mut host);
-    assert_eq!(view.last_install_lines, [device_block::CONFIRMING_RESTART]);
+    assert_eq!(view.last_install_lines, [en(Text::BlockConfirmingRestart)]);
     assert_eq!(button_enabled(&view), Some(false));
 
     flow_of(&mut host).event(step(DriverStep::ServerReplaced), t0);
     host.presence = Presence::Unknown;
     redraw(&ctx, &mut view, &mut host);
     assert!(view.last_block.is_some());
-    assert_eq!(view.last_install_lines, [device_block::DETECTING_DRIVER]);
+    assert_eq!(view.last_install_lines, [en(Text::BlockDetectingDriver)]);
     assert_eq!(button_enabled(&view), Some(false));
 
     flow_of(&mut host).presence(Presence::Present, t0 + Duration::from_secs(1));
@@ -2474,7 +2683,7 @@ fn the_driver_statuses_follow_the_flow() {
     redraw(&ctx, &mut view, &mut host);
     assert_eq!(view.last_block, None);
     let (lines, _) = view.last_note.clone().expect("the note was drawn");
-    assert_eq!(lines, [DRIVER_NOTE_TEXT]);
+    assert_eq!(lines, [en(Text::NoteDriverInstalled)]);
 }
 
 #[test]
@@ -2489,22 +2698,25 @@ fn the_driver_note_with_a_denied_microphone() {
     let mut view = view_on(&host, DRIVER_PLATFORM);
     redraw(&ctx, &mut view, &mut host);
     let (lines, _) = view.last_note.clone().expect("the note was drawn");
-    assert_eq!(lines, [DRIVER_NOTE_TEXT, MIC_ACCESS_DENIED_NOTE]);
+    assert_eq!(
+        lines,
+        [en(Text::NoteDriverInstalled), en(Text::NoteMicAccessDenied)]
+    );
     assert_eq!(view.last_block, None);
 
     // With a failed auto-enable too, each on its own line.
     host.note = Some(PostInstallNote {
         capture_denied: true,
-        enable_error: Some("the config is read-only".to_owned()),
+        enable_error: Some(read_only_config()),
     });
     redraw(&ctx, &mut view, &mut host);
     let (lines, rect) = view.last_note.clone().expect("the note was drawn");
     assert_eq!(
         lines,
         [
-            DRIVER_NOTE_TEXT.to_owned(),
-            MIC_ACCESS_DENIED_NOTE.to_owned(),
-            device_block::enable_failed_text("the config is read-only"),
+            en(Text::NoteDriverInstalled).to_owned(),
+            en(Text::NoteMicAccessDenied).to_owned(),
+            en(device_block::enable_failed_text(&read_only_config())).to_owned(),
         ]
     );
 
@@ -2519,7 +2731,13 @@ fn the_driver_note_with_a_denied_microphone() {
     let mut windows = view_on(&host, PLATFORM);
     redraw(&ctx, &mut windows, &mut host);
     let (lines, _) = windows.last_note.clone().expect("the note was drawn");
-    assert_eq!(lines, [NOTE_TEXT, MIC_ACCESS_DENIED_NOTE]);
+    assert_eq!(
+        lines,
+        [
+            en(Text::NoteVbCableInstalled),
+            en(Text::NoteMicAccessDenied)
+        ]
+    );
 }
 
 /// The fonts `setup_context` leaves installed (the ones the app ships,
@@ -2574,8 +2792,8 @@ fn the_chip_paints_its_dot_at_its_left_in_its_look() {
         (
             true,
             MicStatus::Active {
-                device: "Cable".to_string(),
-                capture: CaptureStatus::Running("Built-in".to_string()),
+                device: "Cable".into(),
+                capture: CaptureStatus::Running("Built-in".into()),
             },
             IndicatorState::On,
         ),
@@ -2697,10 +2915,10 @@ fn space_on_a_focused_painted_button_produces_its_intent() {
         frame(&ctx, &mut view, &mut host, Vec::new());
         let space = || vec![key(egui::Key::Space, egui::Modifiers::NONE)];
 
-        let play = painted(PLAY);
+        let play = painted(en(Text::Play));
         ctx.memory_mut(|memory| memory.request_focus(play.id));
         frame(&ctx, &mut view, &mut host, Vec::new());
-        match painted(PLAY).look {
+        match painted(en(Text::Play)).look {
             widgets::Look::Button(look) => {
                 assert_eq!(look.focus, Some(crate::window::style::FOCUS_OUTLINE));
             }
@@ -2713,25 +2931,25 @@ fn space_on_a_focused_painted_button_produces_its_intent() {
         // The row now shows Stop, in the playing look.
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert!(matches!(
-            painted(STOP).look,
+            painted(en(Text::Stop)).look,
             widgets::Look::Button(look) if look.fill == Some(Token::Accent)
                 || look.fill == Some(Token::AccentHover)
         ));
 
-        let add = painted(ADD_SOUND);
+        let add = painted(en(Text::AddSound));
         ctx.memory_mut(|memory| memory.request_focus(add.id));
         frame(&ctx, &mut view, &mut host, Vec::new());
         frame(&ctx, &mut view, &mut host, space());
         assert_eq!(host.pickers.len(), 1, "{theme:?}");
 
-        let switch = painted(SETTINGS);
+        let switch = painted(en(Text::Settings));
         ctx.memory_mut(|memory| memory.request_focus(switch.id));
         frame(&ctx, &mut view, &mut host, Vec::new());
         frame(&ctx, &mut view, &mut host, space());
         assert_eq!(view.page, Page::Settings, "{theme:?}");
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert!(matches!(
-            painted(SETTINGS).look,
+            painted(en(Text::Settings)).look,
             widgets::Look::Button(look) if look.text == Token::AccentText
         ));
     }
@@ -2749,7 +2967,7 @@ fn painted_widgets_of_a_broken_config_take_no_click() {
     view.carry_out(Intent::Reload, &mut host);
     frame(&ctx, &mut view, &mut host, Vec::new());
     frame(&ctx, &mut view, &mut host, Vec::new());
-    let add = painted(ADD_SOUND);
+    let add = painted(en(Text::AddSound));
     assert!(!add.enabled);
     let fields: Vec<_> = widgets::records()
         .into_iter()
@@ -2782,7 +3000,11 @@ fn probe_result(id: u64, notes: usize) -> ProbeResult {
         id,
         check: MicCheck {
             config: Some(PathBuf::from("/cfg/config.toml")),
-            notes: (0..notes).map(|n| format!("note {n}")).collect(),
+            notes: (0..notes)
+                .map(|n| crate::config::ConfigNote::CannotLocate {
+                    detail: format!("note {n}"),
+                })
+                .collect(),
             mic: MicConfig {
                 enabled: true,
                 virtual_device: "Cable".to_string(),
@@ -2821,8 +3043,8 @@ fn the_chip_shows_its_state_text_and_chevron() {
         (
             true,
             MicStatus::Active {
-                device: "Cable".to_string(),
-                capture: CaptureStatus::Running("Built-in".to_string()),
+                device: "Cable".into(),
+                capture: CaptureStatus::Running("Built-in".into()),
             },
             IndicatorState::On,
         ),
@@ -2849,7 +3071,11 @@ fn the_chip_shows_its_state_text_and_chevron() {
                     .into_iter()
                     .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
                     .expect("the chip was recorded");
-                assert_eq!(record.label, expected.text, "{theme:?} {state:?}");
+                assert_eq!(
+                    record.label,
+                    expected.text.render(Lang::En),
+                    "{theme:?} {state:?}"
+                );
                 let look = chip_look(state, open);
                 assert_eq!(
                     record.look,
@@ -2865,7 +3091,10 @@ fn the_chip_shows_its_state_text_and_chevron() {
                     crate::window::style::Chevron::Down
                 };
                 assert_eq!(look.chevron, chevron);
-                assert_eq!(view.last_chip_tooltip.as_deref(), Some(CHIP_TOOLTIP));
+                assert_eq!(
+                    view.last_chip_tooltip.as_deref(),
+                    Some(chip_hint().as_str())
+                );
             }
         }
     }
@@ -2879,10 +3108,10 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
         let ctx = themed(theme);
         let mut host = FakeHost::of("[mic]\nenabled = true\n");
         host.status = MicStatus::Active {
-            device: "Cable".to_string(),
+            device: "Cable".into(),
             capture: CaptureStatus::Disabled,
         };
-        let full = mic_indicator(true, &host.status).text;
+        let full = mic_indicator(true, &host.status).text.render(Lang::En);
         let mut view = view(&host);
         for _ in 0..2 {
             frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
@@ -2897,14 +3126,14 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
         );
         assert_eq!(
             view.last_chip_tooltip.as_deref(),
-            Some(chip_tooltip(&full, true).as_str())
+            Some(chip_tooltip(&full, &chip_hint(), true).as_str())
         );
         assert!(
             view.last_chip_tooltip
                 .as_deref()
-                .is_some_and(|tip| tip.starts_with(&full) && tip.ends_with(CHIP_TOOLTIP))
+                .is_some_and(|tip| tip.starts_with(&full) && tip.ends_with(&chip_hint()))
         );
-        let switch = painted(SETTINGS);
+        let switch = painted(en(Text::Settings));
         assert!(
             switch.rect.right() <= MIN_SIZE.width - MARGIN + 0.5,
             "{theme:?}: settings at {:?}",
@@ -2922,7 +3151,7 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
         let elided = matches!(wide.look, widgets::Look::Chip { elided: true, .. });
         assert_eq!(
             view.last_chip_tooltip.as_deref(),
-            Some(chip_tooltip(&full, elided).as_str())
+            Some(chip_tooltip(&full, &chip_hint(), elided).as_str())
         );
     }
 }
@@ -2936,10 +3165,10 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
         let ctx = themed(theme);
         let mut host = FakeHost::of("[mic]\nenabled = true\n");
         host.status = MicStatus::Active {
-            device: "Cable".to_string(),
+            device: "Cable".into(),
             capture: CaptureStatus::Disabled,
         };
-        let full = mic_indicator(true, &host.status).text;
+        let full = mic_indicator(true, &host.status).text.render(Lang::En);
         let mut view = view(&host);
         // At this width the chip's room lies between its fixed parts
         // and its fixed parts plus the ellipsis.
@@ -2959,7 +3188,7 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
         );
         assert_eq!(
             view.last_chip_tooltip.as_deref(),
-            Some(chip_tooltip(&full, true).as_str()),
+            Some(chip_tooltip(&full, &chip_hint(), true).as_str()),
             "{theme:?}"
         );
         // No text of the chip's is painted: its room held not even the
@@ -3139,7 +3368,12 @@ fn a_long_report_is_capped_and_scrolls() {
     // One note of one long word, which wraps anywhere, so the text
     // reaches the right edge of the width it is given.
     let mut result = probe_result(0, 60);
-    result.check.notes.push("x".repeat(400));
+    result
+        .check
+        .notes
+        .push(crate::config::ConfigNote::CannotLocate {
+            detail: "x".repeat(400),
+        });
     assert!(view.probe_finished(result, Instant::now()));
     frame(&ctx, &mut view, &mut host, Vec::new());
     frame(&ctx, &mut view, &mut host, Vec::new());
@@ -3385,7 +3619,7 @@ fn the_volume_rows_are_dimmed_or_disabled_by_their_look() {
                 .expect("the caption");
             let mic_off = text == VOLUMES;
             assert_eq!(
-                caption.galley.text().ends_with(MIC_OFF_SUFFIX),
+                caption.galley.text().ends_with(en(Text::MicOffSuffix)),
                 mic_off,
                 "{theme:?}: {}",
                 caption.galley.text()
@@ -3409,7 +3643,7 @@ fn the_volume_rows_are_dimmed_or_disabled_by_their_look() {
                     (bounds.right() - cell.right()).abs() < 1.0,
                     "{control:?} right-aligned: {bounds:?} in {cell:?}"
                 );
-                let (label, _) = volume_texts(*control);
+                let label = en(volume_texts(*control).0);
                 let label = texts
                     .iter()
                     .find(|text| text.galley.text() == label)
@@ -3527,7 +3761,7 @@ fn the_toolbar_shows_the_count_and_add_sound_above_the_list() {
         assert_eq!(count, "13");
         let list = view.last_list_rect.expect("the list was drawn");
         assert!(toolbar.bottom() <= list.top(), "{toolbar:?} over {list:?}");
-        let add = painted(ADD_SOUND);
+        let add = painted(en(Text::AddSound));
         assert!(add.enabled);
         assert!(toolbar.contains_rect(add.rect), "{:?}", add.rect);
         // The button reaches the window margin; the rows stop at the
@@ -3550,7 +3784,7 @@ fn the_toolbar_shows_the_count_and_add_sound_above_the_list() {
         click_pos(&ctx, &mut view, &mut host, add.rect.center());
         assert_eq!(host.pickers.len(), 1, "{theme:?}");
         frame(&ctx, &mut view, &mut host, Vec::new());
-        let add = painted(ADD_SOUND);
+        let add = painted(en(Text::AddSound));
         assert!(!add.enabled);
         click_pos(&ctx, &mut view, &mut host, add.rect.center());
         assert_eq!(host.pickers.len(), 1);
@@ -3558,11 +3792,11 @@ fn the_toolbar_shows_the_count_and_add_sound_above_the_list() {
         // Nor while the config is broken.
         view.picked(PickerResult { tag: 0, path: None }, &mut host);
         frame(&ctx, &mut view, &mut host, Vec::new());
-        assert!(painted(ADD_SOUND).enabled);
+        assert!(painted(en(Text::AddSound)).enabled);
         host.next_reload = Some(Err("bad toml".to_owned()));
         view.carry_out(Intent::Reload, &mut host);
         frame(&ctx, &mut view, &mut host, Vec::new());
-        assert!(!painted(ADD_SOUND).enabled);
+        assert!(!painted(en(Text::AddSound)).enabled);
     }
 }
 
@@ -3630,7 +3864,7 @@ fn the_playing_row_shows_stop_on_an_accent_soft_background() {
             .into_iter()
             .find(|record| row.play.contains(record.rect.center()))
             .expect("Play was drawn");
-        assert_eq!(play.label, PLAY);
+        assert_eq!(play.label, en(Text::Play));
         let widgets::Look::Button(look) = play.look else {
             panic!("{:?}", play.look);
         };
@@ -3643,7 +3877,7 @@ fn the_playing_row_shows_stop_on_an_accent_soft_background() {
             let expected = (drawn.id == mine).then_some(Token::AccentSoft);
             assert_eq!(drawn.background, expected, "{:?}", drawn.id);
         }
-        let stop = painted(STOP);
+        let stop = painted(en(Text::Stop));
         let widgets::Look::Button(look) = stop.look else {
             panic!("{:?}", stop.look);
         };
@@ -3732,7 +3966,7 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
             (label.as_str(), HotkeyFieldLook::Problem)
         );
         let (text, look) = row_hotkey(&drawn_row(&view, free));
-        assert_eq!(text, NO_HOTKEY);
+        assert_eq!(text, en(Text::HotkeyNone));
         assert!(matches!(look, HotkeyFieldLook::Empty { faint: false }));
         // The clash's problem line is under its row, in danger.
         let under = drawn_row(&view, clash).under;
@@ -3745,7 +3979,10 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         view.carry_out(Intent::Capture(CaptureTarget::Sound(clash)), &mut host);
         frame(&ctx, &mut view, &mut host, Vec::new());
         let (text, look) = row_hotkey(&drawn_row(&view, clash));
-        assert_eq!((text.as_str(), look), (WAITING, HotkeyFieldLook::Requested));
+        assert_eq!(
+            (text.as_str(), look),
+            (en(Text::HotkeyWaiting), HotkeyFieldLook::Requested)
+        );
         let id = *host
             .suspended
             .last()
@@ -3753,7 +3990,10 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         assert!(view.capture_ack(id));
         frame(&ctx, &mut view, &mut host, Vec::new());
         let (text, look) = row_hotkey(&drawn_row(&view, clash));
-        assert_eq!((text.as_str(), look), (PRESS_A_KEY, HotkeyFieldLook::Armed));
+        assert_eq!(
+            (text.as_str(), look),
+            (en(Text::HotkeyPressAKey), HotkeyFieldLook::Armed)
+        );
         assert_eq!(
             row_hotkey(&drawn_row(&view, bound)).1,
             HotkeyFieldLook::Binding { faint: false }
@@ -3777,7 +4017,7 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         );
         assert_eq!(row.under.len(), 1);
         assert_eq!(row.under[0].0, Token::Warn);
-        assert_eq!(row.under[0].1, REFUSED_TEXT);
+        assert_eq!(row.under[0].1, en(Text::HotkeyRefused));
     }
 }
 
@@ -3835,8 +4075,16 @@ fn a_broken_config_draws_every_hotkey_field_faint() {
                 label.as_str(),
                 HotkeyFieldLook::Binding { faint: true },
             ),
-            (clash, NO_HOTKEY, HotkeyFieldLook::Empty { faint: true }),
-            (free, NO_HOTKEY, HotkeyFieldLook::Empty { faint: true }),
+            (
+                clash,
+                en(Text::HotkeyNone),
+                HotkeyFieldLook::Empty { faint: true },
+            ),
+            (
+                free,
+                en(Text::HotkeyNone),
+                HotkeyFieldLook::Empty { faint: true },
+            ),
         ];
         for (id, text, look) in expected {
             let record = field(id);
@@ -4035,7 +4283,7 @@ fn a_click_after_typing_a_name_saves_the_rename_first() {
     let mine = row_id(&view, "Mine");
     type_into_mine(&ctx, &mut view, &mut host, mine);
     host.next_edit = Some(Ok((renamed.clone(), ListChange::Metadata)));
-    let add = painted(ADD_SOUND).rect.center();
+    let add = painted(en(Text::AddSound)).rect.center();
     click_pos(&ctx, &mut view, &mut host, add);
     assert_eq!(host.edits, vec![rename(&original)]);
     assert_eq!(*host.log.borrow(), ["edit", "picker"]);
@@ -4184,8 +4432,8 @@ fn every_install_state_draws_its_card_tone_and_line_kinds() {
             let mut view = view_on(&host, platform);
             frame(&ctx, &mut view, &mut host, Vec::new());
             let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
-            let lines = device_block::install_lines(&install);
-            let (tone, rect) = card(BLOCK_LABEL);
+            let lines = device_block::install_lines(&install, Lang::En);
+            let (tone, rect) = card(en(Text::BlockName));
             assert_eq!(tone, lines.tone(), "{state:?}");
             assert_eq!(Some(rect), view.last_block_rect);
             assert_card_painted(&shapes, theme, rect, tone);
@@ -4260,15 +4508,12 @@ fn the_banner_shows_its_monospace_error_and_its_elided_path() {
     for theme in THEMES {
         let ctx = themed(theme);
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
-        host.state = ConfigState::Broken {
-            error: "TOML parse error at line 14".to_owned(),
-            path: PathBuf::from(&long),
-        };
+        host.state = broken_state("TOML parse error at line 14", PathBuf::from(&long));
         let mut view = view(&host);
         frame(&ctx, &mut view, &mut host, Vec::new());
         let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
         let banner = view.last_banner.clone().expect("the banner was drawn");
-        let (tone, rect) = card(BANNER_LABEL);
+        let (tone, rect) = card(en(Text::BannerName));
         assert_eq!(tone, CardTone::Danger);
         assert_eq!(rect, banner.card);
         assert_card_painted(&shapes, theme, rect, tone);
@@ -4284,9 +4529,12 @@ fn the_banner_shows_its_monospace_error_and_its_elided_path() {
         });
         assert!(inset, "the danger-soft inset");
         let texts = painted_texts(&shapes);
+        let error =
+            format!("failed to parse config {long}: invalid config: TOML parse error at line 14");
+        assert_eq!(banner.error, error);
         let (_, font, color) = texts
             .iter()
-            .find(|(text, _, _)| text == "TOML parse error at line 14")
+            .find(|(text, _, _)| *text == error)
             .expect("the error was painted");
         assert_eq!(font.family, FontFamily::Monospace);
         assert_eq!(*color, theme::color(themed, Token::Danger));
@@ -4312,7 +4560,7 @@ fn the_banner_shows_its_monospace_error_and_its_elided_path() {
             banner.path_room
         );
 
-        let reload = painted(RELOAD);
+        let reload = painted(en(Text::ConfigReload));
         assert_eq!(reload.rect, banner.reload);
         assert!(matches!(
             reload.look,
@@ -4336,13 +4584,13 @@ fn the_note_is_a_success_card_with_dismiss_at_the_bottom_right() {
         let ctx = themed(theme);
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
         host.note = Some(PostInstallNote {
-            enable_error: Some("the config is read-only".to_owned()),
+            enable_error: Some(read_only_config()),
             capture_denied: true,
         });
         let mut view = view(&host);
         frame(&ctx, &mut view, &mut host, Vec::new());
         let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
-        let (tone, rect) = card(NOTE_LABEL);
+        let (tone, rect) = card(en(Text::NoteName));
         assert_eq!(tone, CardTone::Success);
         assert_eq!(Some(rect), view.last_note_rect);
         assert_card_painted(&shapes, theme, rect, tone);
@@ -4350,17 +4598,17 @@ fn the_note_is_a_success_card_with_dismiss_at_the_bottom_right() {
             status_lines(),
             [
                 (
-                    MIC_ACCESS_DENIED_NOTE.to_owned(),
+                    en(Text::NoteMicAccessDenied).to_owned(),
                     status_line_look(LineKind::Warning)
                 ),
                 (
-                    device_block::enable_failed_text("the config is read-only"),
+                    en(device_block::enable_failed_text(&read_only_config())).to_owned(),
                     status_line_look(LineKind::Problem)
                 ),
             ]
         );
         let (_, dismiss) = view.last_note.clone().expect("the note was drawn");
-        let record = painted(DISMISS);
+        let record = painted(en(Text::Dismiss));
         assert_eq!(record.rect, dismiss);
         assert!(matches!(
             record.look,
@@ -4554,13 +4802,16 @@ fn the_settings_page_is_one_card_with_two_rows() {
         };
         let muted = theme::color(themed, Token::TextMuted);
         // The caption sits above the card.
-        assert_eq!(color_of(&SETTINGS.to_uppercase()), muted);
-        assert_eq!(color_of(MINIMIZE_TOOLTIP), muted);
-        assert_eq!(color_of(STOP_ALL_HELP), muted);
-        assert_eq!(color_of(STOP_ALL_LABEL), theme::color(themed, Token::Text));
+        assert_eq!(color_of(&en(Text::Settings).to_uppercase()), muted);
+        assert_eq!(color_of(en(Text::MinimizeTooltip)), muted);
+        assert_eq!(color_of(en(Text::StopAllHelp)), muted);
+        assert_eq!(
+            color_of(en(Text::StopAllHotkey)),
+            theme::color(themed, Token::Text)
+        );
 
         // The box, with its explanation under the label.
-        let minimize = painted(MINIMIZE_LABEL);
+        let minimize = painted(en(Text::MinimizeToTray));
         assert!(matches!(minimize.look, widgets::Look::Checkbox(_)));
         assert!(minimize.enabled);
         assert!(settings.card.contains_rect(minimize.rect));
@@ -4610,7 +4861,7 @@ fn the_settings_page_is_one_card_with_two_rows() {
 fn the_minimize_box_keeps_its_tooltip() {
     let (ctx, mut view, mut host) =
         settings_view(config::DEFAULT_CONFIG, egui::Theme::Light, DEFAULT_SIZE);
-    let minimize = painted(MINIMIZE_LABEL);
+    let minimize = painted(en(Text::MinimizeToTray));
     let hover = minimize.rect.center();
     // Hovered past the tooltip delay.
     let mut shapes = Vec::new();
@@ -4628,7 +4879,7 @@ fn the_minimize_box_keeps_its_tooltip() {
     assert_eq!(
         texts
             .iter()
-            .filter(|(text, _, _)| text == MINIMIZE_TOOLTIP)
+            .filter(|(text, _, _)| text == en(Text::MinimizeTooltip))
             .count(),
         2,
         "the muted line and the tooltip"
@@ -4640,7 +4891,7 @@ fn the_minimize_box_keeps_its_tooltip() {
 fn clicking_the_minimize_box_saves_it() {
     let (ctx, mut view, mut host) =
         settings_view(config::DEFAULT_CONFIG, egui::Theme::Dark, DEFAULT_SIZE);
-    let minimize = painted(MINIMIZE_LABEL);
+    let minimize = painted(en(Text::MinimizeToTray));
     click_pos(&ctx, &mut view, &mut host, minimize.rect.center());
     assert_eq!(host.edits, vec![ConfigEdit::SetMinimizeToTray(false)]);
 }
@@ -4662,7 +4913,7 @@ fn the_stop_all_field_shows_its_five_states() {
 
         let (_, view, _) = settings_view(NONE, theme, DEFAULT_SIZE);
         let (text, look) = stop_all_field(&view);
-        assert_eq!(text, NO_HOTKEY);
+        assert_eq!(text, en(Text::HotkeyNone));
         assert_eq!(look, HotkeyFieldLook::Empty { faint: false });
 
         let (ctx, mut view, mut host) = settings_view(INVALID, theme, DEFAULT_SIZE);
@@ -4678,14 +4929,17 @@ fn the_stop_all_field_shows_its_five_states() {
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert_eq!(
             stop_all_field(&view),
-            (WAITING.to_owned(), HotkeyFieldLook::Requested)
+            (
+                en(Text::HotkeyWaiting).to_owned(),
+                HotkeyFieldLook::Requested
+            )
         );
         let id = *host.suspended.last().expect("the capture suspended");
         assert!(view.capture_ack(id));
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert_eq!(
             stop_all_field(&view),
-            (PRESS_A_KEY.to_owned(), HotkeyFieldLook::Armed)
+            (en(Text::HotkeyPressAKey).to_owned(), HotkeyFieldLook::Armed)
         );
     }
 }
@@ -4728,10 +4982,13 @@ fn a_refused_stop_all_shows_the_warn_note() {
         let settings = view.last_settings.clone().unwrap();
         assert_eq!(settings.under.len(), 1);
         let (tone, text, rect) = &settings.under[0];
-        assert_eq!((*tone, text.as_str()), (Token::Warn, REFUSED_TEXT));
+        assert_eq!(
+            (*tone, text.as_str()),
+            (Token::Warn, en(Text::HotkeyRefused))
+        );
         assert!(settings.card.contains_rect(*rect));
         assert_eq!(
-            painted(REFUSED_TEXT).look,
+            painted(en(Text::HotkeyRefused)).look,
             widgets::Look::DotLine(Token::Warn)
         );
     }
@@ -4763,43 +5020,58 @@ enum PassPage {
     Settings,
 }
 
-/// A view at the minimum size in `theme` on `page`, with everything at
+/// A long configured binding: elided at its end in the hotkey column of
+/// both languages.
+const LONG_BINDING: &str = "Ctrl+Alt+Shift+Super+PageDown";
+
+/// The volumes, and one row with [`LONG_BINDING`].
+fn overloaded_config() -> String {
+    format!(
+        "{VOLUMES}\n[[sound]]\nname = \"Long\"\npath = \"builtin:demo\"\nhotkey = \"{LONG_BINDING}\"\n"
+    )
+}
+
+/// A view of `size` in `lang` and `theme` on `page`, with everything at
 /// once: the open report longer than its cap, the Wayland notice, the
-/// missing-device block, the post-install note and a message of several
-/// kilobytes.
+/// missing-device block, the post-install note, a message of several
+/// kilobytes and a row with a long binding.
 fn overloaded_view(
+    lang: Lang,
     theme: egui::Theme,
     page: PassPage,
+    size: Size,
 ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
     let ctx = themed(theme);
-    let mut host = FakeHost::of(VOLUMES);
+    let mut host = FakeHost::of(&overloaded_config());
     host.presence = Presence::Absent;
     host.note = Some(PostInstallNote::default());
     let wayland = ViewPlatform {
         hotkeys_supported: false,
+        lang,
         ..PLATFORM
     };
     let mut view = view_on(&host, wayland);
-    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
     if page == PassPage::Settings {
         view.carry_out(Intent::SwitchPage, &mut host);
     }
     view.carry_out(Intent::ToggleReport, &mut host);
-    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
     assert!(view.probe_finished(probe_result(0, 60), Instant::now()));
     view.message = Some("could not decode the file ".repeat(200));
     for _ in 0..3 {
-        frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
     }
     (ctx, view, host)
 }
 
 /// Scrolls the scroll area under `pos` down by `step` points per frame
-/// for `frames` frames, then lets it settle.
+/// for `frames` frames in a window of `size`, then lets it settle.
 fn scroll_down_at(
     ctx: &egui::Context,
     view: &mut WindowView<FakeSpawner>,
     host: &mut FakeHost,
+    size: Size,
     pos: egui::Pos2,
     step: f32,
     frames: usize,
@@ -4812,16 +5084,10 @@ fn scroll_down_at(
             source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
-        frame_sized(
-            ctx,
-            view,
-            host,
-            MIN_SIZE,
-            vec![Event::PointerMoved(pos), wheel],
-        );
+        frame_sized(ctx, view, host, size, vec![Event::PointerMoved(pos), wheel]);
     }
     for _ in 0..3 {
-        frame_sized(ctx, view, host, MIN_SIZE, Vec::new());
+        frame_sized(ctx, view, host, size, Vec::new());
     }
 }
 
@@ -4845,23 +5111,136 @@ impl EdgesSeen {
     }
 }
 
-/// The overloaded minimum size, in each theme, on the list page and on the
-/// settings page: the header, the volume panel, the toolbar and the
-/// message bar lie wholly inside the window; every scroll area's viewport
-/// does too; nothing reaches past the window's width; the list never
-/// scrolls horizontally; the sliders keep their minimum width; and the
-/// report, the notices, the list and the settings each scroll to their
-/// last item.
-#[test]
-fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
-    let window =
-        egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(MIN_SIZE.width, MIN_SIZE.height));
+/// The fixed controls the last frame drew, checked: each one's text (and
+/// its icon, dot or box) lies inside the control, and none is elided but
+/// the long binding (which must be), the chip (whose tooltip then leads
+/// with its full text) and the message bar's text. Nothing reaches past
+/// the window's width. Returns the hotkey fields' texts and whether each
+/// was elided.
+fn assert_fixed_controls(
+    at: &str,
+    view: &WindowView<FakeSpawner>,
+    size: Size,
+) -> Vec<(String, bool)> {
+    let mut fields = Vec::new();
+    for record in widgets::records() {
+        let label = &record.label;
+        assert!(
+            record.rect.left() >= -0.5 && record.rect.right() <= size.width + 0.5,
+            "{at}: {label:?} at {:?}",
+            record.rect
+        );
+        let chip = matches!(record.look, widgets::Look::Chip { .. });
+        if let Some(content) = record.content {
+            // An elided chip may clip its fixed parts; its rect stays in
+            // the window, and the tooltip carries the text.
+            if !(chip && record.elided) {
+                assert!(
+                    record.rect.expand(0.5).contains_rect(content),
+                    "{at}: {label:?} lays out {content:?} in {:?}",
+                    record.rect
+                );
+            }
+        }
+        match record.look {
+            widgets::Look::Hotkey(_) => {
+                fields.push((label.clone(), record.elided));
+                if label == &hotkey_label(LONG_BINDING, PLATFORM.style) {
+                    assert!(record.elided, "{at}: the long binding is elided");
+                } else {
+                    assert!(!record.elided, "{at}: {label:?} is elided");
+                }
+            }
+            widgets::Look::Chip { elided, .. } => {
+                assert_eq!(elided, record.elided, "{at}");
+                if elided {
+                    let tooltip = view.last_chip_tooltip.as_deref().unwrap_or_default();
+                    assert!(
+                        tooltip.starts_with(label.as_str()),
+                        "{at}: the chip's tooltip {tooltip:?} for {label:?}"
+                    );
+                }
+            }
+            widgets::Look::Message { .. } => {}
+            _ => assert!(!record.elided, "{at}: {label:?} is elided"),
+        }
+    }
+    fields
+}
+
+/// Drives a capture of `target` through its two states and checks each
+/// frame's fixed controls; the field shows "Waiting…", then "Press a
+/// key…", never elided.
+fn assert_capture_prompts(
+    at: &str,
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    target: CaptureTarget,
+    lang: Lang,
+) {
+    view.carry_out(Intent::Capture(target), host);
+    frame_sized(ctx, view, host, size, Vec::new());
+    let waiting = Text::HotkeyWaiting.render(lang);
+    let fields = assert_fixed_controls(at, view, size);
+    assert!(
+        fields.contains(&(waiting.clone(), false)),
+        "{at}: {waiting:?} in {fields:?}"
+    );
+    let id = *host.suspended.last().expect("the capture suspended");
+    assert!(view.capture_ack(id), "{at}");
+    frame_sized(ctx, view, host, size, Vec::new());
+    let press = Text::HotkeyPressAKey.render(lang);
+    let fields = assert_fixed_controls(at, view, size);
+    assert!(
+        fields.contains(&(press.clone(), false)),
+        "{at}: {press:?} in {fields:?}"
+    );
+}
+
+/// The layout matrix for `lang` at `size`, in each theme, on the list
+/// page and on the settings page, with the block, the note, a long
+/// report, a long message and a long binding: the header, the volume
+/// panel, the toolbar and the message bar lie wholly inside the window;
+/// every scroll area's viewport does too; nothing reaches past the
+/// window's width; every fixed control's text lies inside it and none is
+/// elided; the list never scrolls horizontally; the sliders keep their
+/// minimum width at the minimum size; the report, the notices, the list
+/// and the settings each scroll to their last item; and both capture
+/// prompts, on a row and on the Stop all field, show whole.
+fn assert_layout_matrix(lang: Lang, size: Size) {
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(size.width, size.height));
     let inside = |rect: egui::Rect| window.expand(0.5).contains_rect(rect);
     for theme in THEMES {
         for page in [PassPage::List, PassPage::Settings] {
-            let at = format!("{theme:?} {page:?}");
-            let (ctx, mut view, mut host) = overloaded_view(theme, page);
-            let shapes = painted_frame(&ctx, &mut view, &mut host, MIN_SIZE);
+            let at = format!("{lang:?} {theme:?} {page:?} {}x{}", size.width, size.height);
+            let (ctx, mut view, mut host) = overloaded_view(lang, theme, page, size);
+            let shapes = painted_frame(&ctx, &mut view, &mut host, size);
+            let fields = assert_fixed_controls(&at, &view, size);
+            if page == PassPage::List {
+                let long = hotkey_label(LONG_BINDING, PLATFORM.style);
+                assert!(fields.contains(&(long, true)), "{at}: {fields:?}");
+                // The volume labels and the captions were recorded.
+                let records = widgets::records();
+                for control in CONTROLS {
+                    let label = volume_texts(control).0.render(lang);
+                    assert!(
+                        records
+                            .iter()
+                            .any(|record| record.label == label
+                                && record.look == widgets::Look::Label),
+                        "{at}: {label}"
+                    );
+                }
+                assert!(
+                    records
+                        .iter()
+                        .any(|record| record.look == widgets::Look::Caption
+                            && record.label == Text::ListCaption.render(lang)),
+                    "{at}: the list caption"
+                );
+            }
 
             // The fixed parts.
             let header = view.last_header.expect("the header was drawn");
@@ -4920,29 +5299,20 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
             assert!(notices.top() >= header.bottom() - 0.5, "{at}");
             assert!(page_rect.top() >= notices.bottom() - 0.5, "{at}");
 
-            // Nothing reaches past the window's width: no painted widget
-            // and no text.
-            for record in widgets::records() {
-                assert!(
-                    record.rect.left() >= -0.5 && record.rect.right() <= MIN_SIZE.width + 0.5,
-                    "{at}: {:?} at {:?}",
-                    record.label,
-                    record.rect
-                );
-            }
+            // Nothing reaches past the window's width: no text either.
             for (clip, shape) in &shapes {
                 if let egui::Shape::Text(text) = shape {
                     let rect = text.visual_bounding_rect().intersect(*clip);
                     if rect.is_positive() {
                         assert!(
-                            rect.right() <= MIN_SIZE.width + 0.5,
+                            rect.right() <= size.width + 0.5,
                             "{at}: {:?} at {rect:?}",
                             text.galley.text()
                         );
                     }
                     let unclipped = text.visual_bounding_rect();
                     assert!(
-                        unclipped.right() <= MIN_SIZE.width + 0.5,
+                        unclipped.right() <= size.width + 0.5,
                         "{at}: {:?} ends at {}",
                         text.galley.text(),
                         unclipped.right()
@@ -4954,6 +5324,8 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
             // width, and every row lies within the viewport's width.
             if page == PassPage::List {
                 let columns = view.last_columns.expect("the columns");
+                assert_eq!(columns.play, Widths::of(lang).play, "{at}");
+                assert_eq!(columns.hotkey, Widths::of(lang).hotkey, "{at}");
                 assert!(
                     columns.total() <= page_rect.width() + 0.5,
                     "{at}: {columns:?} in {page_rect:?}"
@@ -4975,6 +5347,7 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                 &ctx,
                 &mut view,
                 &mut host,
+                size,
                 report.viewport.center(),
                 200.0,
                 20,
@@ -4995,7 +5368,10 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                 let (_, dismiss) = view.last_note.clone().expect("the note");
                 button_seen.see(button, notices);
                 dismiss_seen.see(dismiss, notices);
-                scroll_down_at(&ctx, &mut view, &mut host, notices.center(), 5.0, 1);
+                if button_seen.both() && dismiss_seen.both() {
+                    break;
+                }
+                scroll_down_at(&ctx, &mut view, &mut host, size, notices.center(), 5.0, 1);
             }
             assert!(
                 button_seen.both(),
@@ -5009,7 +5385,7 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
             match page {
                 PassPage::List => {
                     let list = view.last_list_rect.expect("the list");
-                    scroll_down_at(&ctx, &mut view, &mut host, list.center(), 200.0, 40);
+                    scroll_down_at(&ctx, &mut view, &mut host, size, list.center(), 200.0, 40);
                     let list = view.last_list_rect.expect("the list");
                     let last = view.last_rows.last().expect("rows").line;
                     assert!(
@@ -5020,7 +5396,15 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                 }
                 PassPage::Settings => {
                     let viewport = view.last_settings.as_ref().expect("settings").viewport;
-                    scroll_down_at(&ctx, &mut view, &mut host, viewport.center(), 200.0, 40);
+                    scroll_down_at(
+                        &ctx,
+                        &mut view,
+                        &mut host,
+                        size,
+                        viewport.center(),
+                        200.0,
+                        40,
+                    );
                     let settings = view.last_settings.clone().expect("settings");
                     assert!(
                         settings.card.bottom() <= settings.viewport.bottom() + 0.5,
@@ -5030,8 +5414,36 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                     );
                 }
             }
+
+            // Both capture prompts, on the long binding's row (the
+            // narrowest field's text) and on the Stop all field.
+            let target = match page {
+                PassPage::List => CaptureTarget::Sound(row_id(&view, "Long")),
+                PassPage::Settings => CaptureTarget::StopAll,
+            };
+            assert_capture_prompts(&at, &ctx, &mut view, &mut host, size, target, lang);
         }
     }
+}
+
+#[test]
+fn the_layout_matrix_holds_in_english_at_the_minimum_size() {
+    assert_layout_matrix(Lang::En, MIN_SIZE);
+}
+
+#[test]
+fn the_layout_matrix_holds_in_english_at_the_default_size() {
+    assert_layout_matrix(Lang::En, DEFAULT_SIZE);
+}
+
+#[test]
+fn the_layout_matrix_holds_in_russian_at_the_minimum_size() {
+    assert_layout_matrix(Lang::Ru, MIN_SIZE);
+}
+
+#[test]
+fn the_layout_matrix_holds_in_russian_at_the_default_size() {
+    assert_layout_matrix(Lang::Ru, DEFAULT_SIZE);
 }
 
 /// At the overloaded minimum size with a broken config and the macOS
@@ -5063,7 +5475,7 @@ fn the_banner_and_the_driver_block_stay_reachable_at_the_minimum_size() {
         assert!(view.last_banner.is_some(), "{theme:?}: the banner shows");
         assert_eq!(
             view.last_install_button_text,
-            Some(DRIVER_INSTALL_BUTTON),
+            Some(en(Text::BlockInstallDriver).to_owned()),
             "{theme:?}"
         );
 
@@ -5079,7 +5491,15 @@ fn the_banner_and_the_driver_block_stay_reachable_at_the_minimum_size() {
             reload_seen.see(reload, notices);
             button_seen.see(button, notices);
             dismiss_seen.see(dismiss, notices);
-            scroll_down_at(&ctx, &mut view, &mut host, notices.center(), 5.0, 1);
+            scroll_down_at(
+                &ctx,
+                &mut view,
+                &mut host,
+                MIN_SIZE,
+                notices.center(),
+                5.0,
+                1,
+            );
         }
         assert!(reload_seen.both(), "{theme:?}: Reload came into view");
         assert!(
@@ -5195,10 +5615,7 @@ fn assert_name_tooltip(name: &str, theme: egui::Theme) {
     );
     let ctx = themed(theme);
     let mut host = FakeHost::of(&text);
-    host.state = ConfigState::Broken {
-        error: "TOML parse error".to_owned(),
-        path: PathBuf::from("/cfg/config.toml"),
-    };
+    host.state = broken_state("TOML parse error", PathBuf::from("/cfg/config.toml"));
     let mut view = view(&host);
     for _ in 0..2 {
         frame_sized(&ctx, &mut view, &mut host, TALL, Vec::new());
@@ -5237,10 +5654,7 @@ fn a_name_only_egui_cuts_shows_the_view_tooltip() {
 fn assert_path_tooltip(path: &str, theme: egui::Theme) -> BannerRecord {
     let ctx = themed(theme);
     let mut host = FakeHost::of(config::DEFAULT_CONFIG);
-    host.state = ConfigState::Broken {
-        error: "TOML parse error at line 14".to_owned(),
-        path: PathBuf::from(path),
-    };
+    host.state = broken_state("TOML parse error at line 14", PathBuf::from(path));
     let mut view = view(&host);
     for _ in 0..2 {
         frame(&ctx, &mut view, &mut host, Vec::new());
@@ -5271,10 +5685,7 @@ fn a_path_that_fits_shows_no_tooltip() {
     for theme in THEMES {
         let ctx = themed(theme);
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
-        host.state = ConfigState::Broken {
-            error: "TOML parse error at line 14".to_owned(),
-            path: PathBuf::from(path),
-        };
+        host.state = broken_state("TOML parse error at line 14", PathBuf::from(path));
         let mut view = view(&host);
         for _ in 0..2 {
             frame(&ctx, &mut view, &mut host, Vec::new());
@@ -5303,4 +5714,691 @@ fn a_path_only_egui_cuts_shows_the_view_tooltip() {
         assert_eq!(banner.path, path, "{theme:?}: the view kept it whole");
         assert_eq!(banner.path_tooltip.as_deref(), Some(path));
     }
+}
+
+/// The chip and the refused mic box speak the view's language: in Russian
+/// the chip's text, its tooltip and the box's refusal are Russian.
+#[test]
+fn the_chip_and_the_refusal_follow_the_views_language() {
+    for (lang, chip, hint, refusal) in [
+        (
+            Lang::En,
+            "Mic off",
+            "Shows the full virtual mic report",
+            "No virtual mic device: install it first",
+        ),
+        (
+            Lang::Ru,
+            "Микрофон выкл.",
+            "Показывает полный отчёт о виртуальном микрофоне",
+            "Нет виртуального микрофона: сначала установите его",
+        ),
+    ] {
+        let theme = egui::Theme::Light;
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.presence = Presence::Absent;
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let record = widgets::records()
+            .into_iter()
+            .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
+            .expect("the chip was recorded");
+        assert_eq!(record.label, chip, "{lang:?}");
+        assert_eq!(view.last_chip_tooltip.as_deref(), Some(hint), "{lang:?}");
+        let (rect, enabled) = view.last_mic_box.expect("the box was drawn");
+        assert!(!enabled, "{lang:?}");
+        let shapes = hovered_shapes(&ctx, &mut view, &mut host, DEFAULT_SIZE, rect.center());
+        assert_one_view_tooltip(&shapes, theme, rect, refusal);
+    }
+}
+
+/// A row whose path does not resolve: the disabled Play button's tooltip
+/// is the reason in the view's language, the config value kept as written.
+#[test]
+fn an_unplayable_rows_tooltip_follows_the_views_language() {
+    const GONE: &str = "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n";
+    let available = config::available_builtins();
+    for (lang, expected) in [
+        (
+            Lang::En,
+            format!("unknown built-in sound \"builtin:nope\"; available: {available}"),
+        ),
+        (
+            Lang::Ru,
+            format!("неизвестный встроенный звук \"builtin:nope\"; доступны: {available}"),
+        ),
+    ] {
+        let theme = egui::Theme::Light;
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(GONE);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        frame_sized(&ctx, &mut view, &mut host, TALL, Vec::new());
+        let gone = view
+            .model
+            .rows()
+            .into_iter()
+            .find(|row| row.name == "Gone")
+            .expect("the row is listed")
+            .id;
+        let play = drawn_row(&view, gone).play;
+        let shapes = hovered_shapes(&ctx, &mut view, &mut host, TALL, play.center());
+        assert_one_view_tooltip(&shapes, theme, play, &expected);
+    }
+}
+
+/// A problem line under a row is in the view's language; the parser's
+/// detail stays as it is.
+#[test]
+fn a_rows_problem_line_follows_the_views_language() {
+    const CLASH: &str = "stop_all_hotkey = \"F5\"\n\
+        [[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\nhotkey = \"F5\"\n";
+    for (lang, expected) in [
+        (Lang::En, "The hotkey is also used by \"Stop all\"."),
+        (
+            Lang::Ru,
+            "Эта горячая клавиша уже занята: «Остановить все».",
+        ),
+    ] {
+        let ctx = themed(egui::Theme::Light);
+        let mut host = FakeHost::of(CLASH);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        frame_sized(&ctx, &mut view, &mut host, TALL, Vec::new());
+        let mine = view
+            .model
+            .rows()
+            .into_iter()
+            .find(|row| row.name == "Mine")
+            .expect("the row is listed")
+            .id;
+        let under: Vec<String> = drawn_row(&view, mine)
+            .under
+            .into_iter()
+            .map(|(_, text, _)| text)
+            .collect();
+        assert_eq!(under, [expected], "{lang:?}");
+    }
+}
+
+/// An audition that fails, and a picked path that is not UTF-8, show
+/// their message in the view's language; the child's own message is
+/// shown as it is.
+#[test]
+fn audition_and_picker_messages_follow_the_views_language() {
+    for (lang, no_output, child) in [
+        (
+            Lang::En,
+            "the sound did not play (exit status: 1)",
+            "Error: no device",
+        ),
+        (
+            Lang::Ru,
+            "звук не воспроизвёлся (exit status: 1)",
+            "Error: no device",
+        ),
+    ] {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        let rimshot = view.model.rows()[0].id;
+        for (stderr, expected) in [("", no_output), ("Error: no device\n", child)] {
+            view.carry_out(Intent::Audition(rimshot), &mut host);
+            let id = host_last_spawn(&view);
+            view.audition_exited(
+                id,
+                ExitReport {
+                    success: false,
+                    status: Ok("exit status: 1".to_owned()),
+                    stderr: stderr.to_owned(),
+                },
+            );
+            assert_eq!(view.message.as_deref(), Some(expected), "{lang:?}");
+            assert_eq!(view.auditions.playing(), None);
+        }
+    }
+
+    #[cfg(unix)]
+    for (lang, expected) in [
+        (Lang::En, "/tmp/\u{fffd}.wav is not a UTF-8 path"),
+        (Lang::Ru, "путь /tmp/\u{fffd}.wav не в кодировке UTF-8"),
+    ] {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        view.carry_out(Intent::AddSound, &mut host);
+        let path = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff.wav"));
+        view.picked(
+            PickerResult {
+                tag: 0,
+                path: Some(path),
+            },
+            &mut host,
+        );
+        assert!(host.edits.is_empty());
+        assert_eq!(view.message.as_deref(), Some(expected), "{lang:?}");
+    }
+}
+
+/// The id of the audition the view's spawner started last.
+fn host_last_spawn(view: &WindowView<FakeSpawner>) -> u64 {
+    view.auditions
+        .spawner()
+        .spawned
+        .last()
+        .expect("an audition was spawned")
+        .0
+}
+
+/// The string literals of `source` outside comments and outside the
+/// arguments of `tracing` macros (the logs stay English), as written
+/// between their quotes (escapes kept). Handles raw strings, character
+/// literals and lifetimes.
+fn ui_string_literals(source: &str) -> Vec<String> {
+    let chars: Vec<char> = source.chars().collect();
+    let text_at = |at: usize, needle: &str| {
+        needle
+            .chars()
+            .enumerate()
+            .all(|(offset, c)| chars.get(at + offset) == Some(&c))
+    };
+    let mut found = Vec::new();
+    let mut log_pending = false;
+    let mut log_depth = 0usize;
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        let after_ident = at > 0 && (chars[at - 1].is_alphanumeric() || chars[at - 1] == '_');
+        if text_at(at, "//") {
+            while at < chars.len() && chars[at] != '\n' {
+                at += 1;
+            }
+        } else if text_at(at, "/*") {
+            at += 2;
+            while at < chars.len() && !text_at(at, "*/") {
+                at += 1;
+            }
+            at += 2;
+        } else if !after_ident && text_at(at, "tracing::") {
+            log_pending = true;
+            at += "tracing::".len();
+        } else if c == '(' {
+            if log_pending {
+                log_pending = false;
+                log_depth = 1;
+            } else if log_depth > 0 {
+                log_depth += 1;
+            }
+            at += 1;
+        } else if c == ')' {
+            log_depth = log_depth.saturating_sub(1);
+            at += 1;
+        } else if c == 'r' && !after_ident && matches!(chars.get(at + 1), Some('"' | '#')) {
+            let mut quote = at + 1;
+            while chars.get(quote) == Some(&'#') {
+                quote += 1;
+            }
+            let hashes = quote - at - 1;
+            if chars.get(quote) != Some(&'"') {
+                at += 1;
+                continue;
+            }
+            let close: String = std::iter::once('"')
+                .chain(std::iter::repeat_n('#', hashes))
+                .collect();
+            let mut end = quote + 1;
+            while end < chars.len() && !text_at(end, &close) {
+                end += 1;
+            }
+            if log_depth == 0 {
+                found.push(chars[quote + 1..end].iter().collect());
+            }
+            at = end + close.chars().count();
+        } else if c == '"' {
+            let mut end = at + 1;
+            while end < chars.len() && chars[end] != '"' {
+                end += if chars[end] == '\\' { 2 } else { 1 };
+            }
+            if log_depth == 0 {
+                found.push(chars[at + 1..end].iter().collect());
+            }
+            at = end + 1;
+        } else if c == '\'' {
+            if chars.get(at + 1) == Some(&'\\') {
+                at += 2;
+                while at < chars.len() && chars[at] != '\'' {
+                    at += 1;
+                }
+                at += 1;
+            } else if chars.get(at + 2) == Some(&'\'') {
+                at += 3;
+            } else {
+                // A lifetime.
+                at += 1;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// The literals of `source` that hold a letter: text a user could read.
+fn worded_literals(source: &str) -> Vec<String> {
+    ui_string_literals(source)
+        .into_iter()
+        .filter(|literal| literal.chars().any(char::is_alphabetic))
+        .collect()
+}
+
+/// The source of `path` (under `src/`) without its test module.
+fn shipped_code(path: &str) -> String {
+    let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(path);
+    let text = std::fs::read_to_string(&full).unwrap();
+    match text.find("#[cfg(test)]\nmod tests") {
+        Some(at) => text[..at].to_owned(),
+        None => text,
+    }
+}
+
+/// The files whose texts all come from the catalogue.
+const CATALOGUED_FILES: &[&str] = &[
+    "window/view/mod.rs",
+    "window/view/widgets.rs",
+    "window/view/theme.rs",
+    "window/model.rs",
+    "window/device_block.rs",
+    "window/report.rs",
+    "tray.rs",
+];
+
+/// The worded literals those files may keep, per file: egui ids and style
+/// names, a thread name, the picker's file extensions and a URL. None of
+/// them is shown as a sentence in the window.
+const WORDED_LITERALS_ALLOWED: &[(&str, &str)] = &[
+    // egui ids.
+    ("window/view/mod.rs", "header"),
+    ("window/view/mod.rs", "volume"),
+    ("window/view/mod.rs", "message"),
+    ("window/view/mod.rs", "notices"),
+    ("window/view/mod.rs", "report"),
+    ("window/view/mod.rs", "play"),
+    ("window/view/mod.rs", "sound-name"),
+    ("window/view/mod.rs", "name"),
+    ("window/view/mod.rs", "hotkey"),
+    ("window/view/mod.rs", "remove"),
+    ("window/view/mod.rs", "settings"),
+    ("window/view/mod.rs", "stop-all-text"),
+    ("window/view/mod.rs", "stop-all-field"),
+    // The picker's thread.
+    ("window/view/mod.rs", "file-picker"),
+    // egui style names.
+    ("window/view/theme.rs", "block"),
+    ("window/view/theme.rs", "caption"),
+    // The file extensions the picker offers.
+    ("window/model.rs", "wav"),
+    ("window/model.rs", "flac"),
+    ("window/model.rs", "ogg"),
+    ("window/model.rs", "mp3"),
+    ("window/device_block.rs", "https://www.vb-cable.com"),
+];
+
+#[test]
+fn the_literal_scan_finds_ui_texts_and_skips_the_rest() {
+    let source = r##"
+        // "a comment"
+        /* "a block comment" */
+        const A: &str = "Play";
+        let b = r#"raw "text""#;
+        let c = '"';
+        let d = '\'';
+        fn e<'a>(x: &'a str) -> &'a str { x }
+        tracing::warn!("{err:#}; keeping {}", format!("nested {x}"));
+        let f = format!("{} ok", "Stop");
+        let g = "with \"escaped\" quotes";
+        let h = "7 %";
+    "##;
+    assert_eq!(
+        worded_literals(source),
+        [
+            "Play",
+            "raw \"text\"",
+            "{} ok",
+            "Stop",
+            "with \\\"escaped\\\" quotes",
+        ]
+    );
+    assert_eq!(
+        ui_string_literals(source).last().map(String::as_str),
+        Some("7 %")
+    );
+}
+
+/// The window's and the tray's texts all come from the catalogue: no
+/// worded string literal is left in their non-test code but the short
+/// allowlist, and every allowlisted literal is still there.
+#[test]
+fn no_ui_text_is_written_outside_the_catalogue() {
+    let mut found = Vec::new();
+    let mut used = HashSet::new();
+    for file in CATALOGUED_FILES {
+        for literal in worded_literals(&shipped_code(file)) {
+            let entry = (*file, literal.as_str());
+            if WORDED_LITERALS_ALLOWED.contains(&entry) {
+                used.insert(entry.1.to_owned() + "@" + file);
+            } else {
+                found.push(format!("{file}: {literal:?}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    for (file, literal) in WORDED_LITERALS_ALLOWED {
+        assert!(
+            used.contains(&(literal.to_string() + "@" + file)),
+            "{file} no longer holds {literal:?}"
+        );
+    }
+}
+
+/// The words one language shows, written out independently of the
+/// catalogue.
+struct Words {
+    lang: Lang,
+    title: &'static str,
+    mic_box: &'static str,
+    settings: &'static str,
+    wayland: &'static str,
+    checking: &'static str,
+    volumes: [&'static str; 3],
+    mic_caption: &'static str,
+    off: &'static str,
+    list_caption: &'static str,
+    add_sound: &'static str,
+    play: &'static str,
+    stop: &'static str,
+    none: &'static str,
+    waiting: &'static str,
+    press: &'static str,
+    remove: &'static str,
+    settings_caption: &'static str,
+    minimize: &'static str,
+    minimize_help: &'static str,
+    stop_all: &'static str,
+    stop_all_help: &'static str,
+    broken: &'static str,
+    reload: &'static str,
+    dismiss: &'static str,
+    banner: &'static str,
+    block: &'static str,
+    note: &'static str,
+}
+
+const ENGLISH: Words = Words {
+    lang: Lang::En,
+    title: "Sound-Babound",
+    mic_box: "Mic to call",
+    settings: "Settings",
+    wayland: "Global hotkeys are not available in this Wayland session. \
+              Play sounds from the tray menu or with the Play buttons.",
+    checking: "Checking…",
+    volumes: ["Sounds", "Sounds in call", "My mic in call"],
+    mic_caption: "MIC TO CALL",
+    off: "off",
+    list_caption: "SOUNDS",
+    add_sound: "Add sound…",
+    play: "Play",
+    stop: "Stop",
+    none: "None",
+    waiting: "Waiting…",
+    press: "Press a key…",
+    remove: "Remove",
+    settings_caption: "SETTINGS",
+    minimize: "Minimize to tray",
+    minimize_help: "On: closing the window keeps the app running in the tray. \
+                    Off: closing the window quits.",
+    stop_all: "Stop all hotkey",
+    stop_all_help: "Stops every sound that is playing. \
+                    Click the field, then press the hotkey; Escape clears it.",
+    broken: "The config file could not be loaded. Nothing can be changed until it loads.",
+    reload: "Reload",
+    dismiss: "Dismiss",
+    banner: "Config error",
+    block: "Virtual audio cable",
+    note: "Installed",
+};
+
+const RUSSIAN: Words = Words {
+    lang: Lang::Ru,
+    title: "Sound-Babound",
+    mic_box: "Микрофон в звонок",
+    settings: "Настройки",
+    wayland: "Глобальные горячие клавиши недоступны в этом сеансе Wayland. \
+              Запускайте звуки из меню в трее или кнопками воспроизведения.",
+    checking: "Проверка…",
+    volumes: ["Звуки", "Звуки в звонке", "Мой микрофон в звонке"],
+    mic_caption: "МИКРОФОН В ЗВОНОК",
+    off: "выкл.",
+    list_caption: "ЗВУКИ",
+    add_sound: "Добавить звук…",
+    play: "Играть",
+    stop: "Стоп",
+    none: "Нет",
+    waiting: "Ожидание…",
+    press: "Нажмите клавишу…",
+    remove: "Удалить",
+    settings_caption: "НАСТРОЙКИ",
+    minimize: "Сворачивать в трей",
+    minimize_help: "Вкл.: после закрытия окна приложение продолжает работать в трее. \
+                    Выкл.: закрытие окна завершает приложение.",
+    stop_all: "Горячая клавиша «Остановить все»",
+    stop_all_help: "Останавливает все звучащие звуки. \
+                    Щёлкните поле, затем нажмите горячую клавишу; Escape её очищает.",
+    broken: "Не удалось загрузить файл конфигурации. Пока он не загрузится, \
+             ничего изменить нельзя.",
+    reload: "Перезагрузить",
+    dismiss: "Закрыть",
+    banner: "Ошибка конфигурации",
+    block: "Виртуальный аудиокабель",
+    note: "Установлено",
+};
+
+/// The texts the last frame painted.
+fn texts_of(shapes: &[(egui::Rect, egui::Shape)]) -> Vec<String> {
+    painted_texts(shapes)
+        .into_iter()
+        .map(|(text, _, _)| text)
+        .collect()
+}
+
+/// Whether the last frame recorded a widget labelled `label` with a look
+/// `look` accepts.
+fn recorded(label: &str, look: impl Fn(&widgets::Look) -> bool) -> bool {
+    widgets::records()
+        .iter()
+        .any(|record| record.label == label && look(&record.look))
+}
+
+fn is_button(look: &widgets::Look) -> bool {
+    matches!(look, widgets::Look::Button(_))
+}
+
+/// The label of the hotkey field the last frame drew in `look`.
+fn hotkey_in(look: HotkeyFieldLook) -> Option<String> {
+    widgets::records()
+        .into_iter()
+        .find_map(|record| match record.look {
+            widgets::Look::Hotkey(drawn) if drawn == look => Some(record.label),
+            _ => None,
+        })
+}
+
+/// The header, the volume panel, the toolbar, a row's Play and Stop, its
+/// hotkey field's states, the remove cross's name, the report's first
+/// line, the settings page with the Stop all field's states, the banner,
+/// the message bar's dismiss, the block and the note, with the notice
+/// cards' accessibility names: each in the view's language.
+#[test]
+fn the_window_speaks_the_views_language() {
+    for words in [ENGLISH, RUSSIAN] {
+        let lang = words.lang;
+        let platform = ViewPlatform {
+            lang,
+            hotkeys_supported: false,
+            ..PLATFORM
+        };
+        let ctx = themed(egui::Theme::Light);
+        let mut host = FakeHost::of(WITH_MINE);
+        let mut view = view_on(&host, platform);
+        let mine = view
+            .model
+            .rows()
+            .into_iter()
+            .find(|row| row.removable)
+            .expect("Mine's row")
+            .id;
+
+        // The list page: the header, the volume panel, the toolbar, the
+        // rows.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let texts = texts_of(&painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE));
+        let has = |text: &str| texts.iter().any(|painted| painted == text);
+        assert!(has(words.title), "{lang:?}: {texts:?}");
+        assert!(has(words.wayland), "{lang:?}: {texts:?}");
+        for label in words.volumes {
+            assert!(has(label), "{lang:?}: {label}: {texts:?}");
+        }
+        let caption = format!("{} {}", words.mic_caption, words.off);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with(words.mic_caption) && text.ends_with(words.off)),
+            "{lang:?}: {caption}: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with(words.list_caption)),
+            "{lang:?}: {texts:?}"
+        );
+        assert!(recorded(words.mic_box, |look| matches!(
+            look,
+            widgets::Look::Checkbox(_)
+        )));
+        assert!(recorded(words.settings, is_button), "{lang:?}");
+        assert!(recorded(words.add_sound, is_button), "{lang:?}");
+        assert!(recorded(words.play, is_button), "{lang:?}");
+        assert!(recorded(words.remove, is_button), "{lang:?}");
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Empty { faint: false }).as_deref(),
+            Some(words.none),
+            "{lang:?}"
+        );
+
+        // A row's audition and its hotkey capture.
+        view.carry_out(Intent::Audition(mine), &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(recorded(words.stop, is_button), "{lang:?}");
+        view.carry_out(Intent::Capture(CaptureTarget::Sound(mine)), &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Requested).as_deref(),
+            Some(words.waiting),
+            "{lang:?}"
+        );
+        let id = *host.suspended.last().expect("the capture suspended");
+        assert!(view.capture_ack(id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Armed).as_deref(),
+            Some(words.press),
+            "{lang:?}"
+        );
+        view.carry_out(Intent::Capture(CaptureTarget::Sound(mine)), &mut host);
+
+        // The report before its first result.
+        view.carry_out(Intent::ToggleReport, &mut host);
+        // (A new scroll area's first frame only measures.)
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let texts = texts_of(&painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE));
+        assert!(
+            texts.iter().any(|text| text == words.checking),
+            "{lang:?}: {texts:?}"
+        );
+        view.carry_out(Intent::ToggleReport, &mut host);
+
+        // The settings page, with the Stop all field's states.
+        view.carry_out(Intent::SwitchPage, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let texts = texts_of(&painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE));
+        for text in [
+            words.settings_caption,
+            words.minimize_help,
+            words.stop_all,
+            words.stop_all_help,
+        ] {
+            assert!(
+                texts.iter().any(|t| t == text),
+                "{lang:?}: {text}: {texts:?}"
+            );
+        }
+        assert!(recorded(words.minimize, |look| matches!(
+            look,
+            widgets::Look::Checkbox(_)
+        )));
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Requested).as_deref(),
+            Some(words.waiting),
+            "{lang:?}"
+        );
+        let id = *host.suspended.last().expect("the capture suspended");
+        assert!(view.capture_ack(id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Armed).as_deref(),
+            Some(words.press),
+            "{lang:?}"
+        );
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        view.carry_out(Intent::SwitchPage, &mut host);
+
+        // The block and the note, by their accessibility names.
+        host.presence = Presence::Absent;
+        host.note = Some(PostInstallNote::default());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(card(words.block).0, CardTone::Accent, "{lang:?}");
+        assert_eq!(card(words.note).0, CardTone::Success, "{lang:?}");
+        assert!(recorded(words.dismiss, is_button), "{lang:?}");
+        host.presence = Presence::Present;
+        host.note = None;
+
+        // A failed reload: the banner, its Reload, and the message bar's
+        // dismiss cross.
+        host.next_reload = Some(Err("bad toml".to_owned()));
+        view.carry_out(Intent::Reload, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let texts = texts_of(&painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE));
+        assert!(texts.iter().any(|text| text == words.broken), "{lang:?}");
+        assert_eq!(card(words.banner).0, CardTone::Danger, "{lang:?}");
+        assert!(recorded(words.reload, is_button), "{lang:?}");
+        assert!(view.message.is_some(), "{lang:?}");
+        assert!(
+            widgets::records().iter().any(|record| record.label == words.dismiss
+                && matches!(record.look, widgets::Look::Button(look) if look == ButtonLook::of(ButtonKind::Bare, ControlState::idle()))),
+            "{lang:?}: the message bar's cross"
+        );
+    }
+}
+
+/// The picker's title and filter name in each language.
+#[test]
+fn the_picker_speaks_the_views_language() {
+    assert_eq!(
+        picker_texts(Lang::En),
+        ("Add sound".to_owned(), "Audio".to_owned())
+    );
+    assert_eq!(
+        picker_texts(Lang::Ru),
+        ("Добавить звук".to_owned(), "Аудио".to_owned())
+    );
 }

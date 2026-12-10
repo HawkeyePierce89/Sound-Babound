@@ -31,7 +31,7 @@ use crate::cpal_sink::{
 use crate::error::BuildError;
 use crate::passthrough::PassthroughShared;
 use crate::platform;
-use crate::sink::{BuiltStream, DeviceIdentity, StreamFactory, StreamInfo, StreamRole};
+use crate::sink::{BuiltStream, DeviceIdentity, DeviceName, StreamFactory, StreamInfo, StreamRole};
 use crate::supervisor::SupervisorMsg;
 
 /// An input device as [`choose_input`] sees it.
@@ -40,7 +40,7 @@ pub struct InputCandidate {
     /// The device identity (backend id, or name).
     pub identity: DeviceIdentity,
     /// The display name.
-    pub name: String,
+    pub name: DeviceName,
     /// The backend id string, when there is one.
     pub id: Option<String>,
 }
@@ -59,7 +59,7 @@ impl InputCandidate {
     fn is_excluded(&self, exclusions: &[String]) -> bool {
         exclusions
             .iter()
-            .any(|pattern| name_matches(pattern, &self.name, self.id.as_deref()))
+            .any(|pattern| name_matches(pattern, &self.name.to_string(), self.id.as_deref()))
     }
 }
 
@@ -206,7 +206,7 @@ pub struct InputProbe {
     pub input: Result<StreamInfo, BuildError>,
     /// The default input's name when an exclusion names it, so the capture
     /// fell back from it or refused it.
-    pub excluded_default: Option<String>,
+    pub excluded_default: Option<DeviceName>,
 }
 
 /// What [`CpalCaptureFactory::select`] found.
@@ -215,7 +215,7 @@ enum Selection {
     /// `replaces` names the excluded default input when this is a fallback.
     Device {
         device: Box<cpal::Device>,
-        replaces: Option<String>,
+        replaces: Option<DeviceName>,
     },
     /// The default input is excluded and there is no fallback.
     Excluded(InputCandidate),
@@ -429,7 +429,7 @@ mod tests {
     fn input(name: &str) -> InputCandidate {
         InputCandidate {
             identity: DeviceIdentity::new(format!("id:{name}")),
-            name: name.to_string(),
+            name: name.into(),
             id: Some(format!("id:{name}")),
         }
     }

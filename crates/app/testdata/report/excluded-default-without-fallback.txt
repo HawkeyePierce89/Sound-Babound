@@ -1,0 +1,8 @@
+Config file: /cfg/config.toml
+Mic to call: on
+Virtual device pattern: "BlackHole"
+Virtual device: BlackHole 2ch (48000 Hz, 2 ch, f32)
+Microphone input: none (the default input "BlackHole 2ch" is the virtual mic; the tray's capture stays on the last physical input it used, if there was one)
+Microphone permission: granted
+Virtual mic: sounds only, the microphone cannot be passed through
+  - the default input "BlackHole 2ch" is the virtual mic and no physical input is known to fall back to: choose your microphone as the default input

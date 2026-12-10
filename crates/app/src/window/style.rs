@@ -14,9 +14,6 @@ pub const OUTLINE_WIDTH: f32 = 1.0;
 /// a focused name field), in points.
 pub const STRONG_OUTLINE_WIDTH: f32 = 1.5;
 
-/// The indicator chip's tooltip: what a click on it does.
-pub const CHIP_TOOLTIP: &str = "Shows the full virtual mic report";
-
 /// Whether an outline is drawn whole or dashed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dash {
@@ -293,13 +290,14 @@ pub fn chip_look(state: IndicatorState, report_open: bool) -> ChipLook {
     }
 }
 
-/// The chip's tooltip: the hint, preceded by the full status text on its
-/// own line while the chip shows that text elided.
-pub fn chip_tooltip(full_text: &str, elided: bool) -> String {
+/// The chip's tooltip: the `hint` (what a click on the chip does, rendered
+/// in the window's language), preceded by the full status text on its own
+/// line while the chip shows that text elided.
+pub fn chip_tooltip(full_text: &str, hint: &str, elided: bool) -> String {
     if elided {
-        format!("{full_text}\n{CHIP_TOOLTIP}")
+        format!("{full_text}\n{hint}")
     } else {
-        CHIP_TOOLTIP.to_owned()
+        hint.to_owned()
     }
 }
 
@@ -577,6 +575,8 @@ pub fn status_line_look(kind: LineKind) -> StatusLineLook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::Lang;
+    use crate::text::Text;
 
     const BOOLS: [bool; 2] = [false, true];
 
@@ -855,10 +855,22 @@ mod tests {
 
     #[test]
     fn the_chip_tooltip_leads_with_the_full_text_only_while_elided() {
-        assert_eq!(chip_tooltip("Mic on", false), CHIP_TOOLTIP);
+        let hint = |lang| Text::ChipTooltip.render(lang);
         assert_eq!(
-            chip_tooltip("Virtual mic device not found", true),
+            chip_tooltip("Mic on", &hint(Lang::En), false),
+            "Shows the full virtual mic report"
+        );
+        assert_eq!(
+            chip_tooltip("Virtual mic device not found", &hint(Lang::En), true),
             "Virtual mic device not found\nShows the full virtual mic report"
+        );
+        assert_eq!(
+            chip_tooltip("Микрофон вкл.", &hint(Lang::Ru), false),
+            "Показывает полный отчёт о виртуальном микрофоне"
+        );
+        assert_eq!(
+            chip_tooltip("Виртуальный микрофон не найден", &hint(Lang::Ru), true),
+            "Виртуальный микрофон не найден\nПоказывает полный отчёт о виртуальном микрофоне"
         );
     }
 

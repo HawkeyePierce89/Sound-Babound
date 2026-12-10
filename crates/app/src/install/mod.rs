@@ -59,6 +59,7 @@ pub mod driver_flow;
 pub mod driver_runner;
 #[cfg(test)]
 mod embed;
+pub mod fail;
 #[cfg(test)]
 pub mod fake;
 pub mod flow;

@@ -15,7 +15,9 @@ use winit::platform::wayland::ActiveEventLoopExtWayland;
 use winit::window::{ActivationToken, WindowAttributes};
 
 use super::{HotkeyKeys, HotkeyStyle};
+use crate::lang::Lang;
 use crate::lifecycle::OpenPlatform;
+use crate::text::Text;
 use crate::tray::{TrayHost, TrayModel};
 use crate::tray_menu::IconTray;
 
@@ -150,21 +152,32 @@ pub fn virtual_input_exclusions(pattern: &str) -> Vec<String> {
     vec![pattern.to_string(), "sound_babound_mic".to_string()]
 }
 
+/// The UI language: the POSIX locale's (`LC_ALL`, `LC_MESSAGES`, `LANG`),
+/// or `LANGUAGE`'s first entry when a locale other than `C` is set (see
+/// [`super::posix_language_tag`]).
+pub fn system_language() -> Lang {
+    use std::os::unix::ffi::OsStringExt;
+
+    Lang::from_preferred(super::posix_language_tag(|key| {
+        std::env::var_os(key).map(OsStringExt::into_vec)
+    }))
+}
+
 /// What the user does to get the virtual microphone.
-pub fn virtual_mic_hint() -> &'static str {
-    "choose \"Sound-Babound Mic\" as the microphone in the call app"
+pub fn virtual_mic_hint() -> Text {
+    Text::MicHintLinux
 }
 
 /// The tray status when no output matches the virtual device pattern: the
 /// app creates the device itself, so creating it failed (the log says why).
-pub fn virtual_mic_not_found() -> &'static str {
-    "could not create it, see log"
+pub fn virtual_mic_not_found() -> Text {
+    Text::MicNotFoundLinux
 }
 
 /// What `mic-check` suggests when no output matches the virtual device
 /// pattern.
-pub fn virtual_device_missing_hint() -> &'static str {
-    "the app creates it while the mic is on; mic-check does not, so start the app with the mic on (or set [mic] virtual_device to an existing output)"
+pub fn virtual_device_missing_hint() -> Text {
+    Text::MissingHintLinux
 }
 
 /// Runs `pactl` with `args` and returns its stdout. A missing `pactl`, a
@@ -309,7 +322,25 @@ mod tests {
             virtual_input_exclusions("sound_babound_sink"),
             ["sound_babound_sink", "sound_babound_mic"]
         );
-        assert!(virtual_mic_hint().contains("Sound-Babound Mic"));
-        assert!(virtual_mic_not_found().contains("see log"));
+        assert_eq!(virtual_mic_hint(), Text::MicHintLinux);
+        assert!(
+            virtual_mic_hint()
+                .render(Lang::En)
+                .contains("Sound-Babound Mic")
+        );
+        assert!(
+            virtual_mic_hint()
+                .render(Lang::Ru)
+                .contains("«Sound-Babound Mic»")
+        );
+        assert_eq!(
+            virtual_mic_not_found().render(Lang::En),
+            "could not create it, see log"
+        );
+        assert_eq!(
+            virtual_mic_not_found().render(Lang::Ru),
+            "не удалось создать, см. журнал"
+        );
+        assert_eq!(virtual_device_missing_hint(), Text::MissingHintLinux);
     }
 }

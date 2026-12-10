@@ -7,10 +7,12 @@ use std::str::FromStr;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic, ResolvedConfig,
-    ResolvedSound, SoundSource,
+    ConfigNote, DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic,
+    ResolvedConfig, ResolvedSound, SoundSource,
 };
+use crate::lang::Lang;
 use crate::platform;
+use crate::text::Text;
 
 /// Lowest accepted gain (per-sound and master).
 pub const MIN_GAIN: f32 = 0.0;
@@ -47,24 +49,59 @@ pub fn hotkey_spec(spec: Option<&str>) -> Option<&str> {
     spec.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// A hotkey that does not parse: the text as written and the parser's
+/// message. Its `Display` is the English text the logs show; the window
+/// renders [`HotkeyParseError::text`] in its language, with the parser's
+/// detail as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyParseError {
+    pub spec: String,
+    pub detail: String,
+}
+
+impl HotkeyParseError {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
+        Text::HotkeyInvalid {
+            spec: self.spec.clone(),
+            detail: self.detail.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for HotkeyParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+impl std::error::Error for HotkeyParseError {}
+
 /// Parses a hotkey such as `CmdOrCtrl+Shift+1`.
-pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
+pub fn parse_hotkey(spec: &str) -> Result<HotKey, HotkeyParseError> {
     let normalized = normalize(spec);
-    HotKey::from_str(&normalized).map_err(|err| format!("invalid hotkey {spec:?}: {err}"))
+    HotKey::from_str(&normalized).map_err(|err| HotkeyParseError {
+        spec: spec.to_owned(),
+        detail: err.to_string(),
+    })
 }
 
 /// Clamps a gain to [`MIN_GAIN`, `MAX_GAIN`], warning when it changes.
 /// NaN becomes 1.0.
-fn clamp_gain(value: f32, what: &str, warnings: &mut Vec<String>) -> f32 {
+fn clamp_gain(value: f32, what: &str, notes: &mut Vec<ConfigNote>) -> f32 {
     if value.is_nan() {
-        warnings.push(format!("{what} is NaN, using 1.0"));
+        notes.push(ConfigNote::GainNaN {
+            what: what.to_owned(),
+        });
         return 1.0;
     }
     let clamped = value.clamp(MIN_GAIN, MAX_GAIN);
     if clamped != value {
-        warnings.push(format!(
-            "{what} {value} is outside [{MIN_GAIN}, {MAX_GAIN}], clamped to {clamped}"
-        ));
+        notes.push(ConfigNote::GainClamped {
+            what: what.to_owned(),
+            value,
+            clamped,
+        });
     }
     clamped
 }
@@ -72,13 +109,13 @@ fn clamp_gain(value: f32, what: &str, warnings: &mut Vec<String>) -> f32 {
 /// Resolves the top-level `master_gain`: clamped to [`MIN_GAIN`,
 /// `MAX_GAIN`] with a warning when it changes, NaN read as its default,
 /// [`DEFAULT_MASTER_GAIN`].
-pub fn resolve_master_gain(value: f32, warnings: &mut Vec<String>) -> f32 {
+pub fn resolve_master_gain(value: f32, notes: &mut Vec<ConfigNote>) -> f32 {
     if value.is_nan() {
         let default = DEFAULT_MASTER_GAIN;
-        warnings.push(format!("master_gain is NaN, using {default}"));
+        notes.push(ConfigNote::MasterGainNaN { default });
         return default;
     }
-    clamp_gain(value, "master_gain", warnings)
+    clamp_gain(value, "master_gain", notes)
 }
 
 /// Tracks hotkeys already taken, keyed by the hotkey's id, with the owner's
@@ -125,16 +162,16 @@ impl HotkeyRegistry {
 /// a missing `virtual_device` selects the platform default (with the
 /// platform's device preference), and a blank one does too, with a warning.
 /// A pattern the user set has no preference.
-pub fn resolve_mic(raw: &RawMic, warnings: &mut Vec<String>) -> MicConfig {
+pub fn resolve_mic(raw: &RawMic, notes: &mut Vec<ConfigNote>) -> MicConfig {
     let default_device = platform::default_virtual_device();
     let default_prefer = || platform::default_virtual_device_preference().map(str::to_owned);
     let (virtual_device, device_prefer, device_explicit) =
         match raw.virtual_device.as_deref().map(str::trim) {
             None => (default_device.to_string(), default_prefer(), false),
             Some("") => {
-                warnings.push(format!(
-                    "mic.virtual_device is empty, using the default {default_device:?}"
-                ));
+                notes.push(ConfigNote::EmptyVirtualDevice {
+                    default: default_device.to_owned(),
+                });
                 (default_device.to_string(), default_prefer(), false)
             }
             Some(pattern) => (pattern.to_string(), None, true),
@@ -144,8 +181,8 @@ pub fn resolve_mic(raw: &RawMic, warnings: &mut Vec<String>) -> MicConfig {
         virtual_device,
         device_prefer,
         device_explicit,
-        sound_gain: clamp_gain(raw.sound_gain, "mic.sound_gain", warnings),
-        mic_gain: clamp_gain(raw.mic_gain, "mic.mic_gain", warnings),
+        sound_gain: clamp_gain(raw.sound_gain, "mic.sound_gain", notes),
+        mic_gain: clamp_gain(raw.mic_gain, "mic.mic_gain", notes),
     }
 }
 
@@ -167,7 +204,13 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
         taken: HashMap::new(),
     };
 
-    let master_gain = resolve_master_gain(raw.master_gain, &mut warnings);
+    // The notes are logged with the other warnings, in the same order.
+    let mut notes = Vec::new();
+    let flush = |notes: &mut Vec<ConfigNote>, warnings: &mut Vec<String>| {
+        warnings.extend(notes.drain(..).map(|note| note.to_string()));
+    };
+    let master_gain = resolve_master_gain(raw.master_gain, &mut notes);
+    flush(&mut notes, &mut warnings);
     let stop_all_hotkey = registry
         .claim(
             raw.stop_all_hotkey.as_deref(),
@@ -191,7 +234,8 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
                 HotkeyOutcome::None
             }
         };
-        let gain = clamp_gain(entry.gain, &format!("{owner} gain"), &mut warnings);
+        let gain = clamp_gain(entry.gain, &format!("{owner} gain"), &mut notes);
+        flush(&mut notes, &mut warnings);
         sounds.push(ResolvedSound {
             index,
             name: entry.name.clone(),
@@ -201,7 +245,8 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
         });
     }
 
-    let mic = resolve_mic(&raw.mic, &mut warnings);
+    let mic = resolve_mic(&raw.mic, &mut notes);
+    flush(&mut notes, &mut warnings);
 
     (
         ResolvedConfig {
@@ -469,13 +514,58 @@ mod tests {
             resolve_master_gain(f32::NAN, &mut warnings),
             config::DEFAULT_MASTER_GAIN
         );
-        assert_eq!(warnings, ["master_gain is NaN, using 0.5"]);
+        assert_eq!(warnings, [ConfigNote::MasterGainNaN { default: 0.5 }]);
+        assert_eq!(warnings[0].to_string(), "master_gain is NaN, using 0.5");
         let raw = RawConfig {
             master_gain: f32::NAN,
             ..RawConfig::default()
         };
         let (resolved, _) = resolve(&raw, Path::new("/cfg"));
         assert_eq!(resolved.master_gain, config::DEFAULT_MASTER_GAIN);
+    }
+
+    #[test]
+    fn a_hotkey_that_does_not_parse_reads_as_today() {
+        let err = parse_hotkey("Ctrl+Bogus").unwrap_err();
+        assert_eq!(err.spec, "Ctrl+Bogus");
+        let english = format!("invalid hotkey \"Ctrl+Bogus\": {}", err.detail);
+        assert_eq!(err.to_string(), english);
+        assert_eq!(err.text().render(Lang::En), english);
+        assert_eq!(
+            err.text().render(Lang::Ru),
+            format!(
+                "недопустимая горячая клавиша \"Ctrl+Bogus\": {}",
+                err.detail
+            )
+        );
+        // The spec is the text as written, before the aliases.
+        assert_eq!(parse_hotkey(" Win+Nope ").unwrap_err().spec, " Win+Nope ");
+    }
+
+    #[test]
+    fn the_unplayable_and_invalid_hotkey_warnings_read_as_today() {
+        let raw = RawConfig {
+            stop_all_hotkey: Some("Ctrl+Bogus".to_owned()),
+            sounds: vec![
+                sound("bad", "builtin:nope", Some("Ctrl+1"), 1.0),
+                sound("blank", "  ", None, 1.0),
+            ],
+            ..RawConfig::default()
+        };
+        let (_, warnings) = resolve(&raw, Path::new("/cfg"));
+        let detail = parse_hotkey("Ctrl+Bogus").unwrap_err().detail;
+        assert_eq!(
+            warnings,
+            [
+                format!("stop_all_hotkey: invalid hotkey \"Ctrl+Bogus\": {detail}; hotkey skipped"),
+                format!(
+                    "sound #1 \"bad\": unknown built-in sound \"builtin:nope\"; available: {}; \
+                     the sound cannot play",
+                    config::available_builtins()
+                ),
+                "sound #2 \"blank\": path is empty; the sound cannot play".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -494,7 +584,13 @@ mod tests {
         assert_eq!(resolved.sounds.len(), 2);
         let bad = &resolved.sounds[0];
         assert_eq!((bad.index, bad.name.as_str()), (0, "bad"));
-        assert!(bad.source.as_ref().unwrap_err().contains("builtin:nope"));
+        assert!(
+            bad.source
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("builtin:nope")
+        );
         assert_eq!(bad.hotkey, HotkeyOutcome::None);
         let good = &resolved.sounds[1];
         assert_eq!((good.index, good.name.as_str()), (1, "good"));

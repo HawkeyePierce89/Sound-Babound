@@ -1,0 +1,8 @@
+Config file: /cfg/config.toml
+Mic to call: on
+Virtual device pattern: "BlackHole"
+Virtual device: BlackHole 2ch (48000 Hz, 2 ch, f32)
+Microphone input: none
+Microphone permission: granted
+Virtual mic: sounds only, the microphone cannot be passed through
+  - there is no microphone input device

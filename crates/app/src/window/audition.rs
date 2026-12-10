@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-
-use crate::config::SoundSource;
+use crate::config::{ResolveError, SoundSource};
+use crate::lang::Lang;
 use crate::sound_list::SoundId;
+use crate::text::Text;
 
 /// How much of the child's stderr is kept for the failure message.
 const STDERR_KEEP: usize = 8 * 1024;
@@ -52,28 +52,137 @@ pub struct AuditionVolume {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitReport {
     pub success: bool,
-    /// The exit status, as text.
-    pub status: String,
+    /// The exit status as text, or why waiting for the child failed (the
+    /// io error's text).
+    pub status: Result<String, String>,
     /// The tail of the child's stderr.
     pub stderr: String,
 }
 
-/// The text to show for a failed audition: from the last `Error:` line to
-/// the end, joined into one line; otherwise the last non-empty line;
-/// otherwise the exit status. The backtrace hint a Rust panic ends with is
-/// skipped, so a panic shows its message.
-pub fn failure_message(stderr: &str, status: &str) -> String {
+/// Why an audition did not start. Each holds the io or OS error's text.
+/// Its `Display` is the English text; the window renders
+/// [`SpawnError::text`] in its language, with the detail as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnError {
+    /// The app's own executable was not found.
+    NoExecutable(String),
+    /// The child process did not start.
+    Start(String),
+    /// The thread that waits for the child did not start.
+    Waiter(String),
+}
+
+impl SpawnError {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            SpawnError::NoExecutable(detail) => Text::AuditionNoExecutable {
+                detail: detail.clone(),
+            },
+            SpawnError::Start(detail) => Text::AuditionStart {
+                detail: detail.clone(),
+            },
+            SpawnError::Waiter(detail) => Text::AuditionWaiter {
+                detail: detail.clone(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+impl std::error::Error for SpawnError {}
+
+/// Why the row's Play button played nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditionError {
+    /// The row's path does not resolve.
+    CannotPlay { name: String, reason: ResolveError },
+    /// The audition did not start.
+    Spawn(SpawnError),
+}
+
+impl AuditionError {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            AuditionError::CannotPlay { name, reason } => Text::AuditionCannotPlay {
+                name: name.clone(),
+                reason: Box::new(reason.text()),
+            },
+            AuditionError::Spawn(err) => err.text(),
+        }
+    }
+}
+
+impl std::fmt::Display for AuditionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+/// Why an audition that started failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditionFailure {
+    /// The child's own message, extracted from its stderr: shown as it is.
+    Child(String),
+    /// The child said nothing: its exit status.
+    NoOutput { status: String },
+    /// Waiting for the child failed: the io error's text.
+    Wait { detail: String },
+}
+
+impl AuditionFailure {
+    /// The failure in `lang`: the child's message as it is, the app's own
+    /// wording around a status or a detail translated.
+    pub fn render(&self, lang: Lang) -> String {
+        match self {
+            AuditionFailure::Child(message) => message.clone(),
+            AuditionFailure::NoOutput { status } => Text::AuditionNoOutput {
+                status: status.clone(),
+            }
+            .render(lang),
+            AuditionFailure::Wait { detail } => Text::AuditionWait {
+                detail: detail.clone(),
+            }
+            .render(lang),
+        }
+    }
+}
+
+impl std::fmt::Display for AuditionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render(Lang::En))
+    }
+}
+
+/// What to show for a failed audition: from the last `Error:` line to the
+/// end, joined into one line; otherwise the last non-empty line; otherwise
+/// the exit status, or why waiting for the child failed. The backtrace
+/// hint a Rust panic ends with is skipped, so a panic shows its message.
+/// The child is the CLI, whose messages are English whatever the window's
+/// language, so the extraction does not depend on it.
+pub fn failure_of(stderr: &str, status: &Result<String, String>) -> AuditionFailure {
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("note: run with `RUST_BACKTRACE"))
         .collect();
     if let Some(start) = lines.iter().rposition(|line| line.starts_with("Error:")) {
-        return lines[start..].join(" ");
+        return AuditionFailure::Child(lines[start..].join(" "));
     }
-    match lines.last() {
-        Some(line) => (*line).to_string(),
-        None => format!("the sound did not play ({status})"),
+    match (lines.last(), status) {
+        (Some(line), _) => AuditionFailure::Child((*line).to_string()),
+        (None, Ok(status)) => AuditionFailure::NoOutput {
+            status: status.clone(),
+        },
+        (None, Err(detail)) => AuditionFailure::Wait {
+            detail: detail.clone(),
+        },
     }
 }
 
@@ -95,7 +204,7 @@ pub trait AuditionSpawner {
         id: u64,
         target: &OsStr,
         volume: AuditionVolume,
-    ) -> Result<Box<dyn RunningAudition>>;
+    ) -> Result<Box<dyn RunningAudition>, SpawnError>;
 }
 
 struct Current {
@@ -133,7 +242,12 @@ impl<S: AuditionSpawner> Auditions<S> {
 
     /// Stops the current audition, then plays `target` for `sound` at
     /// `volume`. A failed spawn leaves nothing playing.
-    pub fn play(&mut self, sound: SoundId, target: &OsStr, volume: AuditionVolume) -> Result<()> {
+    pub fn play(
+        &mut self,
+        sound: SoundId,
+        target: &OsStr,
+        volume: AuditionVolume,
+    ) -> Result<(), SpawnError> {
         self.stop();
         let id = self.next_id;
         self.next_id += 1;
@@ -150,18 +264,21 @@ impl<S: AuditionSpawner> Auditions<S> {
         &mut self,
         sound: SoundId,
         name: &str,
-        source: &Result<SoundSource, String>,
+        source: &Result<SoundSource, ResolveError>,
         volume: AuditionVolume,
-    ) -> Result<(), String> {
+    ) -> Result<(), AuditionError> {
         if self.playing() == Some(sound) {
             self.stop();
             return Ok(());
         }
         let source = source
             .as_ref()
-            .map_err(|err| format!("cannot play {name:?}: {err}"))?;
+            .map_err(|reason| AuditionError::CannotPlay {
+                name: name.to_owned(),
+                reason: reason.clone(),
+            })?;
         self.play(sound, &source_target(source), volume)
-            .map_err(|err| format!("{err:#}"))
+            .map_err(AuditionError::Spawn)
     }
 
     /// Kills the current audition, if any.
@@ -174,12 +291,12 @@ impl<S: AuditionSpawner> Auditions<S> {
     /// The child of audition `id` has exited. Clears the current audition
     /// when the id matches and returns the message for a failure; a stale
     /// id (an audition already killed or replaced) is ignored.
-    pub fn exited(&mut self, id: u64, report: ExitReport) -> Option<String> {
+    pub fn exited(&mut self, id: u64, report: ExitReport) -> Option<AuditionFailure> {
         if self.current.as_ref().is_none_or(|current| current.id != id) {
             return None;
         }
         self.current = None;
-        (!report.success).then(|| failure_message(&report.stderr, &report.status))
+        (!report.success).then(|| failure_of(&report.stderr, &report.status))
     }
 
     /// Stop all (from the tray or its hotkey) stops the audition too.
@@ -210,7 +327,7 @@ pub struct ProcessAudition {
     /// Builds the command for a target and a volume (in production, this
     /// executable with `play --output-only --master-gain <m> --gain <g> --
     /// <target>`).
-    command: fn(&OsStr, AuditionVolume) -> Result<Command>,
+    command: fn(&OsStr, AuditionVolume) -> Result<Command, SpawnError>,
     exits: Sender<(u64, ExitReport)>,
     repaint: Repaint,
 }
@@ -229,8 +346,8 @@ impl ProcessAudition {
 
 /// This executable with `play --output-only --master-gain <m> --gain <g>
 /// -- <target>`, the gains in their shortest round-trip text.
-fn audition_command(target: &OsStr, volume: AuditionVolume) -> Result<Command> {
-    let exe = std::env::current_exe().context("cannot find the app's executable")?;
+fn audition_command(target: &OsStr, volume: AuditionVolume) -> Result<Command, SpawnError> {
+    let exe = std::env::current_exe().map_err(|err| SpawnError::NoExecutable(err.to_string()))?;
     let mut command = Command::new(exe);
     command
         .args(["play", "--output-only", "--master-gain"])
@@ -272,14 +389,14 @@ impl AuditionSpawner for ProcessAudition {
         id: u64,
         target: &OsStr,
         volume: AuditionVolume,
-    ) -> Result<Box<dyn RunningAudition>> {
+    ) -> Result<Box<dyn RunningAudition>, SpawnError> {
         let mut command = (self.command)(target, volume)?;
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .context("cannot start the audition")?;
+            .map_err(|err| SpawnError::Start(err.to_string()))?;
         let stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(child));
         let mut handle = ProcessHandle {
@@ -299,7 +416,7 @@ impl AuditionSpawner for ProcessAudition {
             });
         if let Err(err) = waiter {
             handle.kill();
-            return Err(anyhow::Error::new(err).context("cannot start the audition waiter thread"));
+            return Err(SpawnError::Waiter(err.to_string()));
         }
         Ok(Box::new(handle))
     }
@@ -336,7 +453,7 @@ fn wait_for_exit(child: &Mutex<Child>, stderr: &str) -> ExitReport {
             Ok(Some(status)) => {
                 return ExitReport {
                     success: status.success(),
-                    status: status.to_string(),
+                    status: Ok(status.to_string()),
                     stderr: stderr.to_string(),
                 };
             }
@@ -344,7 +461,7 @@ fn wait_for_exit(child: &Mutex<Child>, stderr: &str) -> ExitReport {
             Err(err) => {
                 return ExitReport {
                     success: false,
-                    status: format!("cannot wait for the audition: {err}"),
+                    status: Err(err.to_string()),
                     stderr: stderr.to_string(),
                 };
             }
@@ -400,9 +517,9 @@ mod tests {
             id: u64,
             target: &OsStr,
             volume: AuditionVolume,
-        ) -> Result<Box<dyn RunningAudition>> {
+        ) -> Result<Box<dyn RunningAudition>, SpawnError> {
             if *self.fail.borrow() {
-                return Err(anyhow::anyhow!("no such program"));
+                return Err(SpawnError::Start("no such program".to_owned()));
             }
             self.volumes.borrow_mut().push(volume);
             self.events
@@ -423,7 +540,7 @@ mod tests {
     fn ok() -> ExitReport {
         ExitReport {
             success: true,
-            status: "exit status: 0".into(),
+            status: Ok("exit status: 0".into()),
             stderr: String::new(),
         }
     }
@@ -431,7 +548,7 @@ mod tests {
     fn failed(stderr: &str) -> ExitReport {
         ExitReport {
             success: false,
-            status: "exit status: 1".into(),
+            status: Ok("exit status: 1".into()),
             stderr: stderr.into(),
         }
     }
@@ -489,7 +606,10 @@ mod tests {
         let message = auditions
             .exited(1, failed("Error: cannot decode\nCaused by: bad\n"))
             .unwrap();
-        assert_eq!(message, "Error: cannot decode Caused by: bad");
+        assert_eq!(
+            message,
+            AuditionFailure::Child("Error: cannot decode Caused by: bad".to_owned())
+        );
         assert_eq!(auditions.playing(), None);
     }
 
@@ -511,7 +631,7 @@ mod tests {
         auditions.play(SoundId(0), OsStr::new("a"), V).unwrap();
         *spawner.fail.borrow_mut() = true;
         let err = auditions.play(SoundId(1), OsStr::new("b"), V).unwrap_err();
-        assert!(err.to_string().contains("no such program"));
+        assert_eq!(err, SpawnError::Start("no such program".to_owned()));
         assert_eq!(auditions.playing(), None);
         // The old child was killed before the spawn was tried.
         assert_eq!(spawner.events.borrow().last(), Some(&Event::Kill(0)));
@@ -570,7 +690,7 @@ mod tests {
         assert_eq!(spawner.events.borrow().len(), 2);
     }
 
-    fn resolved(path: &str, dir: &Path) -> Result<SoundSource, String> {
+    fn resolved(path: &str, dir: &Path) -> Result<SoundSource, ResolveError> {
         SoundSource::resolve(path, dir)
     }
 
@@ -635,8 +755,37 @@ mod tests {
         let err = auditions
             .toggle(SoundId(0), "Horn", &source, V)
             .unwrap_err();
-        assert!(err.starts_with("cannot play \"Horn\": "), "{err}");
-        assert!(err.contains("builtin:nope"), "{err}");
+        assert_eq!(
+            err,
+            AuditionError::CannotPlay {
+                name: "Horn".to_owned(),
+                reason: ResolveError::UnknownBuiltin {
+                    raw: "builtin:nope".to_owned()
+                },
+            }
+        );
+        let english = "cannot play \"Horn\": unknown built-in sound \"builtin:nope\"; available: \
+             builtin:demo, builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
+             builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, builtin:ding, \
+             builtin:boing, builtin:laugh, builtin:slide-whistle";
+        assert_eq!(err.to_string(), english);
+        assert_eq!(err.text().render(Lang::En), english);
+        assert_eq!(
+            err.text().render(Lang::Ru),
+            "не удалось воспроизвести «Horn»: неизвестный встроенный звук \"builtin:nope\"; \
+             доступны: builtin:demo, builtin:rimshot, builtin:airhorn, builtin:drumroll, \
+             builtin:crickets, builtin:applause, builtin:sad-trombone, builtin:bell, \
+             builtin:buzzer, builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
+        );
+        let empty = AuditionError::CannotPlay {
+            name: "Horn".to_owned(),
+            reason: ResolveError::EmptyPath,
+        };
+        assert_eq!(empty.to_string(), "cannot play \"Horn\": path is empty");
+        assert_eq!(
+            empty.text().render(Lang::Ru),
+            "не удалось воспроизвести «Horn»: путь пуст"
+        );
         assert_eq!(auditions.playing(), None);
         assert!(spawner.events.borrow().is_empty());
     }
@@ -647,13 +796,20 @@ mod tests {
         *spawner.fail.borrow_mut() = true;
         let source = resolved("builtin:airhorn", Path::new("/cfg"));
         let err = auditions.toggle(SoundId(0), "A", &source, V).unwrap_err();
-        assert!(err.contains("no such program"), "{err}");
+        assert_eq!(
+            err,
+            AuditionError::Spawn(SpawnError::Start("no such program".to_owned()))
+        );
+        assert_eq!(
+            err.to_string(),
+            "cannot start the audition: no such program"
+        );
         assert_eq!(auditions.playing(), None);
     }
 
     /// The `play` argument for a row's stored path, resolved against
     /// `config_dir` the way the tray resolves it.
-    fn audition_target(row_path: &str, config_dir: &Path) -> Result<OsString, String> {
+    fn audition_target(row_path: &str, config_dir: &Path) -> Result<OsString, ResolveError> {
         SoundSource::resolve(row_path, config_dir).map(|source| source_target(&source))
     }
 
@@ -687,40 +843,137 @@ mod tests {
     #[test]
     fn target_errors_for_an_unknown_built_in_and_an_empty_path() {
         let dir = Path::new("/cfg");
-        let err = audition_target("builtin:nope", dir).unwrap_err();
+        let err = audition_target("builtin:nope", dir)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("builtin:nope") && err.contains("builtin:airhorn"));
         assert!(audition_target("  ", dir).is_err());
+    }
+
+    /// The failure for `stderr` and an exit `status`, rendered in `lang`.
+    fn failure_message(stderr: &str, status: &str, lang: Lang) -> String {
+        failure_of(stderr, &Ok(status.to_owned())).render(lang)
     }
 
     #[test]
     fn failure_message_takes_the_last_error_line_to_the_end() {
         let stderr = "INFO starting\nError: cannot load \"x\"\n\nCaused by:\n  no such file\n";
-        assert_eq!(
-            failure_message(stderr, "exit status: 1"),
-            "Error: cannot load \"x\" Caused by: no such file"
-        );
         let two = "Error: first\nError: second\nCaused by: why\n";
-        assert_eq!(failure_message(two, "s"), "Error: second Caused by: why");
+        // The child's message is shown as it is, whatever the language.
+        for lang in [Lang::En, Lang::Ru] {
+            assert_eq!(
+                failure_message(stderr, "exit status: 1", lang),
+                "Error: cannot load \"x\" Caused by: no such file"
+            );
+            assert_eq!(
+                failure_message(two, "s", lang),
+                "Error: second Caused by: why"
+            );
+        }
+        assert_eq!(
+            failure_of(two, &Ok("s".to_owned())),
+            AuditionFailure::Child("Error: second Caused by: why".to_owned())
+        );
     }
 
     #[test]
     fn failure_message_falls_back_to_the_last_line_then_the_status() {
+        for lang in [Lang::En, Lang::Ru] {
+            assert_eq!(
+                failure_message("a\n\nsomething broke\n\n", "exit status: 1", lang),
+                "something broke"
+            );
+        }
         assert_eq!(
-            failure_message("a\n\nsomething broke\n\n", "exit status: 1"),
-            "something broke"
+            failure_message("  \n", "exit status: 101", Lang::En),
+            "the sound did not play (exit status: 101)"
         );
-        let message = failure_message("  \n", "exit status: 101");
-        assert!(message.contains("exit status: 101"), "{message}");
+        assert_eq!(
+            failure_message("", "signal: 9 (SIGKILL)", Lang::En),
+            "the sound did not play (signal: 9 (SIGKILL))"
+        );
+        assert_eq!(
+            failure_message("  \n", "exit status: 101", Lang::Ru),
+            "звук не воспроизвёлся (exit status: 101)"
+        );
+        let empty = failure_of("", &Ok("exit status: 101".to_owned()));
+        assert_eq!(
+            empty,
+            AuditionFailure::NoOutput {
+                status: "exit status: 101".to_owned()
+            }
+        );
+        assert_eq!(
+            empty.to_string(),
+            "the sound did not play (exit status: 101)"
+        );
+    }
+
+    #[test]
+    fn a_failed_wait_says_so_in_both_languages() {
+        let wait = failure_of("", &Err("broken pipe".to_owned()));
+        assert_eq!(
+            wait,
+            AuditionFailure::Wait {
+                detail: "broken pipe".to_owned()
+            }
+        );
+        // Today's text: the status held "cannot wait for the audition: …".
+        assert_eq!(
+            wait.to_string(),
+            "the sound did not play (cannot wait for the audition: broken pipe)"
+        );
+        assert_eq!(wait.render(Lang::En), wait.to_string());
+        assert_eq!(
+            wait.render(Lang::Ru),
+            "звук не воспроизвёлся (не удалось дождаться прослушивания: broken pipe)"
+        );
+        // The child's own words still win over the failed wait.
+        assert_eq!(
+            failure_of("Error: no device\n", &Err("broken pipe".to_owned())),
+            AuditionFailure::Child("Error: no device".to_owned())
+        );
+    }
+
+    #[test]
+    fn every_spawn_error_reads_as_today_and_in_russian() {
+        let cases = [
+            (
+                SpawnError::NoExecutable("gone".to_owned()),
+                "cannot find the app's executable: gone",
+                "не удалось найти исполняемый файл приложения: gone",
+            ),
+            (
+                SpawnError::Start("denied".to_owned()),
+                "cannot start the audition: denied",
+                "не удалось запустить прослушивание: denied",
+            ),
+            (
+                SpawnError::Waiter("no threads".to_owned()),
+                "cannot start the audition waiter thread: no threads",
+                "не удалось запустить поток ожидания прослушивания: no threads",
+            ),
+        ];
+        for (err, en, ru) in cases {
+            assert_eq!(err.to_string(), en);
+            assert_eq!(err.text().render(Lang::En), en);
+            assert_eq!(err.text().render(Lang::Ru), ru);
+            let audition = AuditionError::Spawn(err);
+            assert_eq!(audition.to_string(), en);
+            assert_eq!(audition.text().render(Lang::Ru), ru);
+        }
     }
 
     #[test]
     fn failure_message_of_a_panic_is_its_message_not_the_backtrace_hint() {
         let stderr = "thread 'main' panicked at src/cli.rs:1:2:\nindex out of bounds\n\
                       note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
-        assert_eq!(
-            failure_message(stderr, "exit status: 101"),
-            "index out of bounds"
-        );
+        for lang in [Lang::En, Lang::Ru] {
+            assert_eq!(
+                failure_message(stderr, "exit status: 101", lang),
+                "index out of bounds"
+            );
+        }
     }
 
     #[test]
@@ -734,20 +987,20 @@ mod tests {
 
     /// Runs this test binary listing no test: a harmless process that exits
     /// at once and prints nothing.
-    fn quiet_child(_target: &OsStr, _volume: AuditionVolume) -> Result<Command> {
-        let mut command = Command::new(std::env::current_exe()?);
+    fn quiet_child(_target: &OsStr, _volume: AuditionVolume) -> Result<Command, SpawnError> {
+        let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--list", "--exact", "no-such-test"]);
         Ok(command)
     }
 
-    fn missing_program(_target: &OsStr, _volume: AuditionVolume) -> Result<Command> {
+    fn missing_program(_target: &OsStr, _volume: AuditionVolume) -> Result<Command, SpawnError> {
         Ok(Command::new("/nonexistent/sound-babound-audition-test"))
     }
 
     type Reports = mpsc::Receiver<(u64, ExitReport)>;
 
     fn process_audition(
-        command: fn(&OsStr, AuditionVolume) -> Result<Command>,
+        command: fn(&OsStr, AuditionVolume) -> Result<Command, SpawnError>,
     ) -> (ProcessAudition, Reports, Arc<AtomicUsize>) {
         let (send, receive) = mpsc::channel();
         let repaints = Arc::new(AtomicUsize::new(0));
@@ -792,7 +1045,11 @@ mod tests {
         let Err(err) = spawner.spawn(0, OsStr::new("x"), V) else {
             panic!("the spawn should fail");
         };
-        assert!(format!("{err:#}").contains("cannot start the audition"));
+        let io = Command::new("/nonexistent/sound-babound-audition-test")
+            .spawn()
+            .unwrap_err();
+        assert_eq!(err, SpawnError::Start(io.to_string()));
+        assert_eq!(err.to_string(), format!("cannot start the audition: {io}"));
         drop(spawner);
         // The sender is gone with the spawner: nothing was ever sent.
         assert!(reports.recv_timeout(Duration::from_secs(5)).is_err());
@@ -801,7 +1058,7 @@ mod tests {
 
     /// A harmless child that keeps running until it is killed.
     #[cfg(unix)]
-    fn long_child(_target: &OsStr, _volume: AuditionVolume) -> Result<Command> {
+    fn long_child(_target: &OsStr, _volume: AuditionVolume) -> Result<Command, SpawnError> {
         let mut command = Command::new("sleep");
         command.arg("30");
         Ok(command)

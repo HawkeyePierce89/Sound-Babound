@@ -6,6 +6,13 @@
 //! fit is elided ([`elide_end`] for names, [`elide_middle`] for paths)
 //! through a `measure` closure the view backs with the UI's font metrics;
 //! the full text then goes into the tooltip.
+//!
+//! The fixed columns' widths depend on the language ([`Widths::of`]): the
+//! English ones are the design's, the Russian ones were measured from the
+//! Russian texts in the shipped fonts, with room for the icons, the dots
+//! and the padding.
+
+use crate::lang::Lang;
 
 /// A size in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,10 +41,6 @@ pub const COLUMN_GAP: f32 = 8.0;
 pub const ITEM_GAP: f32 = 6.0;
 /// A hairline: the border under a row, a panel or a bar.
 pub const HAIRLINE: f32 = 1.0;
-/// The Play/Stop button column.
-pub const PLAY_WIDTH: f32 = 56.0;
-/// The hotkey field column.
-pub const HOTKEY_WIDTH: f32 = 140.0;
 /// The remove button column.
 pub const REMOVE_WIDTH: f32 = 24.0;
 /// The distance from one row of the sound list to the next, its hairline
@@ -60,11 +63,52 @@ pub const MESSAGE_BAR_PADDING: f32 = 8.0;
 /// The most lines the message bar shows; longer text is elided.
 pub const MESSAGE_BAR_LINES: usize = 2;
 
-/// The volume panel's label column ("Sounds", "Sounds in call", "My mic
-/// in call").
-pub const VOLUME_LABEL_WIDTH: f32 = 112.0;
-/// The volume panel's percent readout column ("400%").
-pub const PERCENT_WIDTH: f32 = 44.0;
+/// The widths of the fixed cells whose texts depend on the language.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Widths {
+    /// The Play/Stop button column: the icon, its gap and the longer of
+    /// the two words, with some padding.
+    pub play: f32,
+    /// The hotkey field column, also the Stop all field: "Press a key…"
+    /// after the armed dot, inside the field's padding.
+    pub hotkey: f32,
+    /// The volume panel's label column ("Sounds", "Sounds in call", "My
+    /// mic in call").
+    pub volume_label: f32,
+    /// The volume panel's percent readout column ("400%").
+    pub percent: f32,
+}
+
+/// The design's widths, for English.
+const ENGLISH: Widths = Widths {
+    play: 56.0,
+    hotkey: 140.0,
+    volume_label: 112.0,
+    percent: 44.0,
+};
+
+/// The Russian widths, measured in the shipped fonts: «Играть» (44 pt at
+/// 14 pt) after the 10 pt icon and its 6 pt gap, with 6 pt on each side;
+/// «Нажмите клавишу…» (133 pt) after the 6 pt armed dot and its gap,
+/// inside the field's 8 pt padding on each side; «Мой микрофон в звонке»
+/// (160 pt); and the same monospace "400%".
+const RUSSIAN: Widths = Widths {
+    play: 72.0,
+    hotkey: 164.0,
+    volume_label: 164.0,
+    percent: 44.0,
+};
+
+impl Widths {
+    /// The widths for `lang`.
+    pub const fn of(lang: Lang) -> Widths {
+        match lang {
+            Lang::En => ENGLISH,
+            Lang::Ru => RUSSIAN,
+        }
+    }
+}
+
 /// The narrowest a volume slider may get at the window's minimum size.
 #[cfg(test)]
 pub const MIN_SLIDER_WIDTH: f32 = 150.0;
@@ -127,14 +171,15 @@ impl Columns {
 }
 
 /// The columns of a list `width` points wide (the window's inner width
-/// minus the margins and the scroll gutter): the fixed columns, and the
-/// rest for the name, never less than zero.
-pub fn columns(width: f32) -> Columns {
-    let fixed = PLAY_WIDTH + HOTKEY_WIDTH + REMOVE_WIDTH + 3.0 * COLUMN_GAP;
+/// minus the margins and the scroll gutter) in `lang`: the fixed columns,
+/// and the rest for the name, never less than zero.
+pub fn columns(width: f32, lang: Lang) -> Columns {
+    let widths = Widths::of(lang);
+    let fixed = widths.play + widths.hotkey + REMOVE_WIDTH + 3.0 * COLUMN_GAP;
     Columns {
-        play: PLAY_WIDTH,
+        play: widths.play,
         name: (width - fixed).max(0.0),
-        hotkey: HOTKEY_WIDTH,
+        hotkey: widths.hotkey,
         remove: REMOVE_WIDTH,
     }
 }
@@ -155,14 +200,15 @@ impl VolumeColumns {
     }
 }
 
-/// The cells of a volume row `width` points wide: the fixed label and
-/// readout, and the rest for the slider, never less than zero.
-pub fn volume_columns(width: f32) -> VolumeColumns {
-    let fixed = VOLUME_LABEL_WIDTH + PERCENT_WIDTH + 2.0 * COLUMN_GAP;
+/// The cells of a volume row `width` points wide in `lang`: the fixed
+/// label and readout, and the rest for the slider, never less than zero.
+pub fn volume_columns(width: f32, lang: Lang) -> VolumeColumns {
+    let widths = Widths::of(lang);
+    let fixed = widths.volume_label + widths.percent + 2.0 * COLUMN_GAP;
     VolumeColumns {
-        label: VOLUME_LABEL_WIDTH,
+        label: widths.volume_label,
         slider: (width - fixed).max(0.0),
-        percent: PERCENT_WIDTH,
+        percent: widths.percent,
     }
 }
 
@@ -358,28 +404,53 @@ mod tests {
         assert_eq!(SCROLL_THUMB, 4.0);
         const { assert!(SCROLL_THUMB < SCROLL_GUTTER) };
         assert_eq!((MARGIN, COLUMN_GAP, ITEM_GAP), (12.0, 8.0, 6.0));
+        let english = Widths::of(Lang::En);
         assert_eq!(
-            (PLAY_WIDTH, HOTKEY_WIDTH, REMOVE_WIDTH),
+            (english.play, english.hotkey, REMOVE_WIDTH),
             (56.0, 140.0, 24.0)
         );
-        assert_eq!((VOLUME_LABEL_WIDTH, PERCENT_WIDTH), (112.0, 44.0));
+        assert_eq!((english.volume_label, english.percent), (112.0, 44.0));
+    }
+
+    /// The Russian cells are never narrower than the English ones, and
+    /// keep the measured room.
+    #[test]
+    fn the_russian_widths_are_the_measured_ones() {
+        let (english, russian) = (Widths::of(Lang::En), Widths::of(Lang::Ru));
+        assert_eq!(
+            russian,
+            Widths {
+                play: 72.0,
+                hotkey: 164.0,
+                volume_label: 164.0,
+                percent: 44.0,
+            }
+        );
+        assert!(russian.play >= english.play);
+        assert!(russian.hotkey >= english.hotkey);
+        assert!(russian.volume_label >= english.volume_label);
+        assert!(russian.percent >= english.percent);
     }
 
     #[test]
     fn the_columns_fill_the_width_without_horizontal_scrolling() {
-        for window in [MIN_SIZE.width, DEFAULT_SIZE.width, 1200.0] {
-            let width = list_width(window);
-            let columns = columns(width);
-            assert_eq!(columns.total(), width, "window {window}");
-            assert_eq!(columns.play, PLAY_WIDTH);
-            assert_eq!(columns.hotkey, HOTKEY_WIDTH);
-            assert_eq!(columns.remove, REMOVE_WIDTH);
+        for lang in [Lang::En, Lang::Ru] {
+            let widths = Widths::of(lang);
+            for window in [MIN_SIZE.width, DEFAULT_SIZE.width, 1200.0] {
+                let width = list_width(window);
+                let columns = columns(width, lang);
+                assert_eq!(columns.total(), width, "{lang:?} window {window}");
+                assert_eq!(columns.play, widths.play);
+                assert_eq!(columns.hotkey, widths.hotkey);
+                assert_eq!(columns.remove, REMOVE_WIDTH);
+            }
+            // Narrower than the fixed columns: the name gets nothing,
+            // never a negative width.
+            assert_eq!(columns(100.0, lang).name, 0.0);
         }
         // Even at the minimum size, the name column keeps a usable width.
-        assert!(columns(list_width(MIN_SIZE.width)).name >= 150.0);
-        // Narrower than the fixed columns: the name gets nothing, never a
-        // negative width.
-        assert_eq!(columns(100.0).name, 0.0);
+        assert!(columns(list_width(MIN_SIZE.width), Lang::En).name >= 150.0);
+        assert!(columns(list_width(MIN_SIZE.width), Lang::Ru).name >= 140.0);
         assert_eq!(list_width(10.0), 0.0);
     }
 
@@ -387,20 +458,23 @@ mod tests {
     fn the_column_sums_at_the_default_and_the_minimum_size() {
         // 600 - 2 · 12 - 10 = 566; the fixed columns and three gaps take
         // 56 + 140 + 24 + 24 = 244, the name the remaining 322.
-        let default = columns(list_width(DEFAULT_SIZE.width));
+        let default = columns(list_width(DEFAULT_SIZE.width), Lang::En);
         assert_eq!(list_width(DEFAULT_SIZE.width), 566.0);
         assert_eq!(default.name, 322.0);
         assert_eq!(default.total(), 566.0);
         // 460 - 24 - 10 = 426, the name 182.
-        let min = columns(list_width(MIN_SIZE.width));
+        let min = columns(list_width(MIN_SIZE.width), Lang::En);
         assert_eq!(list_width(MIN_SIZE.width), 426.0);
         assert_eq!(min.name, 182.0);
         assert_eq!(min.total(), 426.0);
+        // Russian: 72 + 164 + 24 + 24 = 284, the name 282 and 142.
+        assert_eq!(columns(566.0, Lang::Ru).name, 282.0);
+        assert_eq!(columns(426.0, Lang::Ru).name, 142.0);
     }
 
     #[test]
     fn the_columns_are_drawn_play_name_hotkey_remove() {
-        let columns = columns(566.0);
+        let columns = columns(566.0, Lang::En);
         let offsets = columns.offsets();
         assert_eq!(
             offsets,
@@ -418,8 +492,19 @@ mod tests {
         assert_eq!(offsets.remove, offsets.hotkey + columns.hotkey + COLUMN_GAP);
         assert_eq!(offsets.remove + columns.remove, columns.total());
         // With no room for the name, the hotkey follows Play directly.
-        let narrow = super::columns(100.0).offsets();
-        assert_eq!(narrow.hotkey, PLAY_WIDTH + 2.0 * COLUMN_GAP);
+        let narrow = super::columns(100.0, Lang::En).offsets();
+        assert_eq!(narrow.hotkey, Widths::of(Lang::En).play + 2.0 * COLUMN_GAP);
+        // In Russian, Play is wider and the rest moves along.
+        let russian = super::columns(566.0, Lang::Ru).offsets();
+        assert_eq!(
+            russian,
+            ColumnOffsets {
+                play: 0.0,
+                name: 80.0,
+                hotkey: 370.0,
+                remove: 542.0,
+            }
+        );
     }
 
     #[test]
@@ -512,17 +597,27 @@ mod tests {
 
     #[test]
     fn the_volume_rows_fit_the_minimum_width() {
-        for window in [MIN_SIZE.width, DEFAULT_SIZE.width, 1200.0] {
-            let width = volume_width(window);
-            let columns = volume_columns(width);
-            assert_eq!(columns.total(), width, "window {window}");
-            assert_eq!(columns.label, VOLUME_LABEL_WIDTH);
-            assert_eq!(columns.percent, PERCENT_WIDTH);
-            assert!(columns.slider >= MIN_SLIDER_WIDTH, "window {window}");
+        for lang in [Lang::En, Lang::Ru] {
+            let widths = Widths::of(lang);
+            for window in [MIN_SIZE.width, DEFAULT_SIZE.width, 1200.0] {
+                let width = volume_width(window);
+                let columns = volume_columns(width, lang);
+                assert_eq!(columns.total(), width, "{lang:?} window {window}");
+                assert_eq!(columns.label, widths.volume_label);
+                assert_eq!(columns.percent, widths.percent);
+                assert!(
+                    columns.slider >= MIN_SLIDER_WIDTH,
+                    "{lang:?} window {window}"
+                );
+            }
+            // Narrower than the fixed cells: the slider gets nothing,
+            // never a negative width.
+            assert_eq!(volume_columns(100.0, lang).slider, 0.0);
         }
-        // Narrower than the fixed cells: the slider gets nothing, never a
-        // negative width.
-        assert_eq!(volume_columns(100.0).slider, 0.0);
+        // 436 - 112 - 44 - 16 = 264 in English, 436 - 164 - 44 - 16 = 212
+        // in Russian.
+        assert_eq!(volume_columns(436.0, Lang::En).slider, 264.0);
+        assert_eq!(volume_columns(436.0, Lang::Ru).slider, 212.0);
         assert_eq!(volume_width(10.0), 0.0);
     }
 

@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 use super::{InstallerOs, LockedFile};
+use crate::lang::Lang;
+use crate::text::Text;
 
 /// The most entries a pack may have (pack 46 has 31 files).
 pub const MAX_ENTRIES: usize = 128;
@@ -79,23 +81,28 @@ pub enum NameProblem {
     ReservedName,
 }
 
+impl NameProblem {
+    /// The problem as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            NameProblem::NotUtf8 => Text::NameNotUtf8,
+            NameProblem::Empty => Text::NameEmpty,
+            NameProblem::Absolute => Text::NameAbsolute,
+            NameProblem::DrivePrefix => Text::NameDrivePrefix,
+            NameProblem::ParentDir => Text::NameParentDir,
+            NameProblem::CurrentDir => Text::NameCurrentDir,
+            NameProblem::EmptyComponent => Text::NameEmptyComponent,
+            NameProblem::Colon => Text::NameColon,
+            NameProblem::TrailingDotOrSpace => Text::NameTrailingDotOrSpace,
+            NameProblem::ForbiddenChar(ch) => Text::NameForbiddenChar { ch: *ch },
+            NameProblem::ReservedName => Text::NameReserved,
+        }
+    }
+}
+
 impl fmt::Display for NameProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            NameProblem::NotUtf8 => write!(f, "it is not UTF-8"),
-            NameProblem::Empty => write!(f, "it is empty"),
-            NameProblem::Absolute => write!(f, "it is an absolute path"),
-            NameProblem::DrivePrefix => write!(f, "it starts with a drive"),
-            NameProblem::ParentDir => write!(f, "it has a `..` component"),
-            NameProblem::CurrentDir => write!(f, "it has a `.` component"),
-            NameProblem::EmptyComponent => write!(f, "it has an empty component"),
-            NameProblem::Colon => write!(f, "it has a `:` (an alternate data stream)"),
-            NameProblem::TrailingDotOrSpace => {
-                write!(f, "a component ends with a dot or a space")
-            }
-            NameProblem::ForbiddenChar(c) => write!(f, "it has the character {c:?}"),
-            NameProblem::ReservedName => write!(f, "it uses a reserved device name"),
-        }
+        f.write_str(&self.text().render(Lang::En))
     }
 }
 
@@ -130,37 +137,41 @@ pub enum PackError {
     MissingSetup(String),
 }
 
+impl PackError {
+    /// The error as a UI text: the entry names and the zip or io detail as
+    /// they are.
+    pub fn text(&self) -> Text {
+        match self {
+            PackError::NotAnArchive(detail) => Text::PackNotAnArchive {
+                detail: detail.clone(),
+            },
+            PackError::TooManyEntries { count, max } => Text::PackTooManyEntries {
+                count: *count,
+                max: *max,
+            },
+            PackError::TooLarge { max } => Text::PackTooLarge { max: *max },
+            PackError::UnsafeName { name, problem } => Text::PackUnsafeName {
+                name: name.clone(),
+                problem: Box::new(problem.text()),
+            },
+            PackError::Link(name) => Text::PackLink { name: name.clone() },
+            PackError::Collision { name, other } => Text::PackCollision {
+                other: other.clone(),
+                name: name.clone(),
+            },
+            PackError::Unreadable { name, error } => Text::PackUnreadable {
+                name: name.clone(),
+                error: error.clone(),
+            },
+            PackError::Modified(name) => Text::PackModified { name: name.clone() },
+            PackError::MissingSetup(name) => Text::PackMissingSetup { name: name.clone() },
+        }
+    }
+}
+
 impl fmt::Display for PackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PackError::NotAnArchive(e) => write!(f, "the driver pack is not a readable zip: {e}"),
-            PackError::TooManyEntries { count, max } => write!(
-                f,
-                "the driver pack has {count} entries, more than the {max} allowed"
-            ),
-            PackError::TooLarge { max } => write!(
-                f,
-                "the driver pack expands to more than the {max} bytes allowed"
-            ),
-            PackError::UnsafeName { name, problem } => {
-                write!(f, "the driver pack entry {name:?} is refused: {problem}")
-            }
-            PackError::Link(name) => write!(f, "the driver pack entry {name:?} is a link"),
-            PackError::Collision { name, other } => write!(
-                f,
-                "the driver pack entries {other:?} and {name:?} collide when case is ignored"
-            ),
-            PackError::Unreadable { name, error } => {
-                write!(f, "the driver pack entry {name:?} cannot be read: {error}")
-            }
-            PackError::Modified(name) => write!(
-                f,
-                "the extracted file {name:?} differs from the driver pack"
-            ),
-            PackError::MissingSetup(name) => {
-                write!(f, "the driver pack has no setup program {name:?}")
-            }
-        }
+        f.write_str(&self.text().render(Lang::En))
     }
 }
 
@@ -923,5 +934,111 @@ mod tests {
             error.to_string(),
             "the extracted file \"a.sys\" differs from the driver pack"
         );
+    }
+
+    /// Every refused name and every pack error: the English is today's
+    /// text, and the Russian is its own and keeps every value.
+    #[test]
+    fn every_name_problem_and_pack_error_renders_in_both_languages() {
+        let problems = [
+            (NameProblem::NotUtf8, "it is not UTF-8"),
+            (NameProblem::Empty, "it is empty"),
+            (NameProblem::Absolute, "it is an absolute path"),
+            (NameProblem::DrivePrefix, "it starts with a drive"),
+            (NameProblem::ParentDir, "it has a `..` component"),
+            (NameProblem::CurrentDir, "it has a `.` component"),
+            (NameProblem::EmptyComponent, "it has an empty component"),
+            (
+                NameProblem::Colon,
+                "it has a `:` (an alternate data stream)",
+            ),
+            (
+                NameProblem::TrailingDotOrSpace,
+                "a component ends with a dot or a space",
+            ),
+            (NameProblem::ForbiddenChar('*'), "it has the character '*'"),
+            (NameProblem::ReservedName, "it uses a reserved device name"),
+        ];
+        for (problem, en) in problems {
+            assert_eq!(problem.to_string(), en);
+            assert_eq!(problem.text().render(Lang::En), en);
+            let ru = problem.text().render(Lang::Ru);
+            assert!(!ru.is_empty() && ru != en, "{problem:?}: {ru}");
+        }
+        assert!(
+            NameProblem::ForbiddenChar('*')
+                .text()
+                .render(Lang::Ru)
+                .contains('*')
+        );
+
+        let errors = [
+            (
+                PackError::NotAnArchive("bad magic".into()),
+                "the driver pack is not a readable zip: bad magic",
+                vec!["bad magic"],
+            ),
+            (
+                PackError::TooManyEntries {
+                    count: 7001,
+                    max: 128,
+                },
+                "the driver pack has 7001 entries, more than the 128 allowed",
+                vec!["7001", "128"],
+            ),
+            (
+                PackError::TooLarge { max: 16777216 },
+                "the driver pack expands to more than the 16777216 bytes allowed",
+                vec!["16777216"],
+            ),
+            (
+                PackError::UnsafeName {
+                    name: "a:b".into(),
+                    problem: NameProblem::Colon,
+                },
+                "the driver pack entry \"a:b\" is refused: it has a `:` (an alternate data stream)",
+                vec!["a:b"],
+            ),
+            (
+                PackError::Link("l".into()),
+                "the driver pack entry \"l\" is a link",
+                vec!["\"l\""],
+            ),
+            (
+                PackError::Collision {
+                    name: "A.SYS".into(),
+                    other: "a.sys".into(),
+                },
+                "the driver pack entries \"a.sys\" and \"A.SYS\" collide when case is ignored",
+                vec!["a.sys", "A.SYS"],
+            ),
+            (
+                PackError::Unreadable {
+                    name: "x.inf".into(),
+                    error: "crc mismatch".into(),
+                },
+                "the driver pack entry \"x.inf\" cannot be read: crc mismatch",
+                vec!["x.inf", "crc mismatch"],
+            ),
+            (
+                PackError::Modified("a.sys".into()),
+                "the extracted file \"a.sys\" differs from the driver pack",
+                vec!["a.sys"],
+            ),
+            (
+                PackError::MissingSetup("setup.exe".into()),
+                "the driver pack has no setup program \"setup.exe\"",
+                vec!["setup.exe"],
+            ),
+        ];
+        for (error, en, values) in errors {
+            assert_eq!(error.to_string(), en);
+            assert_eq!(error.text().render(Lang::En), en);
+            let ru = error.text().render(Lang::Ru);
+            assert!(!ru.is_empty() && ru != en, "{error:?}: {ru}");
+            for value in values {
+                assert!(ru.contains(value), "{error:?}: {ru} lacks {value}");
+            }
+        }
     }
 }

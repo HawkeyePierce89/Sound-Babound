@@ -1,6 +1,10 @@
 //! Typed engine errors.
 
+use std::fmt;
+
 use thiserror::Error;
+
+use crate::sink::DeviceName;
 
 /// A failure while loading and decoding a sound.
 ///
@@ -56,14 +60,53 @@ pub enum BuildError {
     /// The default input is the virtual mic device (or its monitor) and no
     /// physical input to fall back to is present, so capturing it would feed
     /// the mic path back into itself.
-    #[error("default input {0:?} is the virtual mic device; capture refused")]
-    FeedbackExcluded(String),
+    #[error("default input {:?} is the virtual mic device; capture refused", .0.to_string())]
+    FeedbackExcluded(DeviceName),
     /// The device's sample format is not supported by the engine.
     #[error("unsupported sample format: {0}")]
     UnsupportedFormat(String),
     /// The audio backend reported an error.
     #[error("audio backend error: {0}")]
-    Backend(String),
+    Backend(BackendDetail),
+}
+
+/// What the audio backend reported, for [`BuildError::Backend`]. Its
+/// `Display` is the backend's message, or the English text of
+/// [`BackendDetail::NoHost`], for logs and the CLI; a UI renders
+/// [`BackendDetail::NoHost`] in its own language and a message as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendDetail {
+    /// The backend's own message, shown as it is.
+    Message(String),
+    /// No audio host could be opened (only on Linux, where the mic host may
+    /// fail to open).
+    NoHost,
+}
+
+impl BackendDetail {
+    /// The English text of [`BackendDetail::NoHost`].
+    pub const NO_HOST_TEXT: &'static str = "no audio host could be opened";
+}
+
+impl fmt::Display for BackendDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackendDetail::Message(message) => f.write_str(message),
+            BackendDetail::NoHost => f.write_str(Self::NO_HOST_TEXT),
+        }
+    }
+}
+
+impl From<String> for BackendDetail {
+    fn from(message: String) -> BackendDetail {
+        BackendDetail::Message(message)
+    }
+}
+
+impl From<&str> for BackendDetail {
+    fn from(message: &str) -> BackendDetail {
+        BackendDetail::Message(message.to_owned())
+    }
 }
 
 /// What kind of [`BuildError`] a build failed with, without its text.
@@ -128,6 +171,27 @@ mod tests {
     }
 
     #[test]
+    fn backend_details_display_as_today() {
+        assert_eq!(
+            BuildError::Backend(BackendDetail::NoHost).to_string(),
+            "audio backend error: no audio host could be opened"
+        );
+        assert_eq!(
+            BuildError::Backend(BackendDetail::Message("server gone".into())).to_string(),
+            "audio backend error: server gone"
+        );
+        assert_eq!(
+            BuildError::Backend(BackendDetail::NoHost).kind(),
+            BuildErrorKind::Backend
+        );
+        // A backend message spelled like the fallback is still a message.
+        assert_ne!(
+            BackendDetail::from("no audio host could be opened"),
+            BackendDetail::NoHost
+        );
+    }
+
+    #[test]
     fn build_error_messages() {
         assert_eq!(BuildError::NoDevice.to_string(), "no audio device");
         let not_found = BuildError::DeviceNotFound("BlackHole".into());
@@ -156,6 +220,14 @@ mod tests {
             BuildErrorKind::Backend
         );
         assert!(WatcherError("nope".into()).to_string().contains("nope"));
+        assert_eq!(
+            BuildError::FeedbackExcluded(DeviceName::Unknown).to_string(),
+            "default input \"<unknown device>\" is the virtual mic device; capture refused"
+        );
+        assert_eq!(
+            BuildError::FeedbackExcluded("Sound \"Mic\"".into()).to_string(),
+            "default input \"Sound \\\"Mic\\\"\" is the virtual mic device; capture refused"
+        );
         assert!(
             StartError::Spawn(std::io::Error::other("no threads"))
                 .to_string()

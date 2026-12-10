@@ -1,0 +1,7 @@
+Config file: /cfg/config.toml
+Mic to call: on
+Virtual device ID: "SoundBaboundMic_Device_UID"
+Virtual device: Sound-Babound Mic (48000 Hz, 2 ch, f32)
+Microphone input: Built-in Microphone (44100 Hz, 1 ch, i16)
+Microphone permission: granted
+Virtual mic: available

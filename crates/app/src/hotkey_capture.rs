@@ -27,7 +27,7 @@
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
-use crate::hotkeys::{hotkey_spec, parse_hotkey};
+use crate::hotkeys::{HotkeyParseError, hotkey_spec, parse_hotkey};
 use crate::platform::HotkeyStyle;
 use crate::sound_list::SoundId;
 use crate::window::keys::KeyCapture;
@@ -330,8 +330,8 @@ fn key_label(key: Code) -> String {
 /// Why a hotkey cannot be saved, shown on its field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyProblem {
-    /// The hotkey does not parse (the parser's message).
-    Invalid(String),
+    /// The hotkey does not parse.
+    Invalid(HotkeyParseError),
     /// Another field already has the same hotkey (Stop all when both
     /// would).
     Duplicate(CaptureTarget),
@@ -681,7 +681,7 @@ mod tests {
         assert_eq!(draft_problem(sound(2), "", committed), None);
         assert!(matches!(
             draft_problem(sound(2), "Ctrl+Nope", committed),
-            Some(HotkeyProblem::Invalid(message)) if message.contains("Ctrl+Nope")
+            Some(HotkeyProblem::Invalid(err)) if err.spec == "Ctrl+Nope"
         ));
     }
 

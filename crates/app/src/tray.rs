@@ -12,14 +12,10 @@ use crate::actions::{
     self, ActionMap, MENU_OPEN, MENU_OPEN_CONFIG, MENU_QUIT, MENU_RELOAD, MENU_STOP_ALL,
     MENU_TOGGLE_MIC,
 };
+use crate::lang::Lang;
 use crate::presence::MicToggle;
+use crate::text::Text;
 use crate::virtual_mic::DeviceWait;
-
-/// The text of the item that shows the main window.
-pub const OPEN_LABEL: &str = "Open Sound-Babound";
-
-/// The placeholder listed when the board has no sounds.
-pub const NO_SOUNDS_LABEL: &str = "No sounds configured";
 
 /// One clickable or informational menu item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,18 +28,18 @@ pub struct TrayItem {
 }
 
 impl TrayItem {
-    fn action(id: &str, text: &str, enabled: bool) -> TrayItem {
+    fn action(id: &str, text: String, enabled: bool) -> TrayItem {
         TrayItem {
             id: Some(id.to_owned()),
-            text: text.to_owned(),
+            text,
             enabled,
         }
     }
 
-    fn info(text: &str) -> TrayItem {
+    fn info(text: String) -> TrayItem {
         TrayItem {
             id: None,
-            text: text.to_owned(),
+            text,
             enabled: false,
         }
     }
@@ -65,54 +61,70 @@ pub struct TrayModel {
 }
 
 impl TrayModel {
-    /// The menu for the board `map`. `mic_status` is the status line's text
-    /// (see [`actions::mic_status_label`]); `config_broken` disables the mic
-    /// toggle, since an edit of a file that does not load is refused, and so
-    /// does a `toggle` that refuses turning the mic on (the virtual device is
+    /// The menu for the board `map`, its fixed texts in `lang`. `mic_status`
+    /// is the status line's text, already in `lang` (see
+    /// [`MicStatusLine::label`]); `config_broken` disables the mic toggle,
+    /// since an edit of a file that does not load is refused, and so does a
+    /// `toggle` that refuses turning the mic on (the virtual device is
     /// absent), which also says so in the item's text. A sound that cannot
-    /// play is listed disabled.
+    /// play is listed disabled; sound names are shown as they are.
     pub fn new(
         map: &ActionMap,
         mic_status: &str,
         config_broken: bool,
         toggle: MicToggle,
+        lang: Lang,
     ) -> TrayModel {
         let toggle_text = if toggle.allowed {
             actions::mic_toggle_label(map.mic().enabled)
         } else {
-            actions::MIC_TOGGLE_REFUSED_LABEL
+            Text::MicToggleRefused
         };
         let mut entries = vec![
-            TrayEntry::Item(TrayItem::info(mic_status)),
+            TrayEntry::Item(TrayItem::info(mic_status.to_owned())),
             TrayEntry::Item(TrayItem::action(
                 MENU_TOGGLE_MIC,
-                toggle_text,
+                toggle_text.render(lang),
                 !config_broken && toggle.allowed,
             )),
             TrayEntry::Separator,
-            TrayEntry::Item(TrayItem::action(MENU_OPEN, OPEN_LABEL, true)),
+            TrayEntry::Item(TrayItem::action(
+                MENU_OPEN,
+                Text::TrayOpen.render(lang),
+                true,
+            )),
             TrayEntry::Separator,
         ];
         if map.sound_items().is_empty() {
-            entries.push(TrayEntry::Item(TrayItem::info(NO_SOUNDS_LABEL)));
+            entries.push(TrayEntry::Item(TrayItem::info(
+                Text::TrayNoSounds.render(lang),
+            )));
         }
         entries.extend(map.sound_items().iter().map(|item| {
             TrayEntry::Item(TrayItem::action(
                 &item.menu_id,
-                &item.label,
+                item.label.clone(),
                 item.unplayable.is_none(),
             ))
         }));
         entries.push(TrayEntry::Separator);
         for (id, text) in [
-            (MENU_STOP_ALL, "Stop all"),
-            (MENU_RELOAD, "Reload config"),
-            (MENU_OPEN_CONFIG, "Open config folder"),
+            (MENU_STOP_ALL, Text::TrayStopAll),
+            (MENU_RELOAD, Text::TrayReload),
+            (MENU_OPEN_CONFIG, Text::TrayOpenConfigFolder),
         ] {
-            entries.push(TrayEntry::Item(TrayItem::action(id, text, true)));
+            entries.push(TrayEntry::Item(TrayItem::action(
+                id,
+                text.render(lang),
+                true,
+            )));
         }
         entries.push(TrayEntry::Separator);
-        entries.push(TrayEntry::Item(TrayItem::action(MENU_QUIT, "Quit", true)));
+        entries.push(TrayEntry::Item(TrayItem::action(
+            MENU_QUIT,
+            Text::TrayQuit.render(lang),
+            true,
+        )));
         TrayModel { entries }
     }
 
@@ -138,6 +150,61 @@ pub trait TrayHost {
     /// Makes the menu show `model`. A failure is logged; the previous menu
     /// stays.
     fn set_model(&mut self, model: &TrayModel);
+}
+
+/// The tray's mic status line in the shell's language, and the status log,
+/// which keeps today's English whatever the language.
+///
+/// Whether a status is logged is decided from its English line alone: a
+/// status whose English line did not change (a capture that went from
+/// starting to running) logs nothing, in either language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicStatusLine {
+    lang: Lang,
+    /// The line in English, which the log writes and the decision compares.
+    english: String,
+    /// The line in `lang`, which the tray shows.
+    label: String,
+}
+
+impl MicStatusLine {
+    /// The line for the status at startup; nothing is logged.
+    pub fn new(status: &MicStatus, not_found: Text, lang: Lang) -> MicStatusLine {
+        let text = actions::mic_status_label(status, not_found);
+        MicStatusLine {
+            lang,
+            english: text.render(Lang::En),
+            label: text.render(lang),
+        }
+    }
+
+    /// The line the tray shows, in the shell's language.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Takes the current `status`. When its English line changed, logs it
+    /// at info (and `hint`, how to use the device, in English, for an
+    /// active mic sink). Updates the tray's line, also when only its
+    /// rendering in the shell's language changed (a device really named
+    /// `<unknown device>` after an unnamed one), and returns whether either
+    /// line changed.
+    pub fn update(&mut self, status: &MicStatus, not_found: Text, hint: &Text) -> bool {
+        let text = actions::mic_status_label(status, not_found);
+        let english = text.render(Lang::En);
+        let label = text.render(self.lang);
+        let english_changed = english != self.english;
+        if english_changed {
+            tracing::info!("{english}");
+            if matches!(status, MicStatus::Active { .. }) {
+                tracing::info!("{}", hint.render(Lang::En));
+            }
+            self.english = english;
+        }
+        let label_changed = label != self.label;
+        self.label = label;
+        english_changed || label_changed
+    }
 }
 
 /// The tray's mic status: the virtual mic's wait state while the mic path
@@ -173,15 +240,12 @@ pub enum IndicatorState {
 }
 
 /// The main window's compact mic state: a state for its color and a short
-/// text.
+/// text, rendered in the window's language.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Indicator {
     pub state: IndicatorState,
-    pub text: String,
+    pub text: Text,
 }
-
-/// What a running mic sink without the microphone still does.
-const SOUNDS_STILL_REACH: &str = "sounds still reach the call";
 
 /// The mic indicator for the committed `[mic] enabled` and the live
 /// `status` (from [`tray_mic_status`]). Pure.
@@ -195,37 +259,22 @@ const SOUNDS_STILL_REACH: &str = "sounds still reach the call";
 ///   failed (the log says why).
 pub fn mic_indicator(enabled: bool, status: &MicStatus) -> Indicator {
     let (state, text) = if !enabled {
-        (IndicatorState::Off, "Mic off".to_string())
+        (IndicatorState::Off, Text::IndicatorOff)
     } else {
         match status {
-            MicStatus::Off => (
-                IndicatorState::Problem,
-                "Mic not running, see log".to_string(),
-            ),
-            MicStatus::Starting => (IndicatorState::Starting, "Mic starting…".to_string()),
-            MicStatus::NotFound(_) => (
-                IndicatorState::Problem,
-                "Virtual mic device not found".to_string(),
-            ),
-            MicStatus::Failed(_) => (
-                IndicatorState::Problem,
-                "Virtual mic error, see log".to_string(),
-            ),
+            MicStatus::Off => (IndicatorState::Problem, Text::IndicatorNotRunning),
+            MicStatus::Starting => (IndicatorState::Starting, Text::IndicatorStarting),
+            MicStatus::NotFound(_) => (IndicatorState::Problem, Text::IndicatorNotFound),
+            MicStatus::Failed(_) => (IndicatorState::Problem, Text::IndicatorError),
             MicStatus::Active { capture, .. } => match capture {
-                CaptureStatus::Running(_) => (IndicatorState::On, "Mic on".to_string()),
+                CaptureStatus::Running(_) => (IndicatorState::On, Text::IndicatorOn),
                 CaptureStatus::Starting => {
-                    (IndicatorState::Starting, "Microphone starting…".to_string())
+                    (IndicatorState::Starting, Text::IndicatorCaptureStarting)
                 }
-                CaptureStatus::Disabled => (
-                    IndicatorState::Problem,
-                    format!("Microphone access denied; {SOUNDS_STILL_REACH}"),
-                ),
+                CaptureStatus::Disabled => (IndicatorState::Problem, Text::IndicatorDenied),
                 CaptureStatus::Unavailable { kind, .. } => (
                     IndicatorState::Problem,
-                    format!(
-                        "Microphone unavailable ({}); {SOUNDS_STILL_REACH}",
-                        actions::capture_unavailable_reason(*kind)
-                    ),
+                    Text::IndicatorUnavailable { kind: *kind },
                 ),
             },
         }
@@ -237,7 +286,7 @@ pub fn mic_indicator(enabled: bool, status: &MicStatus) -> Indicator {
 mod tests {
     use std::path::Path;
 
-    use babound_engine::BuildErrorKind;
+    use babound_engine::{BuildErrorKind, DeviceName};
 
     use super::*;
     use crate::actions::{Action, Soundboard};
@@ -275,7 +324,7 @@ mod tests {
              [mic]\nenabled = true\n",
         );
         let map = board.map();
-        let model = TrayModel::new(map, "Virtual mic: starting", false, ALLOWED);
+        let model = TrayModel::new(map, "Virtual mic: starting", false, ALLOWED, Lang::En);
         let rows = rows(&model);
 
         assert_eq!(
@@ -284,7 +333,7 @@ mod tests {
                 (None, "Virtual mic: starting", false),
                 (Some(MENU_TOGGLE_MIC), "Mic to call: on", true),
                 (None, "---", false),
-                (Some(MENU_OPEN), OPEN_LABEL, true),
+                (Some(MENU_OPEN), "Open Sound-Babound", true),
                 (None, "---", false),
             ]
         );
@@ -323,8 +372,8 @@ mod tests {
     #[test]
     fn a_broken_config_disables_only_the_mic_toggle() {
         let board = board("");
-        let ok = TrayModel::new(board.map(), "Virtual mic: off", false, ALLOWED);
-        let broken = TrayModel::new(board.map(), "Virtual mic: off", true, ALLOWED);
+        let ok = TrayModel::new(board.map(), "Virtual mic: off", false, ALLOWED, Lang::En);
+        let broken = TrayModel::new(board.map(), "Virtual mic: off", true, ALLOWED, Lang::En);
         let toggle = |model: &TrayModel| item(&model.entries[1]).clone();
         assert_eq!(toggle(&ok).text, "Mic to call: off");
         assert!(toggle(&ok).enabled);
@@ -343,22 +392,22 @@ mod tests {
         let config = config::parse("").unwrap();
         let (resolved, _) = crate::hotkeys::resolve(&config, Path::new("/cfg"));
         let map = ActionMap::new(&resolved, Vec::new());
-        let model = TrayModel::new(&map, "Virtual mic: off", false, ALLOWED);
-        assert_eq!(rows(&model)[5], (None, NO_SOUNDS_LABEL, false));
+        let model = TrayModel::new(&map, "Virtual mic: off", false, ALLOWED, Lang::En);
+        assert_eq!(rows(&model)[5], (None, "No sounds configured", false));
     }
 
     #[test]
     fn the_shape_ignores_texts_and_states_but_not_ids() {
         let off = board("");
-        let base = TrayModel::new(off.map(), "Virtual mic: off", false, ALLOWED);
+        let base = TrayModel::new(off.map(), "Virtual mic: off", false, ALLOWED, Lang::En);
         // A new status text and a toggled mic keep the shape.
         let on = board_with_mic_on();
-        let changed = TrayModel::new(on.map(), "Virtual mic: starting", true, ALLOWED);
+        let changed = TrayModel::new(on.map(), "Virtual mic: starting", true, ALLOWED, Lang::En);
         assert_ne!(base, changed);
         assert!(base.same_shape(&changed));
         // Another sound list does not.
         let more = board("[[sound]]\nname = \"Chime\"\npath = \"builtin:demo\"\n");
-        let longer = TrayModel::new(more.map(), "Virtual mic: off", false, ALLOWED);
+        let longer = TrayModel::new(more.map(), "Virtual mic: off", false, ALLOWED, Lang::En);
         assert!(!base.same_shape(&longer));
         // Nor does the same length with other ids, or a separator in place
         // of an item.
@@ -387,7 +436,8 @@ mod tests {
             for presence in [Presence::Present, Presence::Absent, Presence::Unknown] {
                 for broken in [false, true] {
                     let rule = mic_toggle(enabled, presence);
-                    let model = TrayModel::new(board.map(), "Virtual mic: off", broken, rule);
+                    let model =
+                        TrayModel::new(board.map(), "Virtual mic: off", broken, rule, Lang::En);
                     let item = toggle(&model);
                     let refused = !enabled && presence == Presence::Absent;
                     let text = match (refused, enabled) {
@@ -400,7 +450,8 @@ mod tests {
                     assert_eq!(item.id.as_deref(), Some(MENU_TOGGLE_MIC), "{case}");
                     assert_eq!(item.enabled, !broken && !refused, "{case}");
                     // The shape stays, so the host updates the item in place.
-                    let base = TrayModel::new(board.map(), "Virtual mic: off", false, ALLOWED);
+                    let base =
+                        TrayModel::new(board.map(), "Virtual mic: off", false, ALLOWED, Lang::En);
                     assert!(base.same_shape(&model), "{case}");
                 }
             }
@@ -437,7 +488,7 @@ mod tests {
 
     fn active(capture: CaptureStatus) -> MicStatus {
         MicStatus::Active {
-            device: "BlackHole 2ch".to_string(),
+            device: "BlackHole 2ch".into(),
             capture,
         }
     }
@@ -456,11 +507,12 @@ mod tests {
             MicStatus::Starting,
             MicStatus::NotFound("BlackHole".to_string()),
             MicStatus::Failed("boom".to_string()),
-            active(CaptureStatus::Running("Built-in".to_string())),
+            active(CaptureStatus::Running("Built-in".into())),
         ] {
             let indicator = mic_indicator(false, &status);
             assert_eq!(indicator.state, IndicatorState::Off, "{status:?}");
-            assert_eq!(indicator.text, "Mic off");
+            assert_eq!(indicator.text.render(Lang::En), "Mic off");
+            assert_eq!(indicator.text.render(Lang::Ru), "Микрофон выкл.");
         }
     }
 
@@ -483,7 +535,7 @@ mod tests {
         );
         // On: the mic sink and the capture run.
         assert_eq!(
-            state(active(CaptureStatus::Running("Built-in".to_string()))),
+            state(active(CaptureStatus::Running("Built-in".into()))),
             IndicatorState::On
         );
         // Problem: the mic sink missing (also a failed device create) or
@@ -509,9 +561,9 @@ mod tests {
 
     #[test]
     fn the_indicator_texts_say_what_is_wrong() {
-        let text = |status: MicStatus| mic_indicator(true, &status).text;
+        let text = |status: MicStatus| mic_indicator(true, &status).text.render(Lang::En);
         assert_eq!(
-            text(active(CaptureStatus::Running("Built-in".to_string()))),
+            text(active(CaptureStatus::Running("Built-in".into()))),
             "Mic on"
         );
         assert_eq!(text(MicStatus::Starting), "Mic starting…");
@@ -532,7 +584,9 @@ mod tests {
 
     #[test]
     fn a_running_sink_without_the_microphone_says_sounds_still_reach_the_call() {
-        let denied = mic_indicator(true, &active(CaptureStatus::Disabled)).text;
+        let denied = mic_indicator(true, &active(CaptureStatus::Disabled))
+            .text
+            .render(Lang::En);
         assert_eq!(
             denied,
             "Microphone access denied; sounds still reach the call"
@@ -546,11 +600,385 @@ mod tests {
             (BuildErrorKind::DeviceNotFound, "input device not found"),
             (BuildErrorKind::Backend, "error, see log"),
         ] {
-            let text = mic_indicator(true, &active(unavailable(kind))).text;
+            let text = mic_indicator(true, &active(unavailable(kind)))
+                .text
+                .render(Lang::En);
             assert_eq!(
                 text,
                 format!("Microphone unavailable ({reason}); sounds still reach the call")
             );
         }
+    }
+
+    #[test]
+    fn the_rows_read_as_today() {
+        let board = board(
+            "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n\
+             [mic]\nenabled = true\n",
+        );
+        let model = TrayModel::new(
+            board.map(),
+            "Virtual mic: starting",
+            false,
+            ALLOWED,
+            Lang::En,
+        );
+        let texts: Vec<(&str, bool)> = rows(&model)
+            .into_iter()
+            .map(|(_, text, enabled)| (text, enabled))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("Virtual mic: starting", false),
+                ("Mic to call: on", true),
+                ("---", false),
+                ("Open Sound-Babound", true),
+                ("---", false),
+                ("Rimshot", true),
+                ("Air horn", true),
+                ("Drum roll", true),
+                ("Crickets", true),
+                ("Applause", true),
+                ("Sad trombone", true),
+                ("Bell", true),
+                ("Buzzer", true),
+                ("Ding", true),
+                ("Boing", true),
+                ("Laugh", true),
+                ("Slide whistle", true),
+                ("Gone", false),
+                ("---", false),
+                ("Stop all", true),
+                ("Reload config", true),
+                ("Open config folder", true),
+                ("---", false),
+                ("Quit", true),
+            ]
+        );
+        assert_eq!(Text::TrayOpen.render(Lang::En), "Open Sound-Babound");
+        assert_eq!(Text::TrayNoSounds.render(Lang::En), "No sounds configured");
+        assert_eq!(
+            Text::MicToggleRefused.render(Lang::En),
+            "Mic to call: off (no virtual device)"
+        );
+    }
+
+    #[test]
+    fn every_indicator_text_reads_as_today() {
+        let cases = [
+            (false, MicStatus::Off, "Mic off"),
+            (true, MicStatus::Off, "Mic not running, see log"),
+            (true, MicStatus::Starting, "Mic starting…"),
+            (
+                true,
+                MicStatus::NotFound("BlackHole".to_string()),
+                "Virtual mic device not found",
+            ),
+            (
+                true,
+                MicStatus::Failed("boom".to_string()),
+                "Virtual mic error, see log",
+            ),
+            (
+                true,
+                active(CaptureStatus::Running("Built-in".into())),
+                "Mic on",
+            ),
+            (
+                true,
+                active(CaptureStatus::Starting),
+                "Microphone starting…",
+            ),
+            (
+                true,
+                active(CaptureStatus::Disabled),
+                "Microphone access denied; sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::FeedbackExcluded)),
+                "Microphone unavailable (default input is the virtual mic device); \
+                 sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::NoDevice)),
+                "Microphone unavailable (no input device); sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::DeviceNotFound)),
+                "Microphone unavailable (input device not found); sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::UnsupportedFormat)),
+                "Microphone unavailable (error, see log); sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::Backend)),
+                "Microphone unavailable (error, see log); sounds still reach the call",
+            ),
+        ];
+        for (enabled, status, text) in cases {
+            assert_eq!(
+                mic_indicator(enabled, &status).text.render(Lang::En),
+                text,
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rows_read_in_russian() {
+        let board = board(
+            "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n\
+             [mic]\nenabled = true\n",
+        );
+        let model = TrayModel::new(
+            board.map(),
+            "Виртуальный микрофон: запуск",
+            false,
+            ALLOWED,
+            Lang::Ru,
+        );
+        let texts: Vec<(&str, bool)> = rows(&model)
+            .into_iter()
+            .map(|(_, text, enabled)| (text, enabled))
+            .collect();
+        // Sound names are shown as they are.
+        assert_eq!(
+            texts,
+            [
+                ("Виртуальный микрофон: запуск", false),
+                ("Микрофон в звонок: вкл.", true),
+                ("---", false),
+                ("Открыть Sound-Babound", true),
+                ("---", false),
+                ("Rimshot", true),
+                ("Air horn", true),
+                ("Drum roll", true),
+                ("Crickets", true),
+                ("Applause", true),
+                ("Sad trombone", true),
+                ("Bell", true),
+                ("Buzzer", true),
+                ("Ding", true),
+                ("Boing", true),
+                ("Laugh", true),
+                ("Slide whistle", true),
+                ("Gone", false),
+                ("---", false),
+                ("Остановить все", true),
+                ("Перезагрузить конфигурацию", true),
+                ("Открыть папку конфигурации", true),
+                ("---", false),
+                ("Выход", true),
+            ]
+        );
+        // The same shape as in English, so ids and order do not depend on
+        // the language.
+        let english = TrayModel::new(
+            board.map(),
+            "Virtual mic: starting",
+            false,
+            ALLOWED,
+            Lang::En,
+        );
+        assert!(english.same_shape(&model));
+        // The placeholder and the refused toggle.
+        let config = config::parse("").unwrap();
+        let (resolved, _) = crate::hotkeys::resolve(&config, Path::new("/cfg"));
+        let empty = ActionMap::new(&resolved, Vec::new());
+        let refused = mic_toggle(false, Presence::Absent);
+        let model = TrayModel::new(&empty, "", false, refused, Lang::Ru);
+        assert_eq!(
+            rows(&model)[1],
+            (
+                Some(MENU_TOGGLE_MIC),
+                "Микрофон в звонок: выкл. (нет виртуального устройства)",
+                false
+            )
+        );
+        assert_eq!(rows(&model)[5], (None, "Звуки не настроены", false));
+        let off = TrayModel::new(&empty, "", false, ALLOWED, Lang::Ru);
+        assert_eq!(rows(&off)[1].1, "Микрофон в звонок: выкл.");
+    }
+
+    #[test]
+    fn every_indicator_text_reads_in_russian() {
+        let cases = [
+            (false, MicStatus::Off, "Микрофон выкл."),
+            (true, MicStatus::Off, "Микрофон не работает, см. журнал"),
+            (true, MicStatus::Starting, "Микрофон запускается…"),
+            (
+                true,
+                MicStatus::NotFound("BlackHole".to_string()),
+                "Виртуальный микрофон не найден",
+            ),
+            (
+                true,
+                MicStatus::Failed("boom".to_string()),
+                "Ошибка виртуального микрофона, см. журнал",
+            ),
+            (
+                true,
+                active(CaptureStatus::Running("Built-in".into())),
+                "Микрофон вкл.",
+            ),
+            (
+                true,
+                active(CaptureStatus::Starting),
+                "Захват микрофона запускается…",
+            ),
+            (
+                true,
+                active(CaptureStatus::Disabled),
+                "Доступ к микрофону запрещён; звуки всё равно попадают в звонок",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::FeedbackExcluded)),
+                "Микрофон недоступен (вход по умолчанию — виртуальный микрофон); \
+                 звуки всё равно попадают в звонок",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::NoDevice)),
+                "Микрофон недоступен (нет устройства ввода); звуки всё равно попадают в звонок",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::DeviceNotFound)),
+                "Микрофон недоступен (устройство ввода не найдено); \
+                 звуки всё равно попадают в звонок",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::UnsupportedFormat)),
+                "Микрофон недоступен (ошибка, см. журнал); звуки всё равно попадают в звонок",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::Backend)),
+                "Микрофон недоступен (ошибка, см. журнал); звуки всё равно попадают в звонок",
+            ),
+        ];
+        for (enabled, status, text) in cases {
+            assert_eq!(
+                mic_indicator(enabled, &status).text.render(Lang::Ru),
+                text,
+                "{status:?}"
+            );
+        }
+    }
+
+    const HINT: &str = "choose \"Sound-Babound Mic\" as the microphone in the call app";
+    const HINT_TEXT: Text = Text::MicHintLinux;
+
+    #[test]
+    fn the_status_log_keeps_english_in_every_language() {
+        for lang in Lang::ALL {
+            let mut line = MicStatusLine::new(&MicStatus::Off, Text::MicNotFoundMacos, lang);
+            // Startup logs nothing.
+            assert_eq!(line.label(), Text::MicStatusOff.render(lang), "{lang:?}");
+            let steps = [
+                (MicStatus::Starting, true),
+                (active(CaptureStatus::Starting), true),
+                // The capture starts running: the line stays the same, so
+                // nothing is logged, in either language.
+                (active(CaptureStatus::Running("Built-in".into())), false),
+                (active(CaptureStatus::Disabled), true),
+                (MicStatus::NotFound("Sound-Babound Mic".to_string()), true),
+                (MicStatus::NotFound("Other".to_string()), false),
+                (MicStatus::Off, true),
+            ];
+            let mut changes = Vec::new();
+            let logs = crate::test_support::capture_logs(|| {
+                for (status, _) in &steps {
+                    changes.push(line.update(status, Text::MicNotFoundMacos, &HINT_TEXT));
+                }
+            });
+            assert_eq!(
+                changes,
+                steps
+                    .iter()
+                    .map(|(_, changed)| *changed)
+                    .collect::<Vec<_>>(),
+                "{lang:?}"
+            );
+            assert_eq!(
+                logs,
+                [
+                    "INFO Virtual mic: starting",
+                    "INFO Virtual mic: BlackHole 2ch (active)",
+                    &format!("INFO {HINT}"),
+                    "INFO Virtual mic: BlackHole 2ch (active, microphone access denied)",
+                    &format!("INFO {HINT}"),
+                    "INFO Virtual mic: not found, install the Sound-Babound Mic driver",
+                    "INFO Virtual mic: off",
+                ],
+                "{lang:?}"
+            );
+            assert_eq!(line.label(), Text::MicStatusOff.render(lang), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn the_status_line_shows_the_tray_label_in_the_shells_language() {
+        let mut line = MicStatusLine::new(&MicStatus::Off, Text::MicNotFoundLinux, Lang::Ru);
+        assert_eq!(line.label(), "Виртуальный микрофон: выключен");
+        let logs = crate::test_support::capture_logs(|| {
+            assert!(line.update(
+                &MicStatus::NotFound("sound_babound_sink".to_string()),
+                Text::MicNotFoundLinux,
+                &HINT_TEXT,
+            ));
+        });
+        assert_eq!(logs, ["INFO Virtual mic: could not create it, see log"]);
+        assert_eq!(
+            line.label(),
+            "Виртуальный микрофон: не удалось создать, см. журнал"
+        );
+        let english = MicStatusLine::new(
+            &active(CaptureStatus::Disabled),
+            Text::MicNotFoundLinux,
+            Lang::En,
+        );
+        assert_eq!(
+            english.label(),
+            "Virtual mic: BlackHole 2ch (active, microphone access denied)"
+        );
+    }
+
+    #[test]
+    fn a_change_only_the_shells_language_shows_updates_the_label_without_a_log() {
+        let unknown = MicStatus::Active {
+            device: DeviceName::Unknown,
+            capture: CaptureStatus::Running(DeviceName::Named("Built-in".into())),
+        };
+        let named = MicStatus::Active {
+            device: DeviceName::Named("<unknown device>".into()),
+            capture: CaptureStatus::Running(DeviceName::Named("Built-in".into())),
+        };
+        let mut line = MicStatusLine::new(&unknown, Text::MicNotFoundMacos, Lang::Ru);
+        let before = line.label().to_owned();
+        let logs = crate::test_support::capture_logs(|| {
+            assert!(line.update(&named, Text::MicNotFoundMacos, &HINT_TEXT));
+        });
+        // The English line is the same, so nothing is logged.
+        assert!(logs.is_empty(), "{logs:?}");
+        assert_ne!(line.label(), before);
+        assert_eq!(
+            line.label(),
+            Text::MicStatusActive {
+                device: DeviceName::Named("<unknown device>".into())
+            }
+            .render(Lang::Ru)
+        );
+        // The same status again changes nothing.
+        assert!(!line.update(&named, Text::MicNotFoundMacos, &HINT_TEXT));
     }
 }

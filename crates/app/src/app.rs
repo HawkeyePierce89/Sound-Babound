@@ -33,19 +33,21 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{UserAttentionType, Window, WindowAttributes, WindowId};
 
-use crate::actions::{self, Action, AudioControl, MENU_OPEN};
-use crate::config_edit::ConfigEdit;
+use crate::actions::{Action, AudioControl, MENU_OPEN};
+use crate::config_edit::{ConfigEdit, EditFailure};
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
 use crate::install::ElevationOwner;
-use crate::install::driver::DriverPayload;
+use crate::install::driver::{DriverBackend, DriverPayload};
 use crate::install::driver_flow::{DriverEvent, DriverFlow, DriverStep};
 use crate::install::driver_runner;
+use crate::install::fail::FailReason;
 use crate::install::flow::{Effect, InstallFlow, InstallView};
 use crate::install::manifest::verify_tree;
 use crate::install::note::NoteStore;
 use crate::install::runner::{self, InstallEvent, Step};
 use crate::instance::{self, Election, Instance};
+use crate::lang::Lang;
 use crate::lifecycle::{
     CloseDecision, HideOps, HideSteps, OpenPlatform, Shutdown, ShutdownSteps, WindowOp,
     WindowState, close_decision, open_ops,
@@ -56,7 +58,8 @@ use crate::presence::{
     MicToggle, Presence, PresenceRequest, PresenceResult, PresenceTracker, PresenceWorker,
     mic_toggle, refuse_edit,
 };
-use crate::tray::{TrayHost, TrayModel, tray_mic_status};
+use crate::text::Text;
+use crate::tray::{MicStatusLine, TrayHost, TrayModel, tray_mic_status};
 use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
 use crate::window::audition::{Auditions, ExitReport, ProcessAudition};
 use crate::window::device_block::PostInstallNote;
@@ -64,7 +67,7 @@ use crate::window::layout::{DEFAULT_SIZE, MIN_SIZE};
 use crate::window::model::Snapshot;
 use crate::window::painter::WindowPainter;
 use crate::window::view::{
-    self, PickerResult, TITLE, ViewPlatform, WindowHost, WindowView, setup_context,
+    self, PickerResult, ViewPlatform, WindowHost, WindowView, setup_context,
 };
 use crate::{icon, install, paths, platform};
 
@@ -130,6 +133,8 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
     };
+    // The UI language, chosen once from the system's first preferred one.
+    let lang = platform::system_language();
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     platform::prepare_event_loop(&mut builder);
@@ -239,15 +244,20 @@ pub fn run() -> Result<()> {
         elevation_owner: ElevationOwner::new(),
         driver_payload,
         tray: None,
-        mic_label: String::new(),
+        lang,
+        mic_line: MicStatusLine::new(&MicStatus::Off, platform::virtual_mic_not_found(), lang),
         last_mic_status: MicStatus::Off,
         tray_dirty: false,
         view_stale: false,
     };
     shell.sync_committed_mic();
     shell.last_mic_status = shell.mic_status();
-    shell.mic_label = shell.current_mic_label();
-    let view_platform = ViewPlatform::current(shell.driver_payload.is_some());
+    shell.mic_line = MicStatusLine::new(
+        &shell.last_mic_status,
+        platform::virtual_mic_not_found(),
+        lang,
+    );
+    let view_platform = ViewPlatform::current(shell.driver_payload.is_some(), lang);
     let view = WindowView::new(&shell.host(None), auditions, view_platform);
     let mut app = App {
         shell,
@@ -317,7 +327,7 @@ enum InstallKind {
     Driver,
 }
 
-fn install_kind(setup: DeviceSetup) -> InstallKind {
+fn install_kind(setup: &DeviceSetup) -> InstallKind {
     match setup {
         DeviceSetup::Driver { .. } => InstallKind::Driver,
         DeviceSetup::VbCable | DeviceSetup::Hint(_) => InstallKind::VbCable,
@@ -336,8 +346,49 @@ trait EffectSteps {
 
 /// The steps a driver runner that could not start sends for it, `reason`
 /// being why: its result, then its end, so the flow offers the button again.
-fn unstarted_runner(reason: String) -> [DriverStep; 2] {
+fn unstarted_runner(reason: FailReason) -> [DriverStep; 2] {
     [DriverStep::Failed(reason), DriverStep::Finished]
+}
+
+/// Logs a driver install step, in English whatever the UI language: a
+/// failure at error, an unknown result at warn, the rest at info (`?step`,
+/// so a stopped transaction reads `NotCommitted("copy")`).
+fn log_driver_step(event: &DriverEvent) {
+    match &event.step {
+        DriverStep::Failed(reason) => {
+            tracing::error!("the Sound-Babound Mic driver install failed: {reason}")
+        }
+        DriverStep::Unknown(cause) => {
+            tracing::warn!("the Sound-Babound Mic driver install's result is unknown: {cause}")
+        }
+        step => tracing::info!(
+            attempt = event.attempt,
+            ?step,
+            "Sound-Babound Mic driver install"
+        ),
+    }
+}
+
+/// Logs a VB-CABLE install step, in English whatever the UI language: a
+/// failure at error, the setup's exit at info, the rest at debug.
+fn log_install_step(event: &InstallEvent) {
+    match &event.step {
+        Step::Failed(reason) => tracing::error!("the VB-CABLE install failed: {reason}"),
+        Step::Exited(code) => tracing::info!(code, "the VB-CABLE setup exited"),
+        step => tracing::debug!(attempt = event.attempt, ?step, "VB-CABLE install"),
+    }
+}
+
+/// Why the driver install could not start its runner, if it could not:
+/// no backend, no payload, or no thread.
+fn start_driver_runner(
+    backend: Option<Box<dyn DriverBackend>>,
+    payload: Option<DriverPayload>,
+    run: impl FnOnce(Box<dyn DriverBackend>, DriverPayload) -> std::io::Result<()>,
+) -> Result<(), FailReason> {
+    let backend = backend.ok_or(FailReason::DriverUnavailable)?;
+    let payload = payload.ok_or(FailReason::NoPayload)?;
+    run(backend, payload).map_err(|err| FailReason::NoThread(err.to_string()))
 }
 
 /// Carries out the effects of the flow of `kind`, in order. `Run` is not
@@ -410,7 +461,7 @@ fn repaint_deadline(current: Option<Instant>, delay: Duration, now: Instant) -> 
 
 /// The loop event of a menu click. Pure. "Open Sound-Babound" is the show
 /// request [`UserEvent::Open`]; every other item goes to the board's
-/// [`ActionMap`](actions::ActionMap).
+/// [`ActionMap`](crate::actions::ActionMap).
 fn menu_event(id: MenuId) -> UserEvent {
     if id.as_ref() == MENU_OPEN {
         UserEvent::Open
@@ -462,9 +513,9 @@ fn request_attention_if_unfocused(window: &Window) {
 
 /// The window's attributes: the title, the default and minimum sizes and
 /// the icon, plus the activation token on Linux.
-fn window_attributes(token: Option<&str>) -> WindowAttributes {
+fn window_attributes(token: Option<&str>, lang: Lang) -> WindowAttributes {
     let mut attributes = Window::default_attributes()
-        .with_title(TITLE)
+        .with_title(Text::WindowTitle.render(lang))
         .with_inner_size(LogicalSize::new(DEFAULT_SIZE.width, DEFAULT_SIZE.height))
         .with_min_inner_size(LogicalSize::new(MIN_SIZE.width, MIN_SIZE.height));
     match icon::window_icon() {
@@ -508,8 +559,11 @@ struct Shell {
     /// The tray icon; `None` before `resumed`, after quit, or when it could
     /// not be created.
     tray: Option<Box<dyn TrayHost>>,
-    /// The text the mic status line shows.
-    mic_label: String,
+    /// The UI language, chosen at startup.
+    lang: Lang,
+    /// The mic status line the tray shows (in `lang`) and the status log
+    /// (in English).
+    mic_line: MicStatusLine,
     /// The mic status last read, which the window's indicator shows. It
     /// tells apart states the status line does not (a capture starting or
     /// running), so a change of it repaints the window.
@@ -550,7 +604,7 @@ impl Shell {
             return;
         }
         if let Err(err) = self.controller.toggle_mic() {
-            tracing::error!("{err:#}; the mic setting is unchanged");
+            log_toggle_failure(&err);
         }
         self.sync_committed_mic();
         self.refresh_mic_status();
@@ -589,7 +643,7 @@ impl Shell {
 
     /// The install the window shows: the platform's.
     fn install_view(&self) -> InstallView {
-        match install_kind(self.setup) {
+        match install_kind(&self.setup) {
             InstallKind::VbCable => self.install.view(),
             InstallKind::Driver => self.driver.view(),
         }
@@ -597,7 +651,7 @@ impl Shell {
 
     /// The install button: a new attempt of the platform's install.
     fn start_install(&mut self) {
-        match install_kind(self.setup) {
+        match install_kind(&self.setup) {
             InstallKind::VbCable => self.start_vbcable_install(),
             InstallKind::Driver => self.start_driver_install(),
         }
@@ -620,20 +674,17 @@ impl Shell {
         };
         tracing::info!(attempt, "installing the Sound-Babound Mic driver");
         let proxy = self.proxy.clone();
-        let started = (|| -> Result<()> {
-            let backend = platform::driver_backend()
-                .context("the driver install is not available on this system")?;
-            let payload = self
-                .driver_payload
-                .clone()
-                .context("this app carries no installable driver")?;
-            driver_runner::run_attempt(backend, payload, verify_tree, attempt, move |event| {
-                let _ = proxy.send_event(UserEvent::DriverInstall(event));
-            })
-            .context("cannot start the install thread")
-        })();
-        if let Err(err) = started {
-            for step in unstarted_runner(format!("{err:#}")) {
+        let started = start_driver_runner(
+            platform::driver_backend(self.lang),
+            self.driver_payload.clone(),
+            |backend, payload| {
+                driver_runner::run_attempt(backend, payload, verify_tree, attempt, move |event| {
+                    let _ = proxy.send_event(UserEvent::DriverInstall(event));
+                })
+            },
+        );
+        if let Err(reason) = started {
+            for step in unstarted_runner(reason) {
                 self.on_driver_install(DriverEvent { attempt, step });
             }
         }
@@ -642,19 +693,7 @@ impl Shell {
 
     /// A step of a driver install attempt.
     fn on_driver_install(&mut self, event: DriverEvent) {
-        match &event.step {
-            DriverStep::Failed(reason) => {
-                tracing::error!("the Sound-Babound Mic driver install failed: {reason}")
-            }
-            DriverStep::Unknown(diagnostic) => tracing::warn!(
-                "the Sound-Babound Mic driver install's result is unknown: {diagnostic}"
-            ),
-            step => tracing::info!(
-                attempt = event.attempt,
-                ?step,
-                "Sound-Babound Mic driver install"
-            ),
-        }
+        log_driver_step(&event);
         let effects = self.driver.event(event, Instant::now());
         self.install_effects(InstallKind::Driver, effects);
     }
@@ -669,21 +708,21 @@ impl Shell {
         };
         tracing::info!(attempt, "installing VB-CABLE");
         let proxy = self.proxy.clone();
-        let started = (|| -> Result<()> {
-            let os = platform::installer_os()
-                .context("the one-click install is not available on this system")?;
-            let pack = install::embedded_pack().context("this build has no VB-CABLE pack")?;
-            let pin = install::release_pin()?;
+        let started = (|| -> Result<(), FailReason> {
+            let os = platform::installer_os().ok_or(FailReason::OneClickUnavailable)?;
+            let pack = install::embedded_pack().ok_or(FailReason::NoPack)?;
+            let pin =
+                install::release_pin().map_err(|err| FailReason::BadPin(format!("{err:#}")))?;
             let owner = self.elevation_owner.clone();
             runner::run_attempt(os, pack, pin, owner, attempt, move |event| {
                 let _ = proxy.send_event(UserEvent::Install(event));
             })
-            .context("cannot start the install thread")
+            .map_err(|err| FailReason::NoThread(err.to_string()))
         })();
-        if let Err(err) = started {
+        if let Err(reason) = started {
             self.on_install(InstallEvent {
                 attempt,
-                step: Step::Failed(format!("{err:#}")),
+                step: Step::Failed(reason),
             });
         }
         self.set_presence_pace();
@@ -691,11 +730,7 @@ impl Shell {
 
     /// A step of an install attempt.
     fn on_install(&mut self, event: InstallEvent) {
-        match &event.step {
-            Step::Failed(reason) => tracing::error!("the VB-CABLE install failed: {reason}"),
-            Step::Exited(code) => tracing::info!(code, "the VB-CABLE setup exited"),
-            step => tracing::debug!(attempt = event.attempt, ?step, "VB-CABLE install"),
-        }
+        log_install_step(&event);
         let effects = self.install.event(event, Instant::now());
         self.install_effects(InstallKind::VbCable, effects);
     }
@@ -719,9 +754,8 @@ impl Shell {
         };
         match &result {
             Ok(()) => tracing::info!("{device} is installed; Mic to call is on"),
-            Err(err) => tracing::error!("{err:#}; Mic to call stays off"),
+            Err(err) => log_enable_failure(err),
         }
-        let result = result.map_err(|err| format!("{err:#}"));
         match kind {
             InstallKind::VbCable => self.install.enable_result(result),
             InstallKind::Driver => self.driver.enable_result(result),
@@ -753,14 +787,14 @@ impl Shell {
     /// The post-install note, while it shows: with the platform's install's
     /// failed auto-enable, and whether the mic is on with its capture denied.
     fn post_install_note(&self) -> Option<PostInstallNote> {
-        let enable_error = match install_kind(self.setup) {
+        let enable_error = match install_kind(&self.setup) {
             InstallKind::VbCable => self.install.enable_error(),
             InstallKind::Driver => self.driver.enable_error(),
         };
         self.note
             .shows(&self.controller.map().mic().target(), self.presence.state())
             .then(|| PostInstallNote {
-                enable_error: enable_error.map(str::to_owned),
+                enable_error: enable_error.cloned(),
                 capture_denied: self.controller.capture_denied(),
             })
     }
@@ -819,7 +853,7 @@ impl Shell {
 
     /// Re-reads the config and swaps hotkeys, menu and sounds. On any error
     /// the previous board stays in effect. Playing voices continue.
-    fn reload(&mut self) -> Result<Invalidated> {
+    fn reload(&mut self) -> Result<Invalidated, EditFailure> {
         let result = self.controller.reload();
         match &result {
             Ok(Invalidated) => {
@@ -832,7 +866,7 @@ impl Shell {
                     "config reloaded"
                 );
             }
-            Err(err) => tracing::error!("{err:#}; keeping the previous config"),
+            Err(err) => log_reload_failure(err),
         }
         // Also after a failure: a file that no longer loads disables the
         // mic toggle.
@@ -846,9 +880,10 @@ impl Shell {
         let broken = matches!(self.controller.config_state(), ConfigState::Broken { .. });
         TrayModel::new(
             self.controller.map(),
-            &self.mic_label,
+            self.mic_line.label(),
             broken,
             self.mic_toggle(),
+            self.lang,
         )
     }
 
@@ -881,30 +916,22 @@ impl Shell {
         })
     }
 
-    /// The status line's text for the engine's current mic status.
-    fn current_mic_label(&self) -> String {
-        actions::mic_status_label(&self.mic_status(), platform::virtual_mic_not_found())
-    }
-
     /// Updates the status line and the rest of the tray; returns whether
     /// the status changed (also a change the status line does not show,
     /// such as a capture that went from starting to running, which the
-    /// window's indicator does). A changed status line is logged; one to an
-    /// active mic sink also logs how to use it.
+    /// window's indicator does). A changed status line is logged in
+    /// English ([`MicStatusLine::update`]); one to an active mic sink also
+    /// logs how to use it.
     fn refresh_mic_status(&mut self) -> bool {
         let status = self.mic_status();
-        let label = actions::mic_status_label(&status, platform::virtual_mic_not_found());
         let status_changed = status != self.last_mic_status;
+        let label_changed = self.mic_line.update(
+            &status,
+            platform::virtual_mic_not_found(),
+            &platform::virtual_mic_hint(),
+        );
         if status_changed {
-            self.last_mic_status = status.clone();
-        }
-        let label_changed = label != self.mic_label;
-        if label_changed {
-            tracing::info!("{label}");
-            if matches!(status, MicStatus::Active { .. }) {
-                tracing::info!("{}", platform::virtual_mic_hint());
-            }
-            self.mic_label = label;
+            self.last_mic_status = status;
         }
         self.refresh_tray();
         status_changed || label_changed
@@ -973,9 +1000,9 @@ impl WindowHost for Host<'_> {
 
     /// Refuses turning the mic on while the virtual device is absent (the
     /// view shows the error); everything else goes to the controller.
-    fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+    fn edit(&mut self, edit: ConfigEdit) -> Result<(), EditFailure> {
         if let Some(reason) = refuse_edit(&edit, self.shell.presence.state()) {
-            anyhow::bail!("{reason}");
+            return Err(reason.into());
         }
         let result = self.shell.controller.edit(edit);
         if result.is_ok() {
@@ -985,7 +1012,7 @@ impl WindowHost for Host<'_> {
         result
     }
 
-    fn reload(&mut self) -> Result<Invalidated> {
+    fn reload(&mut self) -> Result<Invalidated, EditFailure> {
         self.shell.reload()
     }
 
@@ -1018,7 +1045,7 @@ impl WindowHost for Host<'_> {
     /// Creates the picker's future here, on the loop thread, with the window
     /// as parent, and blocks on it on a helper thread.
     fn open_picker(&mut self, tag: u64) {
-        let mut dialog = view::audio_file_dialog();
+        let mut dialog = view::audio_file_dialog(self.shell.lang);
         if let Some(window) = self.window {
             dialog = dialog.set_parent(window);
         }
@@ -1187,7 +1214,11 @@ impl App {
     /// Creates the window, shown after its first frame. A failure is
     /// logged; the app keeps running from the tray.
     fn create_window(&mut self, event_loop: &ActiveEventLoop, token: Option<&str>) {
-        match WindowPainter::create(event_loop, window_attributes(token), &self.ctx) {
+        match WindowPainter::create(
+            event_loop,
+            window_attributes(token, self.shell.lang),
+            &self.ctx,
+        ) {
             Ok(painter) => {
                 painter.window().request_redraw();
                 self.shell
@@ -1592,6 +1623,22 @@ impl ShutdownSteps for AppShutdown<'_> {
     }
 }
 
+/// Logs a reload that failed (the previous board stays). Logs are English
+/// whatever the UI language: they use the error's `Display`.
+fn log_reload_failure(err: &EditFailure) {
+    tracing::error!("{err:#}; keeping the previous config");
+}
+
+/// Logs a tray mic toggle that failed to save.
+fn log_toggle_failure(err: &EditFailure) {
+    tracing::error!("{err:#}; the mic setting is unchanged");
+}
+
+/// Logs a failed turn-on of the mic after an install found its device.
+fn log_enable_failure(err: &EditFailure) {
+    tracing::error!("{err:#}; Mic to call stays off");
+}
+
 /// Opens the config folder in the system file manager.
 fn open_config_folder() {
     match paths::config_dir() {
@@ -1607,6 +1654,51 @@ fn open_config_folder() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::Text;
+
+    #[test]
+    fn failed_edits_and_reloads_log_the_same_english_in_both_languages() {
+        use crate::config::{ConfigLoadError, ConfigLoadKind, UpdateStep};
+        use crate::config_edit::EditError;
+        use crate::lang::Lang;
+
+        let path = PathBuf::from("/cfg/config.toml");
+        let load = EditFailure::Load(ConfigLoadError {
+            path: path.clone(),
+            kind: ConfigLoadKind::Parse("expected `=`".to_owned()),
+        });
+        let write = EditFailure::Update {
+            path: path.clone(),
+            step: UpdateStep::Write("disk full".to_owned()),
+        };
+        let edit = EditFailure::Edit {
+            path: path.clone(),
+            error: EditError::GainNotANumber(f32::NAN),
+        };
+        for lang in [Lang::En, Lang::Ru] {
+            let logs = crate::test_support::capture_logs(|| {
+                // The window shows each in its language; the logs never do.
+                for failure in [&load, &write, &edit] {
+                    assert!(!failure.text().render(lang).is_empty());
+                }
+                log_reload_failure(&load);
+                log_toggle_failure(&write);
+                log_enable_failure(&edit);
+            });
+            assert_eq!(
+                logs,
+                [
+                    "ERROR failed to parse config /cfg/config.toml: invalid config: \
+                     expected `=`; keeping the previous config",
+                    "ERROR failed to write config /cfg/config.toml: disk full; the mic \
+                     setting is unchanged",
+                    "ERROR failed to update config /cfg/config.toml: the gain NaN is not a \
+                     number; Mic to call stays off",
+                ],
+                "{lang:?}"
+            );
+        }
+    }
 
     #[test]
     fn mic_poll_waits_with_the_mic_off() {
@@ -1713,7 +1805,11 @@ mod tests {
             menu_event(MenuId::new(MENU_OPEN)),
             UserEvent::Open
         ));
-        for id in [actions::MENU_QUIT, actions::MENU_TOGGLE_MIC, "sound-3"] {
+        for id in [
+            crate::actions::MENU_QUIT,
+            crate::actions::MENU_TOGGLE_MIC,
+            "sound-3",
+        ] {
             match menu_event(MenuId::new(id)) {
                 UserEvent::Menu(menu) => assert_eq!(menu.as_ref(), id),
                 other => panic!("{id}: {other:?}"),
@@ -1800,11 +1896,16 @@ mod tests {
     #[test]
     fn the_platform_setup_picks_the_install() {
         assert_eq!(
-            install_kind(DeviceSetup::Driver { hint: "x" }),
+            install_kind(&DeviceSetup::Driver {
+                hint: Text::MicHintMacos
+            }),
             InstallKind::Driver
         );
-        assert_eq!(install_kind(DeviceSetup::VbCable), InstallKind::VbCable);
-        assert_eq!(install_kind(DeviceSetup::Hint("x")), InstallKind::VbCable);
+        assert_eq!(install_kind(&DeviceSetup::VbCable), InstallKind::VbCable);
+        assert_eq!(
+            install_kind(&DeviceSetup::Hint(Text::MicHintLinux)),
+            InstallKind::VbCable
+        );
     }
 
     /// Records the shell's effect steps in order.
@@ -1877,6 +1978,137 @@ mod tests {
         assert_eq!(steps.0, ["note", "fresh", "enable Driver"]);
     }
 
+    /// A failed step gives the block's line in the window's language and the
+    /// same English log line, whatever the language.
+    #[test]
+    fn a_failed_install_step_logs_english_and_shows_the_window_s_language() {
+        use crate::install::driver::{Excerpt, TxStep, UnknownCause};
+        use crate::install::flow::{InstallState, OfferNote};
+        use crate::test_support::capture_logs;
+        use crate::window::device_block;
+
+        let cases = [
+            (
+                DriverStep::NotCommitted(TxStep::Copy),
+                OfferNote::NotCommitted(TxStep::Copy),
+                "INFO Sound-Babound Mic driver install attempt=1 step=NotCommitted(\"copy\")",
+                "The installation stopped at the copy step. Nothing was changed: an installed \
+                 driver was left as it was.",
+                "Установка остановилась на шаге «копирование». Ничего не изменено: \
+                 установленный драйвер оставлен как был.",
+            ),
+            (
+                DriverStep::Failed(FailReason::CannotStart("no osascript".to_owned())),
+                OfferNote::Failed(FailReason::CannotStart("no osascript".to_owned())),
+                "ERROR the Sound-Babound Mic driver install failed: cannot start the installer: \
+                 no osascript",
+                "The installation failed: cannot start the installer: no osascript",
+                "Установка не удалась: не удалось запустить установщик: no osascript",
+            ),
+            (
+                DriverStep::Unknown(UnknownCause::Exited {
+                    code: 1,
+                    excerpt: Excerpt("execution error".to_owned()),
+                }),
+                OfferNote::Unknown(UnknownCause::Exited {
+                    code: 1,
+                    excerpt: Excerpt("execution error".to_owned()),
+                }),
+                "WARN the Sound-Babound Mic driver install's result is unknown: the installer \
+                 exited with code 1: execution error",
+                "The installer's result is unknown, so it is not known whether the driver files \
+                 were copied: the installer exited with code 1: execution error",
+                "Результат установщика неизвестен, поэтому неизвестно, были ли скопированы \
+                 файлы драйвера: установщик завершился с кодом 1: execution error",
+            ),
+        ];
+        for (step, note, log, english, russian) in cases {
+            // The log line takes no language: it is English whatever the
+            // window shows.
+            let event = DriverEvent {
+                attempt: 1,
+                step: step.clone(),
+            };
+            assert_eq!(capture_logs(|| log_driver_step(&event)), [log]);
+            let view = InstallView {
+                state: InstallState::Offer { note: note.clone() },
+                running: false,
+            };
+            for (lang, expected) in [(Lang::En, english), (Lang::Ru, russian)] {
+                let lines = device_block::install_lines(&view, lang);
+                assert_eq!(lines.lines.len(), 1, "{lang:?}");
+                assert_eq!(lines.lines[0].text, expected, "{lang:?}");
+            }
+        }
+        // The VB-CABLE step handler's log, in English.
+        let event = InstallEvent {
+            attempt: 2,
+            step: Step::Failed(FailReason::NoFolder("denied".to_owned())),
+        };
+        assert_eq!(
+            capture_logs(|| log_install_step(&event)),
+            ["ERROR the VB-CABLE install failed: no install folder: denied"]
+        );
+    }
+
+    #[test]
+    fn an_unstarted_driver_runner_names_why() {
+        let never = |_: Box<dyn DriverBackend>, _: DriverPayload| -> std::io::Result<()> {
+            panic!("nothing to run")
+        };
+        assert_eq!(
+            start_driver_runner(None, None, never),
+            Err(FailReason::DriverUnavailable)
+        );
+        assert_eq!(
+            FailReason::DriverUnavailable.to_string(),
+            "the driver install is not available on this system"
+        );
+
+        struct NoBackend;
+        impl DriverBackend for NoBackend {
+            fn run_elevated(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> std::io::Result<crate::install::driver::RawOutcome> {
+                Err(std::io::Error::other("not run"))
+            }
+            fn audio_server_pids(&self) -> std::io::Result<Vec<u32>> {
+                Ok(Vec::new())
+            }
+            fn process_gone(&self, _: u32) -> bool {
+                true
+            }
+        }
+        let payload = || DriverPayload {
+            source: PathBuf::from("/Sound-Babound.app/Contents/PlugIns/SoundBaboundMic.driver"),
+            manifest: "sound-babound-mic-manifest 1\n",
+        };
+        // A backend but no payload.
+        assert_eq!(
+            start_driver_runner(Some(Box::new(NoBackend)), None, never),
+            Err(FailReason::NoPayload)
+        );
+        // The runner's thread could not be spawned: its io error is the detail.
+        assert_eq!(
+            start_driver_runner(Some(Box::new(NoBackend)), Some(payload()), |_, _| {
+                Err(std::io::Error::other("no threads left"))
+            }),
+            Err(FailReason::NoThread("no threads left".to_owned()))
+        );
+        // Both present and the runner started: the payload is handed over.
+        let mut handed = None;
+        assert_eq!(
+            start_driver_runner(Some(Box::new(NoBackend)), Some(payload()), |_, p| {
+                handed = Some(p.source);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(handed, Some(payload().source));
+    }
+
     #[test]
     fn a_driver_runner_that_cannot_start_ends_the_attempt() {
         use crate::config::MicConfig;
@@ -1892,13 +2124,13 @@ mod tests {
             panic!("the click starts an attempt");
         };
         let now = Instant::now();
-        for step in unstarted_runner("no backend".into()) {
+        for step in unstarted_runner(FailReason::DriverUnavailable) {
             assert!(driver.event(DriverEvent { attempt, step }, now).is_empty());
         }
         assert_eq!(
             driver.view().state,
             InstallState::Offer {
-                note: OfferNote::Failed("no backend".into())
+                note: OfferNote::Failed(FailReason::DriverUnavailable)
             }
         );
         assert!(!driver.attempt_running());
