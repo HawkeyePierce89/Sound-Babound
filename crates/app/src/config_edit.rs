@@ -749,7 +749,7 @@ mod tests {
             (
                 EditError::TargetChanged,
                 "the sound changed in the config file meanwhile; reload the config and try again",
-                "звук тем временем изменился в файле конфигурации; перезагрузите конфигурацию и \
+                "звук тем временем изменился в файле конфигурации; перечитайте конфигурацию и \
                  попробуйте снова",
             ),
             (

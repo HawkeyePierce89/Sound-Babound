@@ -10,6 +10,16 @@
 //! - microphone (the capture): микрофон; its access: доступ к микрофону;
 //! - sounds, the call: звуки, звонок;
 //! - config: конфигурация; log: журнал ("see log": «см. журнал»);
+//! - reload (read the config file again): перечитать ("Reload config":
+//!   «Перечитать конфигурацию», the banner's Reload: «Перечитать»);
+//! - restart (the Mac, Windows): перезагрузить («перезагрузите Mac»,
+//!   «Перезагрузите Windows», «перезагрузка Windows»); never used for the
+//!   config;
+//! - the audio service restarting: перезапуститься;
+//! - Quit: «Выход»; Dismiss: «Закрыть»;
+//! - "Open config folder": «Открыть папку конфигурации»;
+//! - Stop all: «Остановить все»; "Stop all hotkey": «Горячая клавиша
+//!   «Остановить все»»;
 //! - input device, default input: устройство ввода, вход по умолчанию;
 //! - on, off (a state): вкл., выкл.
 
@@ -40,7 +50,7 @@ catalogue! {
     /// Reloads the config file.
     TrayReload => NotPainted {
         en: "Reload config",
-        ru: "Перезагрузить конфигурацию",
+        ru: "Перечитать конфигурацию",
     }
     /// Opens the folder that holds the config file.
     TrayOpenConfigFolder => NotPainted {
@@ -328,7 +338,7 @@ catalogue! {
     /// The target sound changed in the file since the window read it.
     EditTargetChanged => Proportional {
         en: "the sound changed in the config file meanwhile; reload the config and try again",
-        ru: "звук тем временем изменился в файле конфигурации; перезагрузите конфигурацию и попробуйте снова",
+        ru: "звук тем временем изменился в файле конфигурации; перечитайте конфигурацию и попробуйте снова",
     }
     /// A built-in sound's row is renamed or removed.
     EditBuiltinRow => Proportional {
@@ -366,7 +376,7 @@ catalogue! {
     /// The config file did not load.
     RefusalBroken => Proportional {
         en: "the config file has an error; fix it and reload the config before editing",
-        ru: "в файле конфигурации ошибка; исправьте её и перезагрузите конфигурацию, прежде чем что-то менять",
+        ru: "в файле конфигурации ошибка; исправьте её и перечитайте конфигурацию, прежде чем что-то менять",
     }
     /// The config file's location is unknown.
     RefusalNoConfigFile => Proportional {
@@ -959,7 +969,7 @@ catalogue! {
              that [mic] virtual_device in the config names."
         ),
         ru: format!(
-            "Не найдено устройство вывода, в названии которого есть \"{pattern}\". Это \
+            "Не найдено устройство вывода, в названии которого есть «{pattern}». Это \
              виртуальное устройство, которое указано в [mic] virtual_device в конфигурации."
         ),
     }
@@ -1615,7 +1625,7 @@ catalogue! {
              ничего изменить нельзя.",
     }
     /// The banner's Reload button.
-    ConfigReload => Proportional { en: "Reload", ru: "Перезагрузить" }
+    ConfigReload => Proportional { en: "Reload", ru: "Перечитать" }
     /// The note's Dismiss button, also the message bar's dismiss cross.
     Dismiss => Proportional { en: "Dismiss", ru: "Закрыть" }
     /// The broken-config banner, as accessibility reads it (never drawn).

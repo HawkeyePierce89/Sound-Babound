@@ -411,6 +411,84 @@ mod tests {
         }
     }
 
+    /// Whether a Russian text tells the user to restart («перезагрузить»)
+    /// the config: reading the file again is «перечитать».
+    fn restarts_the_config(ru: &str) -> bool {
+        let lower = ru.to_lowercase();
+        lower.contains("перезагруз") && lower.contains("конфигурац")
+    }
+
+    #[test]
+    fn the_russian_reload_is_a_re_read_and_restarts_stay_restarts() {
+        let samples = Text::samples();
+        let russian = |name: &str| -> String {
+            samples
+                .iter()
+                .find(|sample| sample.name == name)
+                .unwrap_or_else(|| panic!("{name} is not an entry"))
+                .text
+                .render(Lang::Ru)
+        };
+        let config_restarts: Vec<String> = samples
+            .iter()
+            .map(|sample| (sample.name, sample.text.render(Lang::Ru)))
+            .filter(|(_, ru)| restarts_the_config(ru))
+            .map(|(name, ru)| format!("{name}: {ru}"))
+            .collect();
+        assert!(config_restarts.is_empty(), "{}", config_restarts.join("\n"));
+        // The check itself refuses the old wording.
+        assert!(restarts_the_config("Перезагрузить конфигурацию"));
+        assert!(restarts_the_config(
+            "исправьте её и перезагрузите конфигурацию, прежде чем что-то менять"
+        ));
+        assert!(!restarts_the_config("Перечитать конфигурацию"));
+
+        // Reading the file again is «перечитать».
+        assert_eq!(russian("TrayReload"), "Перечитать конфигурацию");
+        assert_eq!(russian("ConfigReload"), "Перечитать");
+        assert!(
+            russian("EditTargetChanged").ends_with("; перечитайте конфигурацию и попробуйте снова")
+        );
+        assert!(
+            russian("RefusalBroken")
+                .ends_with("исправьте её и перечитайте конфигурацию, прежде чем что-то менять")
+        );
+
+        // A restart of the Mac or of Windows keeps its wording.
+        for name in [
+            "BlockRestartFailed",
+            "BlockReplacementUnconfirmed",
+            "BlockDeviceNotDetected",
+        ] {
+            let ru = russian(name);
+            assert!(
+                ru.contains("перезагрузите Mac") || ru.contains("Перезагрузите Mac"),
+                "{name}: {ru}"
+            );
+        }
+        let windows = russian("BlockRestartNeeded");
+        assert!(windows.contains("Перезагрузите Windows"), "{windows}");
+        let notice = russian("BlockVbCableApproval");
+        assert!(notice.contains("перезагрузка"), "{notice}");
+    }
+
+    #[test]
+    fn the_custom_block_quotes_the_pattern_in_each_language() {
+        let text = Text::BlockCustomNotFound {
+            pattern: "BlackHole 2ch".to_owned(),
+        };
+        assert_eq!(
+            text.render(Lang::En),
+            "No output device with \"BlackHole 2ch\" in its name was found. It is the virtual \
+             device that [mic] virtual_device in the config names."
+        );
+        assert_eq!(
+            text.render(Lang::Ru),
+            "Не найдено устройство вывода, в названии которого есть «BlackHole 2ch». Это \
+             виртуальное устройство, которое указано в [mic] virtual_device в конфигурации."
+        );
+    }
+
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
     }

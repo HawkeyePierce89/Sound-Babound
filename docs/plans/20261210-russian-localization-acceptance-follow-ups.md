@@ -193,18 +193,18 @@ translated stay as they are. There are six areas:
   `crates/app/src/controller.rs`, `crates/app/src/config_edit.rs`, and any
   view test that holds them
 
-- [ ] Change the Russian renderings only:
+- [x] Change the Russian renderings only:
   - `TrayReload` → «Перечитать конфигурацию»;
   - `ConfigReload` → «Перечитать»;
   - `EditTargetChanged` → «…; перечитайте конфигурацию и попробуйте снова»;
   - `RefusalBroken` → «…исправьте её и перечитайте конфигурацию, прежде чем
     что-то менять».
-- [ ] Leave every Mac and Windows restart entry unchanged: the three Mac
+- [x] Leave every Mac and Windows restart entry unchanged: the three Mac
   restart instructions, the Windows one and the possible-restart notice.
-- [ ] Make `BlockCustomNotFound`'s Russian rendering quote the pattern as
+- [x] Make `BlockCustomNotFound`'s Russian rendering quote the pattern as
   «{pattern}». The English keeps `"…"`. The report's and the build error's
   unmatched-pattern texts keep their debug quoting.
-- [ ] Rewrite the glossary at the top of `entries.rs` to list the terms
+- [x] Rewrite the glossary at the top of `entries.rs` to list the terms
   actually used:
   - reload (re-read the file) «перечитать»;
   - restart (the Mac, Windows) «перезагрузить»;
@@ -213,15 +213,15 @@ translated stay as they are. There are six areas:
   - «Открыть папку конфигурации»;
   - «Горячая клавиша «Остановить все»»;
   - and the existing terms.
-- [ ] Update the Russian expectations in the tests listed above.
-- [ ] Add a test that walks `Text::samples()` in Russian:
+- [x] Update the Russian expectations in the tests listed above.
+- [x] Add a test that walks `Text::samples()` in Russian:
   - no rendering contains «перезагруз» together with «конфигурац»;
   - the restart entries still contain «Перезагрузите Mac», «перезагрузите
     Mac» and «Перезагрузите Windows», and the restart notice still contains
     «перезагрузка».
-- [ ] Add a test that pins `BlockCustomNotFound`'s exact Russian and English
+- [x] Add a test that pins `BlockCustomNotFound`'s exact Russian and English
   text.
-- [ ] Run `cargo test --workspace`. It must pass.
+- [x] Run `cargo test --workspace`. It must pass.
 
 ### Task 4: The catalogue check: probes, Cyrillic, several paintings
 
