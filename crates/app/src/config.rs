@@ -434,6 +434,42 @@ impl UpdateStep {
     }
 }
 
+/// Why a config `path` value does not resolve to a sound. Its `Display`
+/// is the English text the logs and the CLI show; the window renders
+/// [`ResolveError::text`] in its language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    /// The path is empty or only whitespace.
+    EmptyPath,
+    /// `builtin:<name>` names no built-in sound: the trimmed value.
+    UnknownBuiltin { raw: String },
+}
+
+impl ResolveError {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            ResolveError::EmptyPath => Text::SoundPathEmpty,
+            ResolveError::UnknownBuiltin { raw } => Text::SoundUnknownBuiltin { raw: raw.clone() },
+        }
+    }
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// Every built-in's `builtin:<name>` path, comma-separated, in registry
+/// order: the names an unknown built-in's message lists.
+pub fn available_builtins() -> String {
+    let available: Vec<&str> = BUILTIN_SOUNDS.iter().map(|entry| entry.path).collect();
+    available.join(", ")
+}
+
 /// Where a sound's audio comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SoundSource {
@@ -447,10 +483,10 @@ impl SoundSource {
     /// Resolves a config `path` value. `builtin:<name>` (prefix and name
     /// ignoring case) maps to an embedded sound, absolute paths are used as-is
     /// and relative paths are joined to `config_dir`.
-    pub fn resolve(raw: &str, config_dir: &Path) -> Result<SoundSource, String> {
+    pub fn resolve(raw: &str, config_dir: &Path) -> Result<SoundSource, ResolveError> {
         let raw = raw.trim();
         if raw.is_empty() {
-            return Err("path is empty".to_string());
+            return Err(ResolveError::EmptyPath);
         }
         if raw
             .get(..BUILTIN_PREFIX.len())
@@ -458,14 +494,9 @@ impl SoundSource {
         {
             return match builtin(&raw[BUILTIN_PREFIX.len()..]) {
                 Some(entry) => Ok(SoundSource::Builtin(entry)),
-                None => {
-                    let available: Vec<&str> =
-                        BUILTIN_SOUNDS.iter().map(|entry| entry.path).collect();
-                    Err(format!(
-                        "unknown built-in sound {raw:?}; available: {}",
-                        available.join(", ")
-                    ))
-                }
+                None => Err(ResolveError::UnknownBuiltin {
+                    raw: raw.to_owned(),
+                }),
             };
         }
         let path = Path::new(raw);
@@ -527,7 +558,7 @@ pub struct ResolvedSound {
     pub name: String,
     /// `Err(reason)` when the path does not resolve (an unknown built-in or
     /// an empty path); such an entry is listed but cannot play.
-    pub source: Result<SoundSource, String>,
+    pub source: Result<SoundSource, ResolveError>,
     pub hotkey: HotkeyOutcome,
     /// Clamped to [`crate::hotkeys::MIN_GAIN`, `crate::hotkeys::MAX_GAIN`].
     pub gain: f32,
@@ -1200,18 +1231,25 @@ mod tests {
     #[test]
     fn resolve_rejects_empty_and_unknown_builtin() {
         let dir = Path::new("/cfg");
-        assert!(SoundSource::resolve("  ", dir).is_err());
-        let err = SoundSource::resolve("builtin:nope", dir).unwrap_err();
+        assert_eq!(
+            SoundSource::resolve("  ", dir),
+            Err(ResolveError::EmptyPath)
+        );
+        let err = SoundSource::resolve("builtin:nope", dir)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("builtin:nope"), "{err}");
         for text in ["builtin:", "builtin: airhorn"] {
-            let err = SoundSource::resolve(text, dir).unwrap_err();
+            let err = SoundSource::resolve(text, dir).unwrap_err().to_string();
             assert!(err.contains("available:"), "{text}: {err}");
         }
     }
 
     #[test]
     fn unknown_builtin_lists_the_available_names() {
-        let err = SoundSource::resolve("builtin:nope", Path::new("/cfg")).unwrap_err();
+        let err = SoundSource::resolve("builtin:nope", Path::new("/cfg"))
+            .unwrap_err()
+            .to_string();
         for entry in BUILTIN_SOUNDS {
             assert!(err.contains(entry.path), "{err} lacks {}", entry.path);
         }
@@ -1557,19 +1595,32 @@ mod tests {
 
     #[test]
     fn an_unknown_built_in_and_an_empty_path_read_as_today() {
+        let unknown = SoundSource::resolve("builtin:nope", Path::new("/cfg")).unwrap_err();
         assert_eq!(
-            SoundSource::resolve("builtin:nope", Path::new("/cfg")),
-            Err(
-                "unknown built-in sound \"builtin:nope\"; available: builtin:demo, \
-                 builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
-                 builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, \
-                 builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
-                    .to_string()
-            )
+            unknown,
+            ResolveError::UnknownBuiltin {
+                raw: "builtin:nope".to_owned()
+            }
         );
         assert_eq!(
-            SoundSource::resolve("  ", Path::new("/cfg")),
-            Err("path is empty".to_string())
+            unknown.to_string(),
+            "unknown built-in sound \"builtin:nope\"; available: builtin:demo, \
+             builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
+             builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, \
+             builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
         );
+        assert_eq!(unknown.text().render(Lang::En), unknown.to_string());
+        assert_eq!(
+            unknown.text().render(Lang::Ru),
+            "неизвестный встроенный звук \"builtin:nope\"; доступны: builtin:demo, \
+             builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
+             builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, \
+             builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
+        );
+        let empty = SoundSource::resolve("  ", Path::new("/cfg")).unwrap_err();
+        assert_eq!(empty, ResolveError::EmptyPath);
+        assert_eq!(empty.to_string(), "path is empty");
+        assert_eq!(empty.text().render(Lang::En), "path is empty");
+        assert_eq!(empty.text().render(Lang::Ru), "путь пуст");
     }
 }

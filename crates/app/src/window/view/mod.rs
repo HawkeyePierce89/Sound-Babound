@@ -674,8 +674,8 @@ impl<S: AuditionSpawner> WindowView<S> {
 
     /// An audition's child exited; a failure's message is shown.
     pub fn audition_exited(&mut self, id: u64, report: ExitReport) {
-        if let Some(message) = self.auditions.exited(id, report) {
-            self.message = Some(message);
+        if let Some(failure) = self.auditions.exited(id, report) {
+            self.message = Some(failure.render(self.platform.lang));
         }
     }
 
@@ -698,7 +698,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         match self.model.add_file(&path) {
             Ok(Some(edit)) => self.apply(edit, host),
             Ok(None) => {}
-            Err(message) => self.message = Some(message),
+            Err(err) => self.message = Some(err.text().render(self.platform.lang)),
         }
     }
 
@@ -960,7 +960,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 match self.auditions.toggle(id, &name, source, volume) {
                     Ok(()) if self.auditions.playing().is_some() => self.message = None,
                     Ok(()) => {}
-                    Err(message) => self.message = Some(message),
+                    Err(err) => self.message = Some(err.text().render(self.platform.lang)),
                 }
             }
             Intent::AddSound => {
@@ -1610,7 +1610,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             let response = ui.add_enabled(row.playable.is_ok(), button);
             let response = match &row.playable {
                 Ok(()) => response.tip(PLAY_TOOLTIP),
-                Err(reason) => response.disabled_tip(reason),
+                Err(reason) => response.disabled_tip(&reason.text().render(self.platform.lang)),
             };
             if response.clicked() {
                 play = Some(Intent::Audition(row.id));
@@ -1695,7 +1695,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         let indent = offsets.name;
         let mut _under = Vec::new();
         for problem in &row.problems {
-            let text = self.model.describe(problem);
+            let text = self.model.describe(problem, self.platform.lang);
             _under.push(under_row(ui, indent, width, UnderRow::Problem, &text));
         }
         if row.refused {
@@ -1864,7 +1864,9 @@ impl<S: AuditionSpawner> WindowView<S> {
 
         let mut under = Vec::new();
         if let Some(problem) = stop_all.problem {
-            let text = self.model.describe(&Problem::Hotkey(problem));
+            let text = self
+                .model
+                .describe(&Problem::Hotkey(problem), self.platform.lang);
             under.push(under_row(ui, 0.0, width, UnderRow::Problem, &text));
         }
         if stop_all.refused {

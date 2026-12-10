@@ -245,26 +245,26 @@ Five things carry the design:
 
 - Modify: `crates/app/src/config.rs` (`SoundSource::resolve`), `crates/app/src/hotkeys.rs`, `crates/app/src/sound_list.rs`, `crates/app/src/actions.rs`, `crates/app/src/cli.rs`, `crates/app/src/hotkey_capture.rs`, `crates/app/src/window/model.rs`, `crates/app/src/window/audition.rs`, `crates/app/src/window/view/mod.rs`, `crates/app/src/text/*`
 
-- [ ] `ResolveError::{EmptyPath, UnknownBuiltin { raw }}`. `Display` is today's text, the list of available built-ins included. `cli.rs` keeps "cannot play {path}: {err}".
-- [ ] `Unplayable::{Resolve(ResolveError), Load(Arc<LoadError>)}`. The decode cache keeps an `Arc` (`LoadError` is not `Clone`). Rendering: the engine's layer ("cannot read", "unsupported format", "no audio track", "decode error", "no audio frames") is translated; the label, the io error and the decoder's reason are shown as they are. `Display` is today's text for the warnings. `SoundItem.unplayable`, `RowView.playable` and the disabled Play tooltip carry or render it.
-- [ ] `parse_hotkey` returns `HotkeyParseError { spec, detail }`. Its `Display` is "invalid hotkey {spec:?}: {detail}", for the `claim` warnings. `HotkeyProblem::Invalid` holds it.
-- [ ] `describe(problem, lang)` renders:
+- [x] `ResolveError::{EmptyPath, UnknownBuiltin { raw }}`. `Display` is today's text, the list of available built-ins included. `cli.rs` keeps "cannot play {path}: {err}".
+- [x] `Unplayable::{Resolve(ResolveError), Load(Arc<LoadError>)}`. The decode cache keeps an `Arc` (`LoadError` is not `Clone`). Rendering: the engine's layer ("cannot read", "unsupported format", "no audio track", "decode error", "no audio frames") is translated; the label, the io error and the decoder's reason are shown as they are. `Display` is today's text for the warnings. `SoundItem.unplayable`, `RowView.playable` and the disabled Play tooltip carry or render it.
+- [x] `parse_hotkey` returns `HotkeyParseError { spec, detail }`. Its `Display` is "invalid hotkey {spec:?}: {detail}", for the `claim` warnings. `HotkeyProblem::Invalid` holds it.
+- [x] `describe(problem, lang)` renders:
   - the blank name;
   - the invalid hotkey, translating the "invalid hotkey" layer and keeping the crate's detail;
   - the duplicate's owner ("Stop all", the quoted row name, or "another sound") through catalogue entries, worded in Russian without case inflection («Эта горячая клавиша уже занята: …»).
-- [ ] Audition errors:
+- [x] Audition errors:
   - `Auditions::toggle -> Result<(), AuditionError>`, where `AuditionError` is `CannotPlay { name, reason: ResolveError }` or `Spawn(SpawnError::{NoExecutable, Start, Waiter}(detail))`;
   - `exited -> Option<AuditionFailure>`, where `AuditionFailure` is `Child(extracted)`, `NoOutput { status }` or `Wait { detail }`.
 
   `failure_message`'s extraction is unchanged: the last `Error:` line with every retained line after it, else the last non-empty line, the backtrace hint skipped, `Error:` matched in both languages. The extracted text is shown as it is; the fallback and the launch and wait context are translated.
 
-- [ ] `add_file` returns `NotUtf8Path(PathBuf)`, rendered in the view's language.
-- [ ] Tests:
+- [x] `add_file` returns `NotUtf8Path(PathBuf)`, rendered in the view's language.
+- [x] Tests:
   - every form in both languages, English equal to the goldens;
   - the audition with a multi-line, an unmarked and an empty stderr in both languages;
   - the CLI's `play` messages unchanged;
   - the unplayable warning through log capture, unchanged.
-- [ ] Run the gates; they must pass before Task 5.
+- [x] Run the gates; they must pass before Task 5.
 
 ### Task 5: Engine fallbacks and a language-neutral mic report
 

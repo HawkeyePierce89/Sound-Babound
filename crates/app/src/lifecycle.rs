@@ -421,7 +421,7 @@ mod tests {
             id: u64,
             _target: &OsStr,
             _volume: AuditionVolume,
-        ) -> anyhow::Result<Box<dyn RunningAudition>> {
+        ) -> Result<Box<dyn RunningAudition>, crate::window::audition::SpawnError> {
             Ok(Box::new(FakeChild {
                 id,
                 killed: Rc::clone(&self.killed),

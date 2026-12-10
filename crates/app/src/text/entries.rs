@@ -369,4 +369,150 @@ catalogue! {
         en: "the app is quitting",
         ru: "приложение завершает работу",
     }
+
+    // Why a sound cannot play: the disabled Play button's tooltip. The
+    // config value, the file's label and the io or decoder detail are
+    // shown as they are.
+
+    /// The sound's path is empty.
+    SoundPathEmpty => Proportional {
+        en: "path is empty",
+        ru: "путь пуст",
+    }
+    /// `builtin:<name>` names no built-in sound; every built-in is listed.
+    SoundUnknownBuiltin { raw: String = "‹r›".to_owned() } => Proportional {
+        en: format!(
+            "unknown built-in sound {raw:?}; available: {}",
+            crate::config::available_builtins()
+        ),
+        ru: format!(
+            "неизвестный встроенный звук {raw:?}; доступны: {}",
+            crate::config::available_builtins()
+        ),
+    }
+    /// The file could not be read.
+    SoundCannotRead {
+        label: String = "‹l›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Proportional {
+        en: format!("{label}: cannot read: {detail}"),
+        ru: format!("{label}: не удалось прочитать: {detail}"),
+    }
+    /// The container or codec is not supported.
+    SoundUnsupported {
+        label: String = "‹l›".to_owned(),
+        reason: String = "‹d›".to_owned(),
+    } => Proportional {
+        en: format!("{label}: unsupported format: {reason}"),
+        ru: format!("{label}: неподдерживаемый формат: {reason}"),
+    }
+    /// The container has no decodable audio track.
+    SoundNoAudioTrack { label: String = "‹l›".to_owned() } => Proportional {
+        en: format!("{label}: no audio track"),
+        ru: format!("{label}: нет звуковой дорожки"),
+    }
+    /// Decoding failed before any audio came out.
+    SoundDecodeError {
+        label: String = "‹l›".to_owned(),
+        reason: String = "‹d›".to_owned(),
+    } => Proportional {
+        en: format!("{label}: decode error: {reason}"),
+        ru: format!("{label}: ошибка декодирования: {reason}"),
+    }
+    /// The source decoded to no audio frames.
+    SoundNoFrames { label: String = "‹l›".to_owned() } => Proportional {
+        en: format!("{label}: no audio frames"),
+        ru: format!("{label}: нет звуковых кадров"),
+    }
+
+    // A row's or the Stop all field's problem, the line under it.
+
+    /// The name draft is blank.
+    ProblemBlankName => Proportional {
+        en: "The name is empty.",
+        ru: "Имя пустое.",
+    }
+    /// The hotkey does not parse: the parser's `error`.
+    ProblemHotkeyInvalid {
+        error: Box<Text> = Box::new(Text::HotkeyInvalid {
+            spec: "‹s›".to_owned(),
+            detail: "‹d›".to_owned(),
+        }),
+    } => Proportional {
+        en: format!("The hotkey is not valid: {}.", error.value(Lang::En)),
+        ru: format!("Горячая клавиша недопустима: {}.", error.value(Lang::Ru)),
+    }
+    /// `spec` does not parse; the parser's `detail` is shown as it is.
+    HotkeyInvalid {
+        spec: String = "‹s›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Proportional {
+        en: format!("invalid hotkey {spec:?}: {detail}"),
+        ru: format!("недопустимая горячая клавиша {spec:?}: {detail}"),
+    }
+    /// Another field already has the hotkey: its `owner`.
+    ProblemHotkeyDuplicate { owner: Box<Text> = Box::new(Text::OwnerOtherSound) } => Proportional {
+        en: format!("The hotkey is also used by {}.", owner.value(Lang::En)),
+        ru: format!("Эта горячая клавиша уже занята: {}.", owner.value(Lang::Ru)),
+    }
+    /// The duplicate's owner is the Stop all hotkey.
+    OwnerStopAll => Proportional {
+        en: "\"Stop all\"",
+        ru: "«Остановить все»",
+    }
+    /// The duplicate's owner is the sound row `name`.
+    OwnerSound { name: String = "‹n›".to_owned() } => Proportional {
+        en: format!("{name:?}"),
+        ru: format!("«{name}»"),
+    }
+    /// The duplicate's owner is a sound the window no longer lists.
+    OwnerOtherSound => Proportional {
+        en: "another sound",
+        ru: "другой звук",
+    }
+
+    // Why "Add sound…" cannot add the picked file.
+
+    /// The picked path is not UTF-8, which the config file cannot hold.
+    NotUtf8Path { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("{path} is not a UTF-8 path"),
+        ru: format!("путь {path} не в кодировке UTF-8"),
+    }
+
+    // Why an audition did not play: the message bar. The sound's name and
+    // the io or OS detail are shown as they are.
+
+    /// The row's path does not resolve, for `reason`.
+    AuditionCannotPlay {
+        name: String = "‹n›".to_owned(),
+        reason: Box<Text> = Box::new(Text::SoundPathEmpty),
+    } => Proportional {
+        en: format!("cannot play {name:?}: {}", reason.value(Lang::En)),
+        ru: format!("не удалось воспроизвести «{name}»: {}", reason.value(Lang::Ru)),
+    }
+    /// The app's own executable was not found.
+    AuditionNoExecutable { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot find the app's executable: {detail}"),
+        ru: format!("не удалось найти исполняемый файл приложения: {detail}"),
+    }
+    /// The audition's process did not start.
+    AuditionStart { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot start the audition: {detail}"),
+        ru: format!("не удалось запустить прослушивание: {detail}"),
+    }
+    /// The thread that waits for the audition did not start.
+    AuditionWaiter { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot start the audition waiter thread: {detail}"),
+        ru: format!("не удалось запустить поток ожидания прослушивания: {detail}"),
+    }
+    /// The audition failed without a message: its exit `status`.
+    AuditionNoOutput { status: String = "‹s›".to_owned() } => Proportional {
+        en: format!("the sound did not play ({status})"),
+        ru: format!("звук не воспроизвёлся ({status})"),
+    }
+    /// Waiting for the audition's process failed.
+    AuditionWait { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("the sound did not play (cannot wait for the audition: {detail})"),
+        ru: format!("звук не воспроизвёлся (не удалось дождаться прослушивания: {detail})"),
+    }
 }

@@ -8,10 +8,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
-use babound_engine::Sound;
+use babound_engine::{LoadError, Sound};
 
-use crate::config::{self, BuiltinSound, HotkeyOutcome, ResolvedConfig, SoundSource};
+use crate::config::{self, BuiltinSound, HotkeyOutcome, ResolveError, ResolvedConfig, SoundSource};
+use crate::text::Text;
 
 /// The identity of one row of the sound list. Ids are never reused: a
 /// removed row's id is retired, and a reload allocates fresh ones.
@@ -97,7 +99,7 @@ pub struct SoundRow {
     /// canonical row whose built-in has no entry.
     pub entry: Option<usize>,
     /// `Err(reason)` when the entry's path does not resolve.
-    pub source: Result<SoundSource, String>,
+    pub source: Result<SoundSource, ResolveError>,
     pub hotkey: HotkeyOutcome,
     pub gain: f32,
 }
@@ -212,12 +214,79 @@ impl SoundList {
     }
 }
 
+/// Why a sound cannot play: its path does not resolve, or its source does
+/// not decode. Its `Display` is the English text the logs show; the window
+/// renders [`Unplayable::text`] in its language.
+#[derive(Debug, Clone)]
+pub enum Unplayable {
+    Resolve(ResolveError),
+    /// Shared with the decode cache, which keeps every failure.
+    Load(Arc<LoadError>),
+}
+
+impl Unplayable {
+    /// The reason as a UI text: the engine's layer is translated, the
+    /// label and the io or decoder detail are shown as they are.
+    pub fn text(&self) -> Text {
+        match self {
+            Unplayable::Resolve(err) => err.text(),
+            Unplayable::Load(err) => load_error_text(err),
+        }
+    }
+}
+
+/// A decode failure as a UI text.
+fn load_error_text(err: &LoadError) -> Text {
+    let label = err.label().to_owned();
+    match err {
+        LoadError::Io { source, .. } => Text::SoundCannotRead {
+            label,
+            detail: source.to_string(),
+        },
+        LoadError::Unsupported { reason, .. } => Text::SoundUnsupported {
+            label,
+            reason: reason.clone(),
+        },
+        LoadError::NoAudioTrack { .. } => Text::SoundNoAudioTrack { label },
+        LoadError::Decode { reason, .. } => Text::SoundDecodeError {
+            label,
+            reason: reason.clone(),
+        },
+        LoadError::Empty { .. } => Text::SoundNoFrames { label },
+    }
+}
+
+impl fmt::Display for Unplayable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unplayable::Resolve(err) => err.fmt(f),
+            Unplayable::Load(err) => err.fmt(f),
+        }
+    }
+}
+
+/// Two reasons are the same when they read the same: a decode failure is
+/// not comparable otherwise (it holds an io error).
+impl PartialEq for Unplayable {
+    fn eq(&self, other: &Unplayable) -> bool {
+        match (self, other) {
+            (Unplayable::Resolve(a), Unplayable::Resolve(b)) => a == b,
+            (Unplayable::Load(a), Unplayable::Load(b)) => {
+                Arc::ptr_eq(a, b) || a.to_string() == b.to_string()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Unplayable {}
+
 /// Decoded sounds keyed by their resolved source, failures included, so a
 /// rebuild decodes only sources it has not seen. A reload starts with an
 /// empty cache, so changed files are read again.
 #[derive(Debug, Default)]
 pub struct DecodeCache {
-    sounds: HashMap<SoundSource, Result<Sound, String>>,
+    sounds: HashMap<SoundSource, Result<Sound, Arc<LoadError>>>,
     /// How many decodes ran, for the tests.
     #[cfg(test)]
     decodes: usize,
@@ -226,7 +295,7 @@ pub struct DecodeCache {
 impl DecodeCache {
     /// The decoded sound of `source`, decoding it on the first request, or
     /// why it cannot be decoded. `name` is only for the log.
-    pub fn get(&mut self, source: &SoundSource, name: &str) -> Result<Sound, String> {
+    pub fn get(&mut self, source: &SoundSource, name: &str) -> Result<Sound, Arc<LoadError>> {
         if let Some(cached) = self.sounds.get(source) {
             return cached.clone();
         }
@@ -241,7 +310,7 @@ impl DecodeCache {
             }
             Err(err) => {
                 tracing::warn!(name, "{err}; the sound cannot play");
-                Err(err.to_string())
+                Err(Arc::new(err))
             }
         };
         self.sounds.insert(source.clone(), decoded.clone());
@@ -271,6 +340,7 @@ mod tests {
     use super::*;
     use crate::config::{BUILTIN_SOUNDS, DEFAULT_CONFIG, DEMO, HotkeyOwner, RawConfig, builtin};
     use crate::hotkeys::{self, parse_hotkey};
+    use crate::lang::Lang;
 
     fn list_of(text: &str) -> SoundList {
         let raw = config::parse(text).unwrap();
@@ -410,7 +480,13 @@ mod tests {
         let gone = &list.rows()[12];
         assert_eq!(gone.name, "Gone");
         assert!(gone.removable());
-        assert!(gone.source.as_ref().unwrap_err().contains("builtin:nope"));
+        assert!(
+            gone.source
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("builtin:nope")
+        );
         assert_eq!(gone.hotkey, HotkeyOutcome::None);
         assert_eq!(
             list.rows()[13].hotkey,
@@ -537,5 +613,102 @@ mod tests {
         assert!(cache.get(&rimshot, "Rimshot").is_ok());
         assert!(cache.get(&missing, "Missing").is_err());
         assert_eq!(cache.decodes(), 3);
+    }
+
+    #[test]
+    fn every_decode_failure_reads_as_today_and_translates_only_its_layer() {
+        let io = || std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        let label = || "a.wav".to_owned();
+        let cases = [
+            (
+                LoadError::Io {
+                    label: label(),
+                    source: io(),
+                },
+                "a.wav: cannot read: gone",
+                "a.wav: не удалось прочитать: gone",
+            ),
+            (
+                LoadError::Unsupported {
+                    label: label(),
+                    reason: "odd".to_owned(),
+                },
+                "a.wav: unsupported format: odd",
+                "a.wav: неподдерживаемый формат: odd",
+            ),
+            (
+                LoadError::NoAudioTrack { label: label() },
+                "a.wav: no audio track",
+                "a.wav: нет звуковой дорожки",
+            ),
+            (
+                LoadError::Decode {
+                    label: label(),
+                    reason: "bad frame".to_owned(),
+                },
+                "a.wav: decode error: bad frame",
+                "a.wav: ошибка декодирования: bad frame",
+            ),
+            (
+                LoadError::Empty { label: label() },
+                "a.wav: no audio frames",
+                "a.wav: нет звуковых кадров",
+            ),
+        ];
+        for (err, en, ru) in cases {
+            // The engine's own text is unchanged, and the log's is it.
+            assert_eq!(err.to_string(), en);
+            let reason = Unplayable::Load(Arc::new(err));
+            assert_eq!(reason.to_string(), en);
+            assert_eq!(reason.text().render(Lang::En), en);
+            assert_eq!(reason.text().render(Lang::Ru), ru);
+        }
+        let empty = Unplayable::Resolve(ResolveError::EmptyPath);
+        assert_eq!(empty.to_string(), "path is empty");
+        assert_eq!(empty.text().render(Lang::Ru), "путь пуст");
+    }
+
+    #[test]
+    fn two_reasons_are_equal_when_they_read_the_same() {
+        let empty = || LoadError::Empty {
+            label: "a.wav".to_owned(),
+        };
+        let shared = Arc::new(empty());
+        assert_eq!(
+            Unplayable::Load(Arc::clone(&shared)),
+            Unplayable::Load(shared)
+        );
+        assert_eq!(
+            Unplayable::Load(Arc::new(empty())),
+            Unplayable::Load(Arc::new(empty()))
+        );
+        assert_ne!(
+            Unplayable::Load(Arc::new(empty())),
+            Unplayable::Load(Arc::new(LoadError::NoAudioTrack {
+                label: "a.wav".to_owned()
+            }))
+        );
+        assert_ne!(
+            Unplayable::Load(Arc::new(empty())),
+            Unplayable::Resolve(ResolveError::EmptyPath)
+        );
+    }
+
+    #[test]
+    fn the_decode_warning_reads_as_today() {
+        let missing = Path::new("/nonexistent/sb/missing.wav");
+        let io = std::fs::File::open(missing).unwrap_err();
+        let mut cache = DecodeCache::default();
+        let logs = crate::test_support::capture_logs(|| {
+            let source = SoundSource::File(missing.into());
+            assert!(cache.get(&source, "Missing").is_err());
+        });
+        assert_eq!(
+            logs,
+            [format!(
+                "WARN /nonexistent/sb/missing.wav: cannot read: {io}; the sound cannot play \
+                 name=\"Missing\""
+            )]
+        );
     }
 }

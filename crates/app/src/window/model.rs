@@ -30,7 +30,8 @@ use global_hotkey::hotkey::HotKey;
 
 use crate::actions::{Action, ActionMap, AudioControl};
 use crate::config::{
-    ConfigLoadError, DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, RawConfig, SoundSource,
+    ConfigLoadError, DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, RawConfig, ResolveError,
+    SoundSource,
 };
 use crate::config_edit::{ConfigEdit, EntryTarget};
 use crate::controller::{ConfigState, Controller, HotkeyBackend};
@@ -38,9 +39,11 @@ use crate::hotkey_capture::{
     CaptureTarget, HotkeyProblem, draft_problem, hotkey_label, hotkey_label_of, stop_all_problem,
 };
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN, hotkey_spec, parse_hotkey};
+use crate::lang::Lang;
 use crate::platform::HotkeyStyle;
 use crate::presence::{MicToggle, Presence, mic_toggle};
-use crate::sound_list::{SoundId, SoundList};
+use crate::sound_list::{SoundId, SoundList, Unplayable};
+use crate::text::Text;
 
 /// The file extensions the file picker offers: the formats the engine
 /// decodes.
@@ -131,6 +134,27 @@ impl<'a> Snapshot<'a> {
     }
 }
 
+/// A picked file whose path is not UTF-8, which the config file cannot
+/// hold. Its `Display` is the English text; the window renders
+/// [`NotUtf8Path::text`] in its language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotUtf8Path(pub std::path::PathBuf);
+
+impl NotUtf8Path {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
+        Text::NotUtf8Path {
+            path: self.0.display().to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for NotUtf8Path {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
 /// Something wrong with a row or the Stop all field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
@@ -164,7 +188,7 @@ pub struct RowView {
     pub hotkey_draft: bool,
     /// `Err(reason)` when the sound cannot play (the Play button is
     /// disabled with the reason as its tooltip).
-    pub playable: Result<(), String>,
+    pub playable: Result<(), Unplayable>,
     /// Whether the row has a remove button (not a built-in's canonical row,
     /// and not while the config is broken).
     pub removable: bool,
@@ -189,13 +213,13 @@ struct Row {
     id: SoundId,
     name: String,
     canonical: bool,
-    source: Result<SoundSource, String>,
+    source: Result<SoundSource, ResolveError>,
     /// The committed hotkey spec, trimmed; `None` for none, and while the
     /// config is broken.
     hotkey: Option<String>,
     /// The committed binding's label.
     label: String,
-    unplayable: Option<String>,
+    unplayable: Option<Unplayable>,
     refused: bool,
     /// The committed hotkey's problem.
     problem: Option<HotkeyProblem>,
@@ -350,7 +374,7 @@ impl WindowModel {
 
     /// The resolved source of row `id`, for its audition (`Err(reason)`
     /// when its path does not resolve).
-    pub fn source(&self, id: SoundId) -> Option<&Result<SoundSource, String>> {
+    pub fn source(&self, id: SoundId) -> Option<&Result<SoundSource, ResolveError>> {
         self.find(id).map(|row| &row.source)
     }
 
@@ -453,13 +477,13 @@ impl WindowModel {
     /// named after the file stem, with no hotkey. A path that is not UTF-8
     /// (which the config file cannot hold) is an error to show; nothing
     /// while broken.
-    pub fn add_file(&self, path: &Path) -> Result<Option<ConfigEdit>, String> {
+    pub fn add_file(&self, path: &Path) -> Result<Option<ConfigEdit>, NotUtf8Path> {
         if !self.editable() {
             return Ok(None);
         }
         let text = path
             .to_str()
-            .ok_or_else(|| format!("{} is not a UTF-8 path", path.display()))?;
+            .ok_or_else(|| NotUtf8Path(path.to_path_buf()))?;
         let name = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
@@ -514,26 +538,30 @@ impl WindowModel {
         (self.editable() && on != self.mic_enabled).then_some(ConfigEdit::SetMicEnabled(on))
     }
 
-    /// A one-line description of `problem`, naming the other owner of a
-    /// duplicate hotkey.
-    pub fn describe(&self, problem: &Problem) -> String {
-        match problem {
-            Problem::BlankName => "The name is empty.".to_owned(),
-            Problem::Hotkey(HotkeyProblem::Invalid(err)) => {
-                format!("The hotkey is not valid: {err}.")
-            }
-            Problem::Hotkey(HotkeyProblem::Duplicate(owner)) => {
-                format!("The hotkey is also used by {}.", self.owner_name(*owner))
-            }
-        }
+    /// A one-line description of `problem` in `lang`, naming the other
+    /// owner of a duplicate hotkey. The parser's detail of an invalid
+    /// hotkey and a row's name are shown as they are.
+    pub fn describe(&self, problem: &Problem, lang: Lang) -> String {
+        let text = match problem {
+            Problem::BlankName => Text::ProblemBlankName,
+            Problem::Hotkey(HotkeyProblem::Invalid(err)) => Text::ProblemHotkeyInvalid {
+                error: Box::new(err.text()),
+            },
+            Problem::Hotkey(HotkeyProblem::Duplicate(owner)) => Text::ProblemHotkeyDuplicate {
+                owner: Box::new(self.owner_name(*owner)),
+            },
+        };
+        text.render(lang)
     }
 
-    fn owner_name(&self, owner: CaptureTarget) -> String {
+    fn owner_name(&self, owner: CaptureTarget) -> Text {
         match owner {
-            CaptureTarget::StopAll => "\"Stop all\"".to_owned(),
+            CaptureTarget::StopAll => Text::OwnerStopAll,
             CaptureTarget::Sound(id) => match self.find(id) {
-                Some(row) => format!("{:?}", row.name),
-                None => "another sound".to_owned(),
+                Some(row) => Text::OwnerSound {
+                    name: row.name.clone(),
+                },
+                None => Text::OwnerOtherSound,
             },
         }
     }
@@ -606,7 +634,7 @@ impl WindowModel {
             }
         };
         let map = snapshot.map;
-        let unplayable: HashMap<SoundId, Option<String>> = map
+        let unplayable: HashMap<SoundId, Option<Unplayable>> = map
             .sound_items()
             .iter()
             .map(|item| (item.id, item.unplayable.clone()))
@@ -985,7 +1013,11 @@ path = "sounds/mine.wav"
         model.set_name(airhorn, "Horn");
         assert_eq!(model.row(airhorn).unwrap().name, "Air horn");
         assert_eq!(model.commit_name(airhorn), None);
-        assert_eq!(model.describe(&Problem::BlankName), "The name is empty.");
+        assert_eq!(
+            model.describe(&Problem::BlankName, Lang::En),
+            "The name is empty."
+        );
+        assert_eq!(model.describe(&Problem::BlankName, Lang::Ru), "Имя пустое.");
     }
 
     #[test]
@@ -1007,8 +1039,12 @@ path = "sounds/mine.wav"
         assert!(row.hotkey_draft);
         assert_eq!(row.problems, [duplicate(CaptureTarget::Sound(chime))]);
         assert_eq!(
-            model.describe(&row.problems[0]),
+            model.describe(&row.problems[0], Lang::En),
             "The hotkey is also used by \"Chime\"."
+        );
+        assert_eq!(
+            model.describe(&row.problems[0], Lang::Ru),
+            "Эта горячая клавиша уже занята: «Chime»."
         );
         // The committed row is untouched.
         assert!(model.row(chime).unwrap().problems.is_empty());
@@ -1052,8 +1088,12 @@ path = "sounds/mine.wav"
         let problems = model.row(b).unwrap().problems;
         assert_eq!(problems, [duplicate(CaptureTarget::StopAll)]);
         assert_eq!(
-            model.describe(&problems[0]),
+            model.describe(&problems[0], Lang::En),
             "The hotkey is also used by \"Stop all\"."
+        );
+        assert_eq!(
+            model.describe(&problems[0], Lang::Ru),
+            "Эта горячая клавиша уже занята: «Остановить все»."
         );
         // Stop all's own draft against a row.
         let a = id_of(&model, "a");
@@ -1115,16 +1155,23 @@ path = "sounds/mine.wav"
         let model = state.model();
         let row = model.row(id_of(&model, "Chime")).unwrap();
         assert!(
-            matches!(&row.problems[..], [Problem::Hotkey(HotkeyProblem::Invalid(err))] if err.contains("Ctrl+Bogus")),
+            matches!(&row.problems[..], [Problem::Hotkey(HotkeyProblem::Invalid(err))] if err.spec == "Ctrl+Bogus"),
             "{:?}",
             row.problems
         );
         assert_eq!(row.hotkey_label, "Ctrl+Bogus", "shown as written");
         assert_eq!(
-            model.describe(&row.problems[0]),
+            model.describe(&row.problems[0], Lang::En),
             "The hotkey is not valid: invalid hotkey \"Ctrl+Bogus\": Couldn't recognize \
              \"Bogus\" as a valid key for hotkey, if you feel like it should be, please report \
              this to https://github.com/tauri-apps/muda."
+        );
+        // The layer is translated, the parser's detail kept as it is.
+        assert_eq!(
+            model.describe(&row.problems[0], Lang::Ru),
+            "Горячая клавиша недопустима: недопустимая горячая клавиша \"Ctrl+Bogus\": \
+             Couldn't recognize \"Bogus\" as a valid key for hotkey, if you feel like it \
+             should be, please report this to https://github.com/tauri-apps/muda."
         );
         // An invalid Stop all is a problem on its own field only.
         assert!(matches!(
@@ -1169,8 +1216,24 @@ path = "sounds/mine.wav"
         let b = model.row(id_of(&model, "b")).unwrap();
         assert_eq!(b.problems, [duplicate(CaptureTarget::Sound(a))]);
         assert_eq!(
-            model.describe(&b.problems[0]),
+            model.describe(&b.problems[0], Lang::En),
             "The hotkey is also used by \"a\"."
+        );
+        assert_eq!(
+            model.describe(&b.problems[0], Lang::Ru),
+            "Эта горячая клавиша уже занята: «a»."
+        );
+        // A row the window no longer lists is "another sound".
+        let gone = Problem::Hotkey(HotkeyProblem::Duplicate(CaptureTarget::Sound(SoundId(
+            u64::MAX,
+        ))));
+        assert_eq!(
+            model.describe(&gone, Lang::En),
+            "The hotkey is also used by another sound."
+        );
+        assert_eq!(
+            model.describe(&gone, Lang::Ru),
+            "Эта горячая клавиша уже занята: другой звук."
         );
         let c = model.row(id_of(&model, "c")).unwrap();
         assert_eq!(c.problems, [duplicate(CaptureTarget::StopAll)]);
@@ -1235,9 +1298,13 @@ path = "sounds/mine.wav"
         let state = State::of(TWO_SOUNDS);
         let model = state.model();
         let path = Path::new(OsStr::from_bytes(b"/tmp/\xff.wav"));
+        let err = model.add_file(path).unwrap_err();
+        assert_eq!(err, NotUtf8Path(path.to_path_buf()));
+        assert_eq!(err.to_string(), "/tmp/\u{fffd}.wav is not a UTF-8 path");
+        assert_eq!(err.text().render(Lang::En), err.to_string());
         assert_eq!(
-            model.add_file(path),
-            Err("/tmp/\u{fffd}.wav is not a UTF-8 path".to_string())
+            err.text().render(Lang::Ru),
+            "путь /tmp/\u{fffd}.wav не в кодировке UTF-8"
         );
     }
 
@@ -1559,7 +1626,7 @@ path = "sounds/mine.wav"
             _id: u64,
             _target: &OsStr,
             _volume: AuditionVolume,
-        ) -> Result<Box<dyn RunningAudition>> {
+        ) -> Result<Box<dyn RunningAudition>, crate::window::audition::SpawnError> {
             Ok(Box::new(CountingChild(std::rc::Rc::clone(&self.kills))))
         }
     }
@@ -1696,22 +1763,41 @@ path = "sounds/mine.wav"
             missing.display()
         ));
         let model = state.model();
-        let reason = |name| model.row(id_of(&model, name)).unwrap().playable.clone();
+        let reason = |name, lang| {
+            let playable = model.row(id_of(&model, name)).unwrap().playable.clone();
+            playable.map_err(|reason| {
+                // The window's English is the log's text.
+                assert_eq!(reason.text().render(Lang::En), reason.to_string());
+                reason.text().render(lang)
+            })
+        };
         assert_eq!(
-            reason("Junk"),
+            reason("Junk", Lang::En),
             Err(format!(
                 "{}: unsupported format: \
                  unsupported feature: core (probe): no suitable format reader found",
                 junk.display()
             ))
         );
+        assert_eq!(
+            reason("Junk", Lang::Ru),
+            Err(format!(
+                "{}: неподдерживаемый формат: \
+                 unsupported feature: core (probe): no suitable format reader found",
+                junk.display()
+            ))
+        );
         let io = std::fs::File::open(&missing).unwrap_err();
         assert_eq!(
-            reason("Missing"),
+            reason("Missing", Lang::En),
             Err(format!("{}: cannot read: {io}", missing.display()))
         );
         assert_eq!(
-            reason("Gone"),
+            reason("Missing", Lang::Ru),
+            Err(format!("{}: не удалось прочитать: {io}", missing.display()))
+        );
+        assert_eq!(
+            reason("Gone", Lang::En),
             Err(
                 "unknown built-in sound \"builtin:nope\"; available: builtin:demo, \
                  builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
@@ -1719,6 +1805,11 @@ path = "sounds/mine.wav"
                  builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
                     .to_string()
             )
+        );
+        assert!(
+            reason("Gone", Lang::Ru)
+                .unwrap_err()
+                .starts_with("неизвестный встроенный звук \"builtin:nope\"; доступны: ")
         );
     }
 }

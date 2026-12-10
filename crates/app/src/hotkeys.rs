@@ -10,7 +10,9 @@ use crate::config::{
     DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic, ResolvedConfig,
     ResolvedSound, SoundSource,
 };
+use crate::lang::Lang;
 use crate::platform;
+use crate::text::Text;
 
 /// Lowest accepted gain (per-sound and master).
 pub const MIN_GAIN: f32 = 0.0;
@@ -47,10 +49,41 @@ pub fn hotkey_spec(spec: Option<&str>) -> Option<&str> {
     spec.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// A hotkey that does not parse: the text as written and the parser's
+/// message. Its `Display` is the English text the logs show; the window
+/// renders [`HotkeyParseError::text`] in its language, with the parser's
+/// detail as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyParseError {
+    pub spec: String,
+    pub detail: String,
+}
+
+impl HotkeyParseError {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
+        Text::HotkeyInvalid {
+            spec: self.spec.clone(),
+            detail: self.detail.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for HotkeyParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+impl std::error::Error for HotkeyParseError {}
+
 /// Parses a hotkey such as `CmdOrCtrl+Shift+1`.
-pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
+pub fn parse_hotkey(spec: &str) -> Result<HotKey, HotkeyParseError> {
     let normalized = normalize(spec);
-    HotKey::from_str(&normalized).map_err(|err| format!("invalid hotkey {spec:?}: {err}"))
+    HotKey::from_str(&normalized).map_err(|err| HotkeyParseError {
+        spec: spec.to_owned(),
+        detail: err.to_string(),
+    })
 }
 
 /// Clamps a gain to [`MIN_GAIN`, `MAX_GAIN`], warning when it changes.
@@ -479,6 +512,50 @@ mod tests {
     }
 
     #[test]
+    fn a_hotkey_that_does_not_parse_reads_as_today() {
+        let err = parse_hotkey("Ctrl+Bogus").unwrap_err();
+        assert_eq!(err.spec, "Ctrl+Bogus");
+        let english = format!("invalid hotkey \"Ctrl+Bogus\": {}", err.detail);
+        assert_eq!(err.to_string(), english);
+        assert_eq!(err.text().render(Lang::En), english);
+        assert_eq!(
+            err.text().render(Lang::Ru),
+            format!(
+                "недопустимая горячая клавиша \"Ctrl+Bogus\": {}",
+                err.detail
+            )
+        );
+        // The spec is the text as written, before the aliases.
+        assert_eq!(parse_hotkey(" Win+Nope ").unwrap_err().spec, " Win+Nope ");
+    }
+
+    #[test]
+    fn the_unplayable_and_invalid_hotkey_warnings_read_as_today() {
+        let raw = RawConfig {
+            stop_all_hotkey: Some("Ctrl+Bogus".to_owned()),
+            sounds: vec![
+                sound("bad", "builtin:nope", Some("Ctrl+1"), 1.0),
+                sound("blank", "  ", None, 1.0),
+            ],
+            ..RawConfig::default()
+        };
+        let (_, warnings) = resolve(&raw, Path::new("/cfg"));
+        let detail = parse_hotkey("Ctrl+Bogus").unwrap_err().detail;
+        assert_eq!(
+            warnings,
+            [
+                format!("stop_all_hotkey: invalid hotkey \"Ctrl+Bogus\": {detail}; hotkey skipped"),
+                format!(
+                    "sound #1 \"bad\": unknown built-in sound \"builtin:nope\"; available: {}; \
+                     the sound cannot play",
+                    config::available_builtins()
+                ),
+                "sound #2 \"blank\": path is empty; the sound cannot play".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
     fn an_unresolvable_path_is_kept_unplayable_without_claiming_its_hotkey() {
         let raw = RawConfig {
             sounds: vec![
@@ -494,7 +571,13 @@ mod tests {
         assert_eq!(resolved.sounds.len(), 2);
         let bad = &resolved.sounds[0];
         assert_eq!((bad.index, bad.name.as_str()), (0, "bad"));
-        assert!(bad.source.as_ref().unwrap_err().contains("builtin:nope"));
+        assert!(
+            bad.source
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("builtin:nope")
+        );
         assert_eq!(bad.hotkey, HotkeyOutcome::None);
         let good = &resolved.sounds[1];
         assert_eq!((good.index, good.name.as_str()), (1, "good"));

@@ -588,6 +588,27 @@ mod tests {
     }
 
     #[test]
+    fn the_play_messages_read_as_today() {
+        let message =
+            |file: &str| format!("{:#}", load_play_sound(Some(Path::new(file))).unwrap_err());
+        assert_eq!(
+            message("builtin:nope"),
+            format!(
+                "cannot play builtin:nope: unknown built-in sound \"builtin:nope\"; available: {}",
+                crate::config::available_builtins()
+            )
+        );
+        assert_eq!(message(""), "cannot play : path is empty");
+        let missing = "/nonexistent/sb/missing.wav";
+        let io = std::fs::File::open(missing).unwrap_err();
+        assert_eq!(
+            message(missing),
+            // The chain repeats the io error, its source, as it did before.
+            format!("cannot play {missing}: {missing}: cannot read: {io}: {io}")
+        );
+    }
+
+    #[test]
     fn a_relative_argument_stays_relative_to_the_working_directory() {
         assert_eq!(
             play_source(Some(Path::new("sounds/a.wav"))).unwrap(),

@@ -14,7 +14,7 @@ use global_hotkey::hotkey::HotKey;
 
 use crate::config::{self, DEFAULT_CONFIG, MicConfig, RawConfig, ResolvedConfig};
 use crate::platform::MicrophoneAccess;
-use crate::sound_list::{self, DecodeCache, IdCounter, SoundId, SoundList};
+use crate::sound_list::{self, DecodeCache, IdCounter, SoundId, SoundList, Unplayable};
 use crate::text::Text;
 use crate::{hotkeys, platform};
 
@@ -62,7 +62,7 @@ pub struct SoundItem {
     pub hotkey: Option<HotKey>,
     /// Why it cannot play (an unknown built-in, or a missing or undecodable
     /// file); `None` if it can.
-    pub unplayable: Option<String>,
+    pub unplayable: Option<Unplayable>,
 }
 
 impl SoundItem {
@@ -70,7 +70,7 @@ impl SoundItem {
         id: SoundId,
         label: &str,
         hotkey: Option<HotKey>,
-        unplayable: Option<String>,
+        unplayable: Option<Unplayable>,
     ) -> SoundItem {
         SoundItem {
             id,
@@ -382,7 +382,7 @@ pub struct Soundboard {
     map: ActionMap,
     list: SoundList,
     /// Every row's sound, or why it cannot play.
-    sounds: HashMap<SoundId, Result<LoadedSound, String>>,
+    sounds: HashMap<SoundId, Result<LoadedSound, Unplayable>>,
     ids: IdCounter,
     cache: DecodeCache,
 }
@@ -406,11 +406,14 @@ impl Soundboard {
         let mut items = Vec::with_capacity(list.rows().len());
         for row in list.rows() {
             let loaded = match &row.source {
-                Ok(source) => cache.get(source, &row.name).map(|sound| LoadedSound {
-                    sound,
-                    gain: row.gain,
-                }),
-                Err(reason) => Err(reason.clone()),
+                Ok(source) => cache
+                    .get(source, &row.name)
+                    .map(|sound| LoadedSound {
+                        sound,
+                        gain: row.gain,
+                    })
+                    .map_err(Unplayable::Load),
+                Err(reason) => Err(Unplayable::Resolve(reason.clone())),
             };
             // An unplayable row keeps its claim but registers nothing, so
             // its hotkey stays free for other apps.
@@ -615,7 +618,12 @@ mod tests {
             SoundItem::new(SoundId(7), "one", Some(hk(Code::Digit1)), None),
             SoundItem::new(SoundId(3), "no hotkey", None, None),
             SoundItem::new(SoundId(12), "three", Some(hk(Code::Digit3)), None),
-            SoundItem::new(SoundId(5), "gone", None, Some("missing".into())),
+            SoundItem::new(
+                SoundId(5),
+                "gone",
+                None,
+                Some(Unplayable::Resolve(crate::config::ResolveError::EmptyPath)),
+            ),
         ]
     }
 
@@ -780,6 +788,27 @@ mod tests {
     }
 
     #[test]
+    fn playing_an_unplayable_sound_logs_its_reason_as_today() {
+        let dir = TempDir::new("actions-unplayable-log");
+        let path = write_config(
+            &dir,
+            "[[sound]]\nname = \"gone\"\npath = \"builtin:nope\"\n",
+        );
+        let board = load_board(&path).unwrap();
+        let gone = item(&board, "gone").id;
+        let audio = FakeAudio::new();
+        let logs = crate::test_support::capture_logs(|| board.play(gone, &audio));
+        assert_eq!(
+            logs,
+            [format!(
+                "WARN unknown built-in sound \"builtin:nope\"; available: {}; \
+                 the sound cannot play id={gone}",
+                crate::config::available_builtins()
+            )]
+        );
+    }
+
+    #[test]
     fn unplayable_sounds_are_listed_with_their_reason_and_register_no_hotkey() {
         let dir = TempDir::new("actions-decode");
         fs::write(dir.path().join("junk.wav"), b"not audio").unwrap();
@@ -818,6 +847,7 @@ mod tests {
                 .unplayable
                 .as_ref()
                 .unwrap()
+                .to_string()
                 .contains("builtin:nope")
         );
 

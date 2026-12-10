@@ -24,7 +24,7 @@ use crate::presence::MicRefusal;
 use crate::sound_list::ListChange;
 use crate::text::Text;
 use crate::tray::IndicatorState;
-use crate::window::audition::RunningAudition;
+use crate::window::audition::{RunningAudition, SpawnError};
 use crate::window::device_block::{
     DRIVER_INSTALL_BUTTON, DRIVER_NOTE_TEXT, INSTALL_BUTTON, InstallActivity, NOTE_TEXT,
 };
@@ -111,7 +111,7 @@ impl AuditionSpawner for FakeSpawner {
         id: u64,
         target: &OsStr,
         volume: AuditionVolume,
-    ) -> Result<Box<dyn RunningAudition>> {
+    ) -> Result<Box<dyn RunningAudition>, SpawnError> {
         self.spawned
             .push((id, target.to_string_lossy().into_owned()));
         self.log.borrow_mut().push("spawn");
@@ -5486,4 +5486,140 @@ fn the_chip_and_the_refusal_follow_the_views_language() {
         let shapes = hovered_shapes(&ctx, &mut view, &mut host, DEFAULT_SIZE, rect.center());
         assert_one_view_tooltip(&shapes, theme, rect, refusal);
     }
+}
+
+/// A row whose path does not resolve: the disabled Play button's tooltip
+/// is the reason in the view's language, the config value kept as written.
+#[test]
+fn an_unplayable_rows_tooltip_follows_the_views_language() {
+    const GONE: &str = "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n";
+    let available = config::available_builtins();
+    for (lang, expected) in [
+        (
+            Lang::En,
+            format!("unknown built-in sound \"builtin:nope\"; available: {available}"),
+        ),
+        (
+            Lang::Ru,
+            format!("неизвестный встроенный звук \"builtin:nope\"; доступны: {available}"),
+        ),
+    ] {
+        let theme = egui::Theme::Light;
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(GONE);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        frame_sized(&ctx, &mut view, &mut host, TALL, Vec::new());
+        let gone = view
+            .model
+            .rows()
+            .into_iter()
+            .find(|row| row.name == "Gone")
+            .expect("the row is listed")
+            .id;
+        let play = drawn_row(&view, gone).play;
+        let shapes = hovered_shapes(&ctx, &mut view, &mut host, TALL, play.center());
+        assert_one_view_tooltip(&shapes, theme, play, &expected);
+    }
+}
+
+/// A problem line under a row is in the view's language; the parser's
+/// detail stays as it is.
+#[test]
+fn a_rows_problem_line_follows_the_views_language() {
+    const CLASH: &str = "stop_all_hotkey = \"F5\"\n\
+        [[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\nhotkey = \"F5\"\n";
+    for (lang, expected) in [
+        (Lang::En, "The hotkey is also used by \"Stop all\"."),
+        (
+            Lang::Ru,
+            "Эта горячая клавиша уже занята: «Остановить все».",
+        ),
+    ] {
+        let ctx = themed(egui::Theme::Light);
+        let mut host = FakeHost::of(CLASH);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        frame_sized(&ctx, &mut view, &mut host, TALL, Vec::new());
+        let mine = view
+            .model
+            .rows()
+            .into_iter()
+            .find(|row| row.name == "Mine")
+            .expect("the row is listed")
+            .id;
+        let under: Vec<String> = drawn_row(&view, mine)
+            .under
+            .into_iter()
+            .map(|(_, text, _)| text)
+            .collect();
+        assert_eq!(under, [expected], "{lang:?}");
+    }
+}
+
+/// An audition that fails, and a picked path that is not UTF-8, show
+/// their message in the view's language; the child's own message is
+/// shown as it is.
+#[test]
+fn audition_and_picker_messages_follow_the_views_language() {
+    for (lang, no_output, child) in [
+        (
+            Lang::En,
+            "the sound did not play (exit status: 1)",
+            "Error: no device",
+        ),
+        (
+            Lang::Ru,
+            "звук не воспроизвёлся (exit status: 1)",
+            "Error: no device",
+        ),
+    ] {
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        let rimshot = view.model.rows()[0].id;
+        for (stderr, expected) in [("", no_output), ("Error: no device\n", child)] {
+            view.carry_out(Intent::Audition(rimshot), &mut host);
+            let id = host_last_spawn(&view);
+            view.audition_exited(
+                id,
+                ExitReport {
+                    success: false,
+                    status: Ok("exit status: 1".to_owned()),
+                    stderr: stderr.to_owned(),
+                },
+            );
+            assert_eq!(view.message.as_deref(), Some(expected), "{lang:?}");
+            assert_eq!(view.auditions.playing(), None);
+        }
+    }
+
+    #[cfg(unix)]
+    for (lang, expected) in [
+        (Lang::En, "/tmp/\u{fffd}.wav is not a UTF-8 path"),
+        (Lang::Ru, "путь /tmp/\u{fffd}.wav не в кодировке UTF-8"),
+    ] {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        view.carry_out(Intent::AddSound, &mut host);
+        let path = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff.wav"));
+        view.picked(
+            PickerResult {
+                tag: 0,
+                path: Some(path),
+            },
+            &mut host,
+        );
+        assert!(host.edits.is_empty());
+        assert_eq!(view.message.as_deref(), Some(expected), "{lang:?}");
+    }
+}
+
+/// The id of the audition the view's spawner started last.
+fn host_last_spawn(view: &WindowView<FakeSpawner>) -> u64 {
+    view.auditions
+        .spawner()
+        .spawned
+        .last()
+        .expect("an audition was spawned")
+        .0
 }
