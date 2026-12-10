@@ -388,18 +388,18 @@ Five things carry the design:
 
 - Modify: `crates/app/src/window/layout.rs`, `crates/app/src/window/view/{mod,widgets,tests}.rs`
 
-- [ ] `layout::Widths::of(Lang) -> { play, hotkey, volume_label, percent }`. English is exactly 56, 140, 112 and 44. The Russian values come from measuring the Russian texts in the shipped fonts with room for icons, dots and padding. `columns(width, lang)` and `volume_columns(width, lang)` use them, and so does the settings page's Stop all field. The existing English layout tests keep their numbers.
-- [ ] Record each fixed control's rect, its text's full bounds and whether its text was elided in `widgets::records()`. This covers buttons with their icon's room, the volume labels, the captions, the Settings switch, the checkboxes, and the hotkey field's "Waiting…" and "Press a key…" states.
-- [ ] The headless matrix: both languages × both themes × `DEFAULT_SIZE` and `MIN_SIZE` × both pages, with the block, the note, a long report and a long message shown, and both hotkey capture states driven on a row and on the Stop all field. Assert that:
+- [x] `layout::Widths::of(Lang) -> { play, hotkey, volume_label, percent }`. English is exactly 56, 140, 112 and 44. The Russian values come from measuring the Russian texts in the shipped fonts with room for icons, dots and padding. `columns(width, lang)` and `volume_columns(width, lang)` use them, and so does the settings page's Stop all field. The existing English layout tests keep their numbers.
+- [x] Record each fixed control's rect, its text's full bounds and whether its text was elided in `widgets::records()`. This covers buttons with their icon's room, the volume labels, the captions, the Settings switch, the checkboxes, and the hotkey field's "Waiting…" and "Press a key…" states.
+- [x] The headless matrix: both languages × both themes × `DEFAULT_SIZE` and `MIN_SIZE` × both pages, with the block, the note, a long report and a long message shown, and both hotkey capture states driven on a row and on the Stop all field. Assert that:
   - every fixed control's text bounds lie inside the control;
   - no fixed label and neither hotkey prompt is elided, while a long configured binding keeps its end elision and the chip its tooltip-backed elision;
   - nothing leaves the window;
   - nothing scrolls horizontally;
   - the slider is at least `MIN_SLIDER_WIDTH` at `MIN_SIZE`;
   - every scrolled item can be reached.
-- [ ] The built-in labels still fit their name column at `DEFAULT_SIZE` in both languages. "400%" fits `percent` in both.
-- [ ] The font coverage test builds its `(text, family)` table from `Text::samples()` rendered in both languages, in each entry's painting: upper-cased for captions, monospace for the report lines and the error insets. It adds the formatted report (both languages) and the formatted error messages. `NotPainted` entries are left to the catalogue test.
-- [ ] Run the gates; they must pass before Task 9.
+- [x] The built-in labels still fit their name column at `DEFAULT_SIZE` in both languages. "400%" fits `percent` in both.
+- [x] The font coverage test builds its `(text, family)` table from `Text::samples()` rendered in both languages, in each entry's painting: upper-cased for captions, monospace for the report lines and the error insets. It adds the formatted report (both languages) and the formatted error messages. `NotPainted` entries are left to the catalogue test.
+- [x] Run the gates; they must pass before Task 9.
 
 ### Task 9: macOS administrator prompt per language
 

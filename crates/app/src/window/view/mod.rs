@@ -53,10 +53,9 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, HOTKEY_WIDTH, ITEM_GAP, MARGIN,
-    MESSAGE_BAR_PADDING, PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP,
-    VolumeColumns, columns, elide_end, elide_middle, message_bar_height, notices_cap, report_cap,
-    volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, ITEM_GAP, MARGIN, MESSAGE_BAR_PADDING,
+    PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, Widths,
+    columns, elide_end, elide_middle, message_bar_height, notices_cap, report_cap, volume_columns,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, RowView, SLIDER_MAX, Snapshot, VolumeControl, WindowModel,
@@ -1457,7 +1456,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     /// its right; it never scrolls horizontally.
     fn list(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
         let width = (ui.available_width() - SCROLL_GUTTER).max(0.0);
-        let columns = columns(width);
+        let columns = columns(width, self.platform.lang);
         self.last_columns = Some(columns);
         let rows = self.model.rows();
         #[cfg(test)]
@@ -1749,7 +1748,8 @@ impl<S: AuditionSpawner> WindowView<S> {
         let stop_all = self.model.stop_all();
         let width = ui.available_width();
         let top = ui.cursor().min;
-        let text_width = (width - HOTKEY_WIDTH - COLUMN_GAP).max(0.0);
+        let field_width = Widths::of(self.platform.lang).hotkey;
+        let text_width = (width - field_width - COLUMN_GAP).max(0.0);
         let text_rect = Rect::from_min_size(
             top,
             Vec2::new(text_width, ui.available_height().max(CONTROL_HEIGHT)),
@@ -1769,10 +1769,10 @@ impl<S: AuditionSpawner> WindowView<S> {
         let height = text_ui.min_rect().height().max(CONTROL_HEIGHT);
         let field_rect = Rect::from_min_size(
             egui::pos2(
-                top.x + width - HOTKEY_WIDTH,
+                top.x + width - field_width,
                 top.y + (height - CONTROL_HEIGHT) / 2.0,
             ),
-            Vec2::new(HOTKEY_WIDTH, CONTROL_HEIGHT),
+            Vec2::new(field_width, CONTROL_HEIGHT),
         );
         let mut field_ui = ui.new_child(
             UiBuilder::new()
@@ -1785,7 +1785,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             CaptureTarget::StopAll,
             &stop_all.hotkey_label,
             stop_all.hotkey_draft || stop_all.problem.is_some(),
-            HOTKEY_WIDTH,
+            field_width,
         ) {
             intents.push(Intent::Capture(CaptureTarget::StopAll));
         }
@@ -1817,7 +1817,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     /// broken.
     fn volumes(&mut self, ui: &mut Ui, intents: &mut Vec<Intent>) {
         ui.set_width(ui.available_width());
-        let columns = volume_columns(ui.available_width());
+        let columns = volume_columns(ui.available_width(), self.platform.lang);
         ui.spacing_mut().item_spacing = Vec2::new(COLUMN_GAP, VOLUME_ROW_GAP);
         self.volume_row(ui, VolumeControl::Sounds, columns, false, intents);
         let off = !self.model.mic_enabled();
@@ -1860,8 +1860,14 @@ impl<S: AuditionSpawner> WindowView<S> {
         let readout_ink = token_color(ui, look.readout());
         ui.horizontal(|ui| {
             sized_cell(ui, columns.label, CONTROL_HEIGHT, |ui| {
-                ui.label(RichText::new(&label).color(label_ink))
+                // The cell, before a label wider than it could grow it.
+                #[cfg(test)]
+                let cell = ui.max_rect();
+                let _response = ui
+                    .label(RichText::new(&label).color(label_ink))
                     .tip(&tooltip);
+                #[cfg(test)]
+                widgets::record_label(&label, &_response, cell);
             });
             sized_cell(ui, columns.slider, CONTROL_HEIGHT, |ui| {
                 ui.spacing_mut().slider_width = columns.slider;

@@ -421,6 +421,20 @@ impl Widget for PaintedButton<'_> {
         response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, self.text));
         let look = ButtonLook::of(self.kind, state_of(ui, &response));
         let rect = response.rect;
+        // The icon and the text, centred together.
+        let left = rect.center().x - (icon_width + text_width) / 2.0;
+        let icon_at = icon.map(|_| {
+            Rect::from_min_size(
+                Pos2::new(left, rect.center().y - ICON_SIZE / 2.0),
+                Vec2::splat(ICON_SIZE),
+            )
+        });
+        let text_at = text.as_ref().map(|text| {
+            Rect::from_min_size(
+                Pos2::new(left + icon_width, rect.center().y - text.size().y / 2.0),
+                text.size(),
+            )
+        });
         if ui.is_rect_visible(rect) {
             let painter = painter_of(ui);
             paint_frame(
@@ -432,24 +446,22 @@ impl Widget for PaintedButton<'_> {
                 look.stroke,
             );
             let ink = color(theme, look.text);
-            let content = icon_width + text_width;
-            let mut x = rect.center().x - content / 2.0;
-            if let Some(icon) = icon {
-                let at = Rect::from_min_size(
-                    Pos2::new(x, rect.center().y - ICON_SIZE / 2.0),
-                    Vec2::splat(ICON_SIZE),
-                );
+            if let (Some(icon), Some(at)) = (icon, icon_at) {
                 paint_icon(&painter, icon, at, color(theme, look.icon_color));
-                x += icon_width;
             }
-            if let Some(text) = text {
-                let pos = Pos2::new(x, rect.center().y - text.size().y / 2.0);
-                painter.galley(pos, text, ink);
+            if let (Some(text), Some(at)) = (text, text_at) {
+                painter.galley(at.min, text, ink);
             }
             paint_focus(&painter, theme, rect, tokens::BUTTON_RADIUS, look.focus);
         }
         #[cfg(test)]
-        record(self.text, &response, Look::Button(look));
+        record_drawn(
+            self.text,
+            &response,
+            Look::Button(look),
+            union(icon_at, text_at),
+            false,
+        );
         response
     }
 }
@@ -486,6 +498,13 @@ impl Widget for PaintedCheckbox<'_> {
             Pos2::new(rect.left(), rect.center().y - BOX_SIZE / 2.0),
             Vec2::splat(BOX_SIZE),
         );
+        let label_at = Rect::from_min_size(
+            Pos2::new(
+                square.right() + ICON_GAP,
+                rect.center().y - text.size().y / 2.0,
+            ),
+            text.size(),
+        );
         if ui.is_rect_visible(rect) {
             let painter = painter_of(ui);
             paint_frame(
@@ -504,15 +523,17 @@ impl Widget for PaintedCheckbox<'_> {
                     color(theme, check),
                 );
             }
-            let pos = Pos2::new(
-                square.right() + ICON_GAP,
-                rect.center().y - text.size().y / 2.0,
-            );
-            painter.galley(pos, text, color(theme, look.label));
+            painter.galley(label_at.min, text, color(theme, look.label));
             paint_focus(&painter, theme, square, tokens::CHECKBOX_RADIUS, look.focus);
         }
         #[cfg(test)]
-        record(self.label, &response, Look::Checkbox(look));
+        record_drawn(
+            self.label,
+            &response,
+            Look::Checkbox(look),
+            Some(square.union(label_at)),
+            false,
+        );
         response
     }
 }
@@ -552,6 +573,22 @@ impl Widget for HotkeyField<'_> {
         response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, self.text));
         let focus = (enabled && response.has_focus()).then_some(FOCUS_OUTLINE);
         let rect = response.rect;
+        let dot_at = dot.map(|_| {
+            Rect::from_min_size(
+                Pos2::new(
+                    rect.left() + PADDING,
+                    rect.center().y - FIELD_DOT_SIZE / 2.0,
+                ),
+                Vec2::splat(FIELD_DOT_SIZE),
+            )
+        });
+        let text_at = Rect::from_min_size(
+            Pos2::new(
+                rect.left() + PADDING + dot_width,
+                rect.center().y - text.size().y / 2.0,
+            ),
+            text.size(),
+        );
         if ui.is_rect_visible(rect) {
             let painter = painter_of(ui);
             paint_frame(
@@ -562,21 +599,20 @@ impl Widget for HotkeyField<'_> {
                 self.look.fill(),
                 self.look.stroke(),
             );
-            let mut x = rect.left() + PADDING;
-            if let Some(dot) = dot {
-                let at = Rect::from_min_size(
-                    Pos2::new(x, rect.center().y - FIELD_DOT_SIZE / 2.0),
-                    Vec2::splat(FIELD_DOT_SIZE),
-                );
+            if let (Some(dot), Some(at)) = (dot, dot_at) {
                 paint_icon(&painter, Icon::Dot, at, color(theme, dot));
-                x += dot_width;
             }
-            let pos = Pos2::new(x, rect.center().y - text.size().y / 2.0);
-            painter.galley(pos, text, color(theme, self.look.text()));
+            painter.galley(text_at.min, text, color(theme, self.look.text()));
             paint_focus(&painter, theme, rect, tokens::FIELD_RADIUS, focus);
         }
         #[cfg(test)]
-        record(self.text, &response, Look::Hotkey(self.look));
+        record_drawn(
+            self.text,
+            &response,
+            Look::Hotkey(self.look),
+            union(dot_at, Some(text_at)),
+            elided.tooltip.is_some(),
+        );
         response
     }
 }
@@ -655,13 +691,19 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
         paint_focus(&outer, theme, rect, tokens::CHIP_RADIUS, focus);
     }
     #[cfg(test)]
-    record(
+    record_drawn(
         text,
         &response,
         Look::Chip {
             look,
             elided: was_elided,
         },
+        // The dot, the text and the chevron, before the clip.
+        Some(Rect::from_min_size(
+            Pos2::new(rect.left() + PADDING, rect.center().y - ICON_SIZE / 2.0),
+            Vec2::new(fixed - 2.0 * PADDING + text_width, ICON_SIZE),
+        )),
+        was_elided,
     );
     (response, was_elided)
 }
@@ -702,7 +744,7 @@ impl Widget for Link<'_> {
             paint_focus(&painter, theme, rect, 0, focus);
         }
         #[cfg(test)]
-        record(self.text, &response, Look::Link);
+        record_drawn(self.text, &response, Look::Link, Some(rect), false);
         response.on_hover_cursor(CursorIcon::PointingHand)
     }
 }
@@ -736,6 +778,8 @@ pub fn caption(ui: &mut Ui, text: &str, suffix: Option<&str>, hairline: bool) ->
         );
     }
     let galley = ui.painter().layout_job(job);
+    #[cfg(test)]
+    let room = ui.available_width();
     let width = if hairline {
         ui.available_width().max(galley.size().x)
     } else {
@@ -743,6 +787,20 @@ pub fn caption(ui: &mut Ui, text: &str, suffix: Option<&str>, hairline: bool) ->
     };
     let response = ui.allocate_response(Vec2::new(width, galley.size().y), Sense::hover());
     let rect = response.rect;
+    // The caption's room is what was left of its row, its text what it
+    // lays out.
+    #[cfg(test)]
+    {
+        let mut recorded = response.clone();
+        recorded.rect = Rect::from_min_size(rect.min, Vec2::new(room, rect.height()));
+        record_drawn(
+            text,
+            &recorded,
+            Look::Caption,
+            Some(Rect::from_min_size(rect.min, galley.size())),
+            galley.elided,
+        );
+    }
     if ui.is_rect_visible(rect) {
         let painter = painter_of(ui);
         let size = galley.size();
@@ -958,11 +1016,19 @@ pub fn message_text(ui: &mut Ui, text: &str, width: f32) -> (Response, bool) {
     let response = ui.allocate_response(Vec2::new(width, galley.size().y), Sense::hover());
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::labeled(Role::Label, enabled, text));
+    #[cfg(test)]
+    let content = Rect::from_min_size(response.rect.min, galley.size());
     if ui.is_rect_visible(response.rect) {
         painter_of(ui).galley(response.rect.min, galley, ink);
     }
     #[cfg(test)]
-    record(text, &response, Look::Message { elided, rows });
+    record_drawn(
+        text,
+        &response,
+        Look::Message { elided, rows },
+        Some(content),
+        elided,
+    );
     (response, elided)
 }
 
@@ -1075,6 +1141,11 @@ pub enum Look {
         elided: bool,
         rows: usize,
     },
+    /// A section caption; its rect is the room its row left it.
+    Caption,
+    /// A fixed label the view draws in a cell of its own (a volume row's
+    /// label); its rect is the cell.
+    Label,
 }
 
 /// One painted widget as a frame drew it, for the tests.
@@ -1087,6 +1158,12 @@ pub struct Record {
     pub rect: Rect,
     pub enabled: bool,
     pub look: Look,
+    /// The bounds of what the widget lays out inside its rect: the icon,
+    /// the dot or the box, and the whole drawn text (before any clip),
+    /// where it has text or an icon.
+    pub content: Option<Rect>,
+    /// Whether the drawn text is cut short of the widget's text.
+    pub elided: bool,
 }
 
 #[cfg(test)]
@@ -1098,6 +1175,11 @@ thread_local! {
 
 #[cfg(test)]
 fn record(label: &str, response: &Response, look: Look) {
+    record_drawn(label, response, look, None, false);
+}
+
+#[cfg(test)]
+fn record_drawn(label: &str, response: &Response, look: Look, content: Option<Rect>, elided: bool) {
     RECORDS.with(|records| {
         records.borrow_mut().push(Record {
             label: label.to_owned(),
@@ -1105,8 +1187,28 @@ fn record(label: &str, response: &Response, look: Look) {
             rect: response.rect,
             enabled: response.enabled(),
             look,
+            content,
+            elided,
         });
     });
+}
+
+/// Records a fixed label the view drew with egui's own label: `cell` is
+/// the room it was given, `text` the rect the label laid its text out in.
+#[cfg(test)]
+pub fn record_label(label: &str, response: &Response, cell: Rect) {
+    let mut recorded = response.clone();
+    recorded.rect = cell;
+    record_drawn(label, &recorded, Look::Label, Some(response.rect), false);
+}
+
+/// The smallest rect holding both, or either alone.
+#[cfg(test)]
+fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Forgets what earlier frames drew; the view calls it at the start of
@@ -1890,6 +1992,43 @@ mod tests {
         let (response, was) = result.expect("the chip ran");
         assert!(response.rect.width() <= 0.01, "{:?}", response.rect);
         assert!(was);
+    }
+
+    /// Each widget records the bounds of what it lays out and whether its
+    /// text was cut: a button's icon and text centred together, a too
+    /// narrow Play overflowing its rect, a field's dot and text, a
+    /// checkbox's box and label, and a caption in the room its row left.
+    #[test]
+    fn each_widget_records_its_content_and_elision() {
+        let ctx = context(egui::Theme::Light);
+        let (records, _) = run(&ctx, Vec::new(), |ui| {
+            ui.add(play_button(false, "Play").exact_width(56.0));
+            ui.add(play_button(false, "Играть").exact_width(56.0));
+            let armed = hotkey_field_look(FieldCapture::Armed, false, false, true);
+            ui.add(hotkey_field(armed, "Press a key…", 140.0));
+            let binding = hotkey_field_look(FieldCapture::None, false, false, true);
+            ui.add(hotkey_field(binding, "Ctrl+Alt+Shift+Win+PageDown", 80.0));
+            let mut on = false;
+            ui.add(checkbox(&mut on, "Box"));
+            caption(ui, "Sounds", Some("12"), false);
+        });
+        let inside = |record: &Record| {
+            let content = record.content.expect("content was recorded");
+            record.rect.contains_rect(content)
+        };
+        let [play, wide, armed, binding, boxed, caption] = records.as_slice() else {
+            panic!("six records: {records:?}");
+        };
+        assert!(inside(play) && !play.elided, "{play:?}");
+        let content = play.content.expect("Play's content");
+        assert!((content.center().x - play.rect.center().x).abs() < 0.01);
+        // Play's icon, its gap and the text: wider than 56 points.
+        assert!(!inside(wide), "{wide:?}");
+        assert!(inside(armed) && !armed.elided, "{armed:?}");
+        assert!(inside(binding) && binding.elided, "{binding:?}");
+        assert!(inside(boxed) && !boxed.elided, "{boxed:?}");
+        assert_eq!(caption.look, Look::Caption);
+        assert!(inside(caption) && !caption.elided, "{caption:?}");
     }
 
     #[test]

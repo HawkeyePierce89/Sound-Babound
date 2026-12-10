@@ -27,12 +27,10 @@ use crate::sound_list::ListChange;
 use crate::test_support::{en, read_only_config};
 use crate::text::Text;
 use crate::tray::IndicatorState;
-use crate::window::audition::{RunningAudition, SpawnError};
+use crate::window::audition::{AuditionError, RunningAudition, SpawnError};
 use crate::window::device_block::InstallActivity;
 use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
-use crate::window::layout::{
-    DEFAULT_SIZE, MIN_SIZE, MIN_SLIDER_WIDTH, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
-};
+use crate::window::layout::{DEFAULT_SIZE, MIN_SIZE, MIN_SLIDER_WIDTH, Size, Widths, list_width};
 use crate::window::style::{ButtonLook, ChipDot, ControlState};
 
 /// The chip's hint in English.
@@ -435,29 +433,36 @@ fn key(key: egui::Key, modifiers: egui::Modifiers) -> Event {
 /// every built-in label fits its name column without elision.
 #[test]
 fn the_built_in_labels_fit_the_default_size() {
+    for lang in [Lang::En, Lang::Ru] {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        // Two frames: the first one lays the panels out.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+
+        let columns = view.last_columns.unwrap();
+        let expected = columns_at(DEFAULT_SIZE.width, lang);
+        assert!(
+            (columns.name - expected.name).abs() < 1.0,
+            "{lang:?}: name column {} in the view, {} from the layout",
+            columns.name,
+            expected.name
+        );
+        let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
+        let listed: Vec<_> = config::listed_builtins().iter().collect();
+        assert_eq!(listed.len(), 12);
+        for entry in listed {
+            let elided = elide_end(entry.label, columns.name, measure(&ctx, &font));
+            assert_eq!(elided.tooltip, None, "{lang:?}: {} is elided", entry.label);
+        }
+    }
     let ctx = egui::Context::default();
     setup_context(&ctx);
     let mut host = FakeHost::of(config::DEFAULT_CONFIG);
     let mut view = view(&host);
-    // Two frames: the first one lays the panels out.
     frame(&ctx, &mut view, &mut host, Vec::new());
-    frame(&ctx, &mut view, &mut host, Vec::new());
-
-    let columns = view.last_columns.unwrap();
-    let expected = columns_at(DEFAULT_SIZE.width);
-    assert!(
-        (columns.name - expected.name).abs() < 1.0,
-        "name column {} in the view, {} from the layout",
-        columns.name,
-        expected.name
-    );
-    let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
-    let listed: Vec<_> = config::listed_builtins().iter().collect();
-    assert_eq!(listed.len(), 12);
-    for entry in listed {
-        let elided = elide_end(entry.label, columns.name, measure(&ctx, &font));
-        assert_eq!(elided.tooltip, None, "{} is elided", entry.label);
-    }
     // The default list shows every built-in, Rimshot first.
     let rows = view.model.rows();
     assert_eq!(rows[0].name, "Rimshot");
@@ -561,8 +566,8 @@ fn a_refused_edit_shows_on_the_message_line() {
     );
 }
 
-fn columns_at(window_width: f32) -> Columns {
-    columns(list_width(window_width))
+fn columns_at(window_width: f32, lang: Lang) -> Columns {
+    columns(list_width(window_width), lang)
 }
 
 #[test]
@@ -1284,23 +1289,25 @@ fn the_volume_texts_fit_their_cells() {
     let (ctx, _view) = volume_view(&mut host);
     let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
     let width = measure(&ctx, &font);
-    for control in CONTROLS {
-        // The English labels; the Russian widths are the layout's.
-        let label = en(volume_texts(control).0);
-        assert!(
-            width(label) <= VOLUME_LABEL_WIDTH,
-            "{label} is {} wide",
-            width(label)
-        );
-    }
     // The readouts are monospace.
     let mono = ctx.global_style().text_styles[&TextStyle::Monospace].clone();
     let mono_width = measure(&ctx, &mono);
-    assert!(
-        mono_width("400%") <= PERCENT_WIDTH,
-        "400% is {}",
-        mono_width("400%")
-    );
+    for lang in [Lang::En, Lang::Ru] {
+        let widths = Widths::of(lang);
+        for control in CONTROLS {
+            let label = volume_texts(control).0.render(lang);
+            assert!(
+                width(&label) <= widths.volume_label,
+                "{lang:?}: {label} is {} wide",
+                width(&label)
+            );
+        }
+        assert!(
+            mono_width("400%") <= widths.percent,
+            "{lang:?}: 400% is {}",
+            mono_width("400%")
+        );
+    }
 }
 
 /// The volume panel at the minimum size, without and with the
@@ -1715,6 +1722,59 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
                 }
                 crate::text::Paint::NotPainted => {}
             }
+        }
+    }
+    // The formatted error messages, in both languages: the message bar's
+    // (proportional) and the banner's inset (monospace), with real io,
+    // TOML and path details.
+    let load_errors = [
+        parse_error(
+            "TOML parse error at line 3, column 7\nexpected `=`",
+            "/Users/someone/Library/Application Support/sound-babound/config.toml",
+        ),
+        ConfigLoadError {
+            path: PathBuf::from("C:\\Users\\someone\\AppData\\Roaming\\config.toml"),
+            kind: ConfigLoadKind::Read("Access is denied. (os error 5)".to_owned()),
+        },
+    ];
+    for lang in Lang::ALL {
+        let mut messages = vec![
+            write_failure().text().render(lang),
+            read_only_config().text().render(lang),
+            EditFailure::Refused(Refusal::Broken).text().render(lang),
+            EditFailure::Refused(Refusal::NoConfigFile)
+                .text()
+                .render(lang),
+            EditFailure::Refused(Refusal::ShuttingDown)
+                .text()
+                .render(lang),
+            EditFailure::Mic(MicRefusal).text().render(lang),
+            AuditionError::CannotPlay {
+                name: "Ёжик «Тест»".to_owned(),
+                reason: crate::config::ResolveError::UnknownBuiltin {
+                    raw: "builtin:nope".to_owned(),
+                },
+            }
+            .text()
+            .render(lang),
+            AuditionError::Spawn(SpawnError::Start("No such file or directory".to_owned()))
+                .text()
+                .render(lang),
+            crate::window::audition::AuditionFailure::NoOutput {
+                status: "exit status: 1".to_owned(),
+            }
+            .render(lang),
+            crate::window::model::NotUtf8Path(PathBuf::from("/tmp/sound.wav"))
+                .text()
+                .render(lang),
+        ];
+        for error in &load_errors {
+            let banner = error.text().render(lang);
+            strings.push((banner, FontFamily::Monospace));
+            messages.push(EditFailure::Load(error.clone()).text().render(lang));
+        }
+        for message in messages {
+            strings.push((message, FontFamily::Proportional));
         }
     }
     // Hotkey labels show in the monospace field, and in problem lines.
@@ -4960,43 +5020,58 @@ enum PassPage {
     Settings,
 }
 
-/// A view at the minimum size in `theme` on `page`, with everything at
+/// A long configured binding: elided at its end in the hotkey column of
+/// both languages.
+const LONG_BINDING: &str = "Ctrl+Alt+Shift+Super+PageDown";
+
+/// The volumes, and one row with [`LONG_BINDING`].
+fn overloaded_config() -> String {
+    format!(
+        "{VOLUMES}\n[[sound]]\nname = \"Long\"\npath = \"builtin:demo\"\nhotkey = \"{LONG_BINDING}\"\n"
+    )
+}
+
+/// A view of `size` in `lang` and `theme` on `page`, with everything at
 /// once: the open report longer than its cap, the Wayland notice, the
-/// missing-device block, the post-install note and a message of several
-/// kilobytes.
+/// missing-device block, the post-install note, a message of several
+/// kilobytes and a row with a long binding.
 fn overloaded_view(
+    lang: Lang,
     theme: egui::Theme,
     page: PassPage,
+    size: Size,
 ) -> (egui::Context, WindowView<FakeSpawner>, FakeHost) {
     let ctx = themed(theme);
-    let mut host = FakeHost::of(VOLUMES);
+    let mut host = FakeHost::of(&overloaded_config());
     host.presence = Presence::Absent;
     host.note = Some(PostInstallNote::default());
     let wayland = ViewPlatform {
         hotkeys_supported: false,
+        lang,
         ..PLATFORM
     };
     let mut view = view_on(&host, wayland);
-    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
     if page == PassPage::Settings {
         view.carry_out(Intent::SwitchPage, &mut host);
     }
     view.carry_out(Intent::ToggleReport, &mut host);
-    frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
     assert!(view.probe_finished(probe_result(0, 60), Instant::now()));
     view.message = Some("could not decode the file ".repeat(200));
     for _ in 0..3 {
-        frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
+        frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
     }
     (ctx, view, host)
 }
 
 /// Scrolls the scroll area under `pos` down by `step` points per frame
-/// for `frames` frames, then lets it settle.
+/// for `frames` frames in a window of `size`, then lets it settle.
 fn scroll_down_at(
     ctx: &egui::Context,
     view: &mut WindowView<FakeSpawner>,
     host: &mut FakeHost,
+    size: Size,
     pos: egui::Pos2,
     step: f32,
     frames: usize,
@@ -5009,16 +5084,10 @@ fn scroll_down_at(
             source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
-        frame_sized(
-            ctx,
-            view,
-            host,
-            MIN_SIZE,
-            vec![Event::PointerMoved(pos), wheel],
-        );
+        frame_sized(ctx, view, host, size, vec![Event::PointerMoved(pos), wheel]);
     }
     for _ in 0..3 {
-        frame_sized(ctx, view, host, MIN_SIZE, Vec::new());
+        frame_sized(ctx, view, host, size, Vec::new());
     }
 }
 
@@ -5042,23 +5111,136 @@ impl EdgesSeen {
     }
 }
 
-/// The overloaded minimum size, in each theme, on the list page and on the
-/// settings page: the header, the volume panel, the toolbar and the
-/// message bar lie wholly inside the window; every scroll area's viewport
-/// does too; nothing reaches past the window's width; the list never
-/// scrolls horizontally; the sliders keep their minimum width; and the
-/// report, the notices, the list and the settings each scroll to their
-/// last item.
-#[test]
-fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
-    let window =
-        egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(MIN_SIZE.width, MIN_SIZE.height));
+/// The fixed controls the last frame drew, checked: each one's text (and
+/// its icon, dot or box) lies inside the control, and none is elided but
+/// the long binding (which must be), the chip (whose tooltip then leads
+/// with its full text) and the message bar's text. Nothing reaches past
+/// the window's width. Returns the hotkey fields' texts and whether each
+/// was elided.
+fn assert_fixed_controls(
+    at: &str,
+    view: &WindowView<FakeSpawner>,
+    size: Size,
+) -> Vec<(String, bool)> {
+    let mut fields = Vec::new();
+    for record in widgets::records() {
+        let label = &record.label;
+        assert!(
+            record.rect.left() >= -0.5 && record.rect.right() <= size.width + 0.5,
+            "{at}: {label:?} at {:?}",
+            record.rect
+        );
+        let chip = matches!(record.look, widgets::Look::Chip { .. });
+        if let Some(content) = record.content {
+            // An elided chip may clip its fixed parts; its rect stays in
+            // the window, and the tooltip carries the text.
+            if !(chip && record.elided) {
+                assert!(
+                    record.rect.expand(0.5).contains_rect(content),
+                    "{at}: {label:?} lays out {content:?} in {:?}",
+                    record.rect
+                );
+            }
+        }
+        match record.look {
+            widgets::Look::Hotkey(_) => {
+                fields.push((label.clone(), record.elided));
+                if label == &hotkey_label(LONG_BINDING, PLATFORM.style) {
+                    assert!(record.elided, "{at}: the long binding is elided");
+                } else {
+                    assert!(!record.elided, "{at}: {label:?} is elided");
+                }
+            }
+            widgets::Look::Chip { elided, .. } => {
+                assert_eq!(elided, record.elided, "{at}");
+                if elided {
+                    let tooltip = view.last_chip_tooltip.as_deref().unwrap_or_default();
+                    assert!(
+                        tooltip.starts_with(label.as_str()),
+                        "{at}: the chip's tooltip {tooltip:?} for {label:?}"
+                    );
+                }
+            }
+            widgets::Look::Message { .. } => {}
+            _ => assert!(!record.elided, "{at}: {label:?} is elided"),
+        }
+    }
+    fields
+}
+
+/// Drives a capture of `target` through its two states and checks each
+/// frame's fixed controls; the field shows "Waiting…", then "Press a
+/// key…", never elided.
+fn assert_capture_prompts(
+    at: &str,
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    target: CaptureTarget,
+    lang: Lang,
+) {
+    view.carry_out(Intent::Capture(target), host);
+    frame_sized(ctx, view, host, size, Vec::new());
+    let waiting = Text::HotkeyWaiting.render(lang);
+    let fields = assert_fixed_controls(at, view, size);
+    assert!(
+        fields.contains(&(waiting.clone(), false)),
+        "{at}: {waiting:?} in {fields:?}"
+    );
+    let id = *host.suspended.last().expect("the capture suspended");
+    assert!(view.capture_ack(id), "{at}");
+    frame_sized(ctx, view, host, size, Vec::new());
+    let press = Text::HotkeyPressAKey.render(lang);
+    let fields = assert_fixed_controls(at, view, size);
+    assert!(
+        fields.contains(&(press.clone(), false)),
+        "{at}: {press:?} in {fields:?}"
+    );
+}
+
+/// The layout matrix for `lang` at `size`, in each theme, on the list
+/// page and on the settings page, with the block, the note, a long
+/// report, a long message and a long binding: the header, the volume
+/// panel, the toolbar and the message bar lie wholly inside the window;
+/// every scroll area's viewport does too; nothing reaches past the
+/// window's width; every fixed control's text lies inside it and none is
+/// elided; the list never scrolls horizontally; the sliders keep their
+/// minimum width at the minimum size; the report, the notices, the list
+/// and the settings each scroll to their last item; and both capture
+/// prompts, on a row and on the Stop all field, show whole.
+fn assert_layout_matrix(lang: Lang, size: Size) {
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(size.width, size.height));
     let inside = |rect: egui::Rect| window.expand(0.5).contains_rect(rect);
     for theme in THEMES {
         for page in [PassPage::List, PassPage::Settings] {
-            let at = format!("{theme:?} {page:?}");
-            let (ctx, mut view, mut host) = overloaded_view(theme, page);
-            let shapes = painted_frame(&ctx, &mut view, &mut host, MIN_SIZE);
+            let at = format!("{lang:?} {theme:?} {page:?} {}x{}", size.width, size.height);
+            let (ctx, mut view, mut host) = overloaded_view(lang, theme, page, size);
+            let shapes = painted_frame(&ctx, &mut view, &mut host, size);
+            let fields = assert_fixed_controls(&at, &view, size);
+            if page == PassPage::List {
+                let long = hotkey_label(LONG_BINDING, PLATFORM.style);
+                assert!(fields.contains(&(long, true)), "{at}: {fields:?}");
+                // The volume labels and the captions were recorded.
+                let records = widgets::records();
+                for control in CONTROLS {
+                    let label = volume_texts(control).0.render(lang);
+                    assert!(
+                        records
+                            .iter()
+                            .any(|record| record.label == label
+                                && record.look == widgets::Look::Label),
+                        "{at}: {label}"
+                    );
+                }
+                assert!(
+                    records
+                        .iter()
+                        .any(|record| record.look == widgets::Look::Caption
+                            && record.label == Text::ListCaption.render(lang)),
+                    "{at}: the list caption"
+                );
+            }
 
             // The fixed parts.
             let header = view.last_header.expect("the header was drawn");
@@ -5117,29 +5299,20 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
             assert!(notices.top() >= header.bottom() - 0.5, "{at}");
             assert!(page_rect.top() >= notices.bottom() - 0.5, "{at}");
 
-            // Nothing reaches past the window's width: no painted widget
-            // and no text.
-            for record in widgets::records() {
-                assert!(
-                    record.rect.left() >= -0.5 && record.rect.right() <= MIN_SIZE.width + 0.5,
-                    "{at}: {:?} at {:?}",
-                    record.label,
-                    record.rect
-                );
-            }
+            // Nothing reaches past the window's width: no text either.
             for (clip, shape) in &shapes {
                 if let egui::Shape::Text(text) = shape {
                     let rect = text.visual_bounding_rect().intersect(*clip);
                     if rect.is_positive() {
                         assert!(
-                            rect.right() <= MIN_SIZE.width + 0.5,
+                            rect.right() <= size.width + 0.5,
                             "{at}: {:?} at {rect:?}",
                             text.galley.text()
                         );
                     }
                     let unclipped = text.visual_bounding_rect();
                     assert!(
-                        unclipped.right() <= MIN_SIZE.width + 0.5,
+                        unclipped.right() <= size.width + 0.5,
                         "{at}: {:?} ends at {}",
                         text.galley.text(),
                         unclipped.right()
@@ -5151,6 +5324,8 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
             // width, and every row lies within the viewport's width.
             if page == PassPage::List {
                 let columns = view.last_columns.expect("the columns");
+                assert_eq!(columns.play, Widths::of(lang).play, "{at}");
+                assert_eq!(columns.hotkey, Widths::of(lang).hotkey, "{at}");
                 assert!(
                     columns.total() <= page_rect.width() + 0.5,
                     "{at}: {columns:?} in {page_rect:?}"
@@ -5172,6 +5347,7 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                 &ctx,
                 &mut view,
                 &mut host,
+                size,
                 report.viewport.center(),
                 200.0,
                 20,
@@ -5192,7 +5368,10 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                 let (_, dismiss) = view.last_note.clone().expect("the note");
                 button_seen.see(button, notices);
                 dismiss_seen.see(dismiss, notices);
-                scroll_down_at(&ctx, &mut view, &mut host, notices.center(), 5.0, 1);
+                if button_seen.both() && dismiss_seen.both() {
+                    break;
+                }
+                scroll_down_at(&ctx, &mut view, &mut host, size, notices.center(), 5.0, 1);
             }
             assert!(
                 button_seen.both(),
@@ -5206,7 +5385,7 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
             match page {
                 PassPage::List => {
                     let list = view.last_list_rect.expect("the list");
-                    scroll_down_at(&ctx, &mut view, &mut host, list.center(), 200.0, 40);
+                    scroll_down_at(&ctx, &mut view, &mut host, size, list.center(), 200.0, 40);
                     let list = view.last_list_rect.expect("the list");
                     let last = view.last_rows.last().expect("rows").line;
                     assert!(
@@ -5217,7 +5396,15 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                 }
                 PassPage::Settings => {
                     let viewport = view.last_settings.as_ref().expect("settings").viewport;
-                    scroll_down_at(&ctx, &mut view, &mut host, viewport.center(), 200.0, 40);
+                    scroll_down_at(
+                        &ctx,
+                        &mut view,
+                        &mut host,
+                        size,
+                        viewport.center(),
+                        200.0,
+                        40,
+                    );
                     let settings = view.last_settings.clone().expect("settings");
                     assert!(
                         settings.card.bottom() <= settings.viewport.bottom() + 0.5,
@@ -5227,8 +5414,36 @@ fn everything_fits_and_scrolls_at_the_overloaded_minimum_size() {
                     );
                 }
             }
+
+            // Both capture prompts, on the long binding's row (the
+            // narrowest field's text) and on the Stop all field.
+            let target = match page {
+                PassPage::List => CaptureTarget::Sound(row_id(&view, "Long")),
+                PassPage::Settings => CaptureTarget::StopAll,
+            };
+            assert_capture_prompts(&at, &ctx, &mut view, &mut host, size, target, lang);
         }
     }
+}
+
+#[test]
+fn the_layout_matrix_holds_in_english_at_the_minimum_size() {
+    assert_layout_matrix(Lang::En, MIN_SIZE);
+}
+
+#[test]
+fn the_layout_matrix_holds_in_english_at_the_default_size() {
+    assert_layout_matrix(Lang::En, DEFAULT_SIZE);
+}
+
+#[test]
+fn the_layout_matrix_holds_in_russian_at_the_minimum_size() {
+    assert_layout_matrix(Lang::Ru, MIN_SIZE);
+}
+
+#[test]
+fn the_layout_matrix_holds_in_russian_at_the_default_size() {
+    assert_layout_matrix(Lang::Ru, DEFAULT_SIZE);
 }
 
 /// At the overloaded minimum size with a broken config and the macOS
@@ -5276,7 +5491,15 @@ fn the_banner_and_the_driver_block_stay_reachable_at_the_minimum_size() {
             reload_seen.see(reload, notices);
             button_seen.see(button, notices);
             dismiss_seen.see(dismiss, notices);
-            scroll_down_at(&ctx, &mut view, &mut host, notices.center(), 5.0, 1);
+            scroll_down_at(
+                &ctx,
+                &mut view,
+                &mut host,
+                MIN_SIZE,
+                notices.center(),
+                5.0,
+                1,
+            );
         }
         assert!(reload_seen.both(), "{theme:?}: Reload came into view");
         assert!(
