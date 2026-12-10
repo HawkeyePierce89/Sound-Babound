@@ -331,6 +331,52 @@ mod tests {
         }
     }
 
+    /// A work root that cannot be listed fails the attempt with the bare
+    /// OS error, before anything is created or launched; the startup
+    /// cleanup only logs it.
+    #[test]
+    fn an_unreadable_work_root_fails_the_cleanup_with_the_bare_os_error() {
+        use crate::install::os_error::OsStep;
+        use crate::lang::Lang;
+
+        let tmp = TempDir::new("runner-root-file");
+        let os = FakeOs::new(tmp.path());
+        let root = os.work_root().unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+
+        let steps = steps(&os, &clean_pack(), 1);
+        let [Step::Failed(FailReason::Cleanup(error))] = steps.as_slice() else {
+            panic!("not a cleanup failure: {steps:?}");
+        };
+        assert_eq!(error.what, OsStep::Os);
+        let os_text = error.os.clone().expect("the OS's text");
+        assert!(!os_text.is_empty());
+        let reason = FailReason::Cleanup(error.clone());
+        assert_eq!(
+            reason.to_string(),
+            format!("cannot clean up an earlier attempt: {os_text}")
+        );
+        assert_eq!(
+            reason.text().render(Lang::Ru),
+            format!("не удалось убрать следы прошлой попытки: {os_text}")
+        );
+        assert!(os.launches().is_empty());
+        assert!(!os.machine_locked());
+
+        let events = Mutex::new(Vec::new());
+        let logs = crate::test_support::capture_logs(|| {
+            cleanup(&os, &|e: InstallEvent| events.lock().unwrap().push(e.step));
+        });
+        assert!(events.into_inner().unwrap().is_empty());
+        assert_eq!(
+            logs,
+            [format!(
+                "WARN cannot clean up earlier VB-CABLE install attempts: {os_text}"
+            )]
+        );
+    }
+
     #[test]
     fn a_clean_attempt_launches_the_pinned_setup_and_cleans_up() {
         let tmp = TempDir::new("runner-happy");

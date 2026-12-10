@@ -656,11 +656,18 @@ mod tests {
             for index in 0..fields {
                 let probed = sample.text.probed(index);
                 assert_ne!(probed, sample.text, "{} field {index}", sample.name);
-                // Only that field changed.
-                let before = sample.text.values(Lang::En);
-                let after = probed.values(Lang::En);
-                for (other, (a, b)) in before.iter().zip(&after).enumerate() {
-                    assert_eq!(a == b, other != index, "{} field {other}", sample.name);
+                // Only that field's rendering changed, in each language.
+                for lang in Lang::ALL {
+                    let before = sample.text.values(lang);
+                    let after = probed.values(lang);
+                    for (other, (a, b)) in before.iter().zip(&after).enumerate() {
+                        assert_eq!(
+                            a == b,
+                            other != index,
+                            "{lang:?} {} field {other}",
+                            sample.name
+                        );
+                    }
                 }
             }
             // An index past the last field changes nothing.

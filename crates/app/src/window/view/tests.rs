@@ -3515,7 +3515,23 @@ fn at_the_default_size_russian_shows_whole_what_english_does() {
         }
     }
     // Every status but the denied and the unavailable microphone.
-    assert_eq!(whole_in_english, every_indicator_input().len() - 6);
+    let denied_or_unavailable = every_indicator_input()
+        .iter()
+        .filter(|(_, status)| {
+            matches!(
+                status,
+                MicStatus::Active {
+                    capture: CaptureStatus::Disabled | CaptureStatus::Unavailable { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(denied_or_unavailable > 0);
+    assert_eq!(
+        whole_in_english,
+        every_indicator_input().len() - denied_or_unavailable
+    );
 }
 
 /// Each language's chip room holds its labels whole, measured in the

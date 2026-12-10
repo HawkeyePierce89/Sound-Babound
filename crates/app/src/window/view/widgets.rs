@@ -637,9 +637,8 @@ impl Widget for HotkeyField<'_> {
 pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Response, bool) {
     let theme = theme_of(ui);
     let font = TextStyle::Button.resolve(ui.style());
-    let fixed = CHIP_FIXED;
     let max_width = max_width.max(0.0);
-    let room = (max_width - fixed).max(0.0);
+    let room = (max_width - CHIP_FIXED).max(0.0);
     let elided = elide_end(text, room, measure(ui, &font));
     let mut was_elided = elided.tooltip.is_some();
     let laid_out = galley(ui, &elided.text, font);
@@ -652,7 +651,7 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
         None
     };
     let text_width = shown.as_ref().map_or(0.0, |galley| galley.size().x);
-    let width = (fixed + text_width).min(max_width);
+    let width = (CHIP_FIXED + text_width).min(max_width);
     let response = ui.allocate_response(Vec2::new(width, CONTROL_HEIGHT), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
@@ -678,7 +677,8 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
         .as_ref()
         .zip(text_at)
         .map(|(shown, at)| (shown.text().to_owned(), at));
-    if ui.is_rect_visible(rect) {
+    let visible = ui.is_rect_visible(rect);
+    if visible {
         let outer = painter_of(ui);
         let painter = outer.with_clip_rect(rect);
         paint_frame(
@@ -718,15 +718,18 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
             // The dot, the text and the chevron, before the clip.
             Some(Rect::from_min_size(
                 Pos2::new(rect.left() + PADDING, rect.center().y - ICON_SIZE / 2.0),
-                Vec2::new(fixed - 2.0 * PADDING + text_width, ICON_SIZE),
+                Vec2::new(CHIP_FIXED - 2.0 * PADDING + text_width, ICON_SIZE),
             )),
             was_elided,
         );
-        record_chip_paint(ChipPaint {
-            text: painted_text,
-            dot,
-            chevron: chevron_at,
-        });
+        // Only what was painted: a chip out of view has no paint.
+        if visible {
+            record_chip_paint(ChipPaint {
+                text: painted_text,
+                dot,
+                chevron: chevron_at,
+            });
+        }
     }
     (response, was_elided)
 }
