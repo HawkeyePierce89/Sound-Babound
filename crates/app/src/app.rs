@@ -38,9 +38,10 @@ use crate::config_edit::{ConfigEdit, EditFailure};
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
 use crate::install::ElevationOwner;
-use crate::install::driver::DriverPayload;
+use crate::install::driver::{DriverBackend, DriverPayload};
 use crate::install::driver_flow::{DriverEvent, DriverFlow, DriverStep};
 use crate::install::driver_runner;
+use crate::install::fail::FailReason;
 use crate::install::flow::{Effect, InstallFlow, InstallView};
 use crate::install::manifest::verify_tree;
 use crate::install::note::NoteStore;
@@ -325,7 +326,7 @@ enum InstallKind {
     Driver,
 }
 
-fn install_kind(setup: DeviceSetup) -> InstallKind {
+fn install_kind(setup: &DeviceSetup) -> InstallKind {
     match setup {
         DeviceSetup::Driver { .. } => InstallKind::Driver,
         DeviceSetup::VbCable | DeviceSetup::Hint(_) => InstallKind::VbCable,
@@ -344,8 +345,49 @@ trait EffectSteps {
 
 /// The steps a driver runner that could not start sends for it, `reason`
 /// being why: its result, then its end, so the flow offers the button again.
-fn unstarted_runner(reason: String) -> [DriverStep; 2] {
+fn unstarted_runner(reason: FailReason) -> [DriverStep; 2] {
     [DriverStep::Failed(reason), DriverStep::Finished]
+}
+
+/// Logs a driver install step, in English whatever the UI language: a
+/// failure at error, an unknown result at warn, the rest at info (`?step`,
+/// so a stopped transaction reads `NotCommitted("copy")`).
+fn log_driver_step(event: &DriverEvent) {
+    match &event.step {
+        DriverStep::Failed(reason) => {
+            tracing::error!("the Sound-Babound Mic driver install failed: {reason}")
+        }
+        DriverStep::Unknown(cause) => {
+            tracing::warn!("the Sound-Babound Mic driver install's result is unknown: {cause}")
+        }
+        step => tracing::info!(
+            attempt = event.attempt,
+            ?step,
+            "Sound-Babound Mic driver install"
+        ),
+    }
+}
+
+/// Logs a VB-CABLE install step, in English whatever the UI language: a
+/// failure at error, the setup's exit at info, the rest at debug.
+fn log_install_step(event: &InstallEvent) {
+    match &event.step {
+        Step::Failed(reason) => tracing::error!("the VB-CABLE install failed: {reason}"),
+        Step::Exited(code) => tracing::info!(code, "the VB-CABLE setup exited"),
+        step => tracing::debug!(attempt = event.attempt, ?step, "VB-CABLE install"),
+    }
+}
+
+/// Why the driver install could not start its runner, if it could not:
+/// no backend, no payload, or no thread.
+fn start_driver_runner(
+    backend: Option<Box<dyn DriverBackend>>,
+    payload: Option<DriverPayload>,
+    run: impl FnOnce(Box<dyn DriverBackend>, DriverPayload) -> std::io::Result<()>,
+) -> Result<(), FailReason> {
+    let backend = backend.ok_or(FailReason::DriverUnavailable)?;
+    let payload = payload.ok_or(FailReason::NoPayload)?;
+    run(backend, payload).map_err(|err| FailReason::NoThread(err.to_string()))
 }
 
 /// Carries out the effects of the flow of `kind`, in order. `Run` is not
@@ -600,7 +642,7 @@ impl Shell {
 
     /// The install the window shows: the platform's.
     fn install_view(&self) -> InstallView {
-        match install_kind(self.setup) {
+        match install_kind(&self.setup) {
             InstallKind::VbCable => self.install.view(),
             InstallKind::Driver => self.driver.view(),
         }
@@ -608,7 +650,7 @@ impl Shell {
 
     /// The install button: a new attempt of the platform's install.
     fn start_install(&mut self) {
-        match install_kind(self.setup) {
+        match install_kind(&self.setup) {
             InstallKind::VbCable => self.start_vbcable_install(),
             InstallKind::Driver => self.start_driver_install(),
         }
@@ -631,20 +673,17 @@ impl Shell {
         };
         tracing::info!(attempt, "installing the Sound-Babound Mic driver");
         let proxy = self.proxy.clone();
-        let started = (|| -> Result<()> {
-            let backend = platform::driver_backend()
-                .context("the driver install is not available on this system")?;
-            let payload = self
-                .driver_payload
-                .clone()
-                .context("this app carries no installable driver")?;
-            driver_runner::run_attempt(backend, payload, verify_tree, attempt, move |event| {
-                let _ = proxy.send_event(UserEvent::DriverInstall(event));
-            })
-            .context("cannot start the install thread")
-        })();
-        if let Err(err) = started {
-            for step in unstarted_runner(format!("{err:#}")) {
+        let started = start_driver_runner(
+            platform::driver_backend(),
+            self.driver_payload.clone(),
+            |backend, payload| {
+                driver_runner::run_attempt(backend, payload, verify_tree, attempt, move |event| {
+                    let _ = proxy.send_event(UserEvent::DriverInstall(event));
+                })
+            },
+        );
+        if let Err(reason) = started {
+            for step in unstarted_runner(reason) {
                 self.on_driver_install(DriverEvent { attempt, step });
             }
         }
@@ -653,19 +692,7 @@ impl Shell {
 
     /// A step of a driver install attempt.
     fn on_driver_install(&mut self, event: DriverEvent) {
-        match &event.step {
-            DriverStep::Failed(reason) => {
-                tracing::error!("the Sound-Babound Mic driver install failed: {reason}")
-            }
-            DriverStep::Unknown(diagnostic) => tracing::warn!(
-                "the Sound-Babound Mic driver install's result is unknown: {diagnostic}"
-            ),
-            step => tracing::info!(
-                attempt = event.attempt,
-                ?step,
-                "Sound-Babound Mic driver install"
-            ),
-        }
+        log_driver_step(&event);
         let effects = self.driver.event(event, Instant::now());
         self.install_effects(InstallKind::Driver, effects);
     }
@@ -680,21 +707,21 @@ impl Shell {
         };
         tracing::info!(attempt, "installing VB-CABLE");
         let proxy = self.proxy.clone();
-        let started = (|| -> Result<()> {
-            let os = platform::installer_os()
-                .context("the one-click install is not available on this system")?;
-            let pack = install::embedded_pack().context("this build has no VB-CABLE pack")?;
-            let pin = install::release_pin()?;
+        let started = (|| -> Result<(), FailReason> {
+            let os = platform::installer_os().ok_or(FailReason::OneClickUnavailable)?;
+            let pack = install::embedded_pack().ok_or(FailReason::NoPack)?;
+            let pin =
+                install::release_pin().map_err(|err| FailReason::BadPin(format!("{err:#}")))?;
             let owner = self.elevation_owner.clone();
             runner::run_attempt(os, pack, pin, owner, attempt, move |event| {
                 let _ = proxy.send_event(UserEvent::Install(event));
             })
-            .context("cannot start the install thread")
+            .map_err(|err| FailReason::NoThread(err.to_string()))
         })();
-        if let Err(err) = started {
+        if let Err(reason) = started {
             self.on_install(InstallEvent {
                 attempt,
-                step: Step::Failed(format!("{err:#}")),
+                step: Step::Failed(reason),
             });
         }
         self.set_presence_pace();
@@ -702,11 +729,7 @@ impl Shell {
 
     /// A step of an install attempt.
     fn on_install(&mut self, event: InstallEvent) {
-        match &event.step {
-            Step::Failed(reason) => tracing::error!("the VB-CABLE install failed: {reason}"),
-            Step::Exited(code) => tracing::info!(code, "the VB-CABLE setup exited"),
-            step => tracing::debug!(attempt = event.attempt, ?step, "VB-CABLE install"),
-        }
+        log_install_step(&event);
         let effects = self.install.event(event, Instant::now());
         self.install_effects(InstallKind::VbCable, effects);
     }
@@ -732,7 +755,6 @@ impl Shell {
             Ok(()) => tracing::info!("{device} is installed; Mic to call is on"),
             Err(err) => log_enable_failure(err),
         }
-        let result = result.map_err(|err| format!("{err:#}"));
         match kind {
             InstallKind::VbCable => self.install.enable_result(result),
             InstallKind::Driver => self.driver.enable_result(result),
@@ -764,14 +786,14 @@ impl Shell {
     /// The post-install note, while it shows: with the platform's install's
     /// failed auto-enable, and whether the mic is on with its capture denied.
     fn post_install_note(&self) -> Option<PostInstallNote> {
-        let enable_error = match install_kind(self.setup) {
+        let enable_error = match install_kind(&self.setup) {
             InstallKind::VbCable => self.install.enable_error(),
             InstallKind::Driver => self.driver.enable_error(),
         };
         self.note
             .shows(&self.controller.map().mic().target(), self.presence.state())
             .then(|| PostInstallNote {
-                enable_error: enable_error.map(str::to_owned),
+                enable_error: enable_error.cloned(),
                 capture_denied: self.controller.capture_denied(),
             })
     }
@@ -905,7 +927,7 @@ impl Shell {
         let label_changed = self.mic_line.update(
             &status,
             platform::virtual_mic_not_found(),
-            platform::virtual_mic_hint(),
+            &platform::virtual_mic_hint(),
         );
         if status_changed {
             self.last_mic_status = status;
@@ -1627,6 +1649,7 @@ fn open_config_folder() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::Text;
 
     #[test]
     fn failed_edits_and_reloads_log_the_same_english_in_both_languages() {
@@ -1868,11 +1891,16 @@ mod tests {
     #[test]
     fn the_platform_setup_picks_the_install() {
         assert_eq!(
-            install_kind(DeviceSetup::Driver { hint: "x" }),
+            install_kind(&DeviceSetup::Driver {
+                hint: Text::MicHintMacos
+            }),
             InstallKind::Driver
         );
-        assert_eq!(install_kind(DeviceSetup::VbCable), InstallKind::VbCable);
-        assert_eq!(install_kind(DeviceSetup::Hint("x")), InstallKind::VbCable);
+        assert_eq!(install_kind(&DeviceSetup::VbCable), InstallKind::VbCable);
+        assert_eq!(
+            install_kind(&DeviceSetup::Hint(Text::MicHintLinux)),
+            InstallKind::VbCable
+        );
     }
 
     /// Records the shell's effect steps in order.
@@ -1945,6 +1973,94 @@ mod tests {
         assert_eq!(steps.0, ["note", "fresh", "enable Driver"]);
     }
 
+    /// A failed step gives the block's line in the window's language and the
+    /// same English log line, whatever the language.
+    #[test]
+    fn a_failed_install_step_logs_english_and_shows_the_window_s_language() {
+        use crate::install::driver::{Excerpt, TxStep, UnknownCause};
+        use crate::install::flow::{InstallState, OfferNote};
+        use crate::test_support::capture_logs;
+        use crate::window::device_block;
+
+        let cases = [
+            (
+                DriverStep::NotCommitted(TxStep::Copy),
+                OfferNote::NotCommitted(TxStep::Copy),
+                "INFO Sound-Babound Mic driver install attempt=1 step=NotCommitted(\"copy\")",
+                "Установка остановилась на шаге «копирование». Ничего не изменено: \
+                 установленный драйвер оставлен как был.",
+            ),
+            (
+                DriverStep::Failed(FailReason::CannotStart("no osascript".to_owned())),
+                OfferNote::Failed(FailReason::CannotStart("no osascript".to_owned())),
+                "ERROR the Sound-Babound Mic driver install failed: cannot start the installer: \
+                 no osascript",
+                "Установка не удалась: не удалось запустить установщик: no osascript",
+            ),
+            (
+                DriverStep::Unknown(UnknownCause::Exited {
+                    code: 1,
+                    excerpt: Excerpt("execution error".to_owned()),
+                }),
+                OfferNote::Unknown(UnknownCause::Exited {
+                    code: 1,
+                    excerpt: Excerpt("execution error".to_owned()),
+                }),
+                "WARN the Sound-Babound Mic driver install's result is unknown: the installer \
+                 exited with code 1: execution error",
+                "Результат установщика неизвестен, поэтому неизвестно, были ли скопированы \
+                 файлы драйвера: установщик завершился с кодом 1: execution error",
+            ),
+        ];
+        for (step, note, log, russian) in cases {
+            for lang in [Lang::En, Lang::Ru] {
+                let event = DriverEvent {
+                    attempt: 1,
+                    step: step.clone(),
+                };
+                assert_eq!(capture_logs(|| log_driver_step(&event)), [log], "{lang:?}");
+                let view = InstallView {
+                    state: InstallState::Offer { note: note.clone() },
+                    running: false,
+                };
+                let lines = device_block::install_lines(&view, lang);
+                let english = device_block::install_lines(&view, Lang::En);
+                assert_eq!(lines.lines.len(), 1);
+                let expected = match lang {
+                    Lang::En => english.lines[0].text.clone(),
+                    Lang::Ru => russian.to_owned(),
+                };
+                assert_eq!(lines.lines[0].text, expected, "{lang:?}");
+            }
+        }
+        // The VB-CABLE step handler's log, the same in both languages.
+        for _lang in [Lang::En, Lang::Ru] {
+            let event = InstallEvent {
+                attempt: 2,
+                step: Step::Failed(FailReason::NoFolder("denied".to_owned())),
+            };
+            assert_eq!(
+                capture_logs(|| log_install_step(&event)),
+                ["ERROR the VB-CABLE install failed: no install folder: denied"]
+            );
+        }
+    }
+
+    #[test]
+    fn an_unstarted_driver_runner_names_why() {
+        let never = |_: Box<dyn DriverBackend>, _: DriverPayload| -> std::io::Result<()> {
+            panic!("nothing to run")
+        };
+        assert_eq!(
+            start_driver_runner(None, None, never),
+            Err(FailReason::DriverUnavailable)
+        );
+        assert_eq!(
+            FailReason::DriverUnavailable.to_string(),
+            "the driver install is not available on this system"
+        );
+    }
+
     #[test]
     fn a_driver_runner_that_cannot_start_ends_the_attempt() {
         use crate::config::MicConfig;
@@ -1960,13 +2076,13 @@ mod tests {
             panic!("the click starts an attempt");
         };
         let now = Instant::now();
-        for step in unstarted_runner("no backend".into()) {
+        for step in unstarted_runner(FailReason::DriverUnavailable) {
             assert!(driver.event(DriverEvent { attempt, step }, now).is_empty());
         }
         assert_eq!(
             driver.view().state,
             InstallState::Offer {
-                note: OfferNote::Failed("no backend".into())
+                note: OfferNote::Failed(FailReason::DriverUnavailable)
             }
         );
         assert!(!driver.attempt_running());

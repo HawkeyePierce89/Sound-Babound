@@ -178,9 +178,8 @@ pub fn system_language() -> Lang {
 }
 
 /// What the user does to get the virtual microphone.
-pub fn virtual_mic_hint() -> &'static str {
-    "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), then choose \
-     \"Sound-Babound Mic\" as the microphone in the call app"
+pub fn virtual_mic_hint() -> Text {
+    Text::MicHintMacos
 }
 
 /// How the user gets the virtual microphone: the driver the app bundle
@@ -331,8 +330,19 @@ mod tests {
             ["Sound-Babound Mic"]
         );
         assert_eq!(virtual_input_exclusions("BlackHole"), ["BlackHole"]);
-        assert!(virtual_mic_hint().contains("scripts/install-driver-macos.sh"));
-        assert!(virtual_mic_hint().contains("\"Sound-Babound Mic\" as the microphone"));
+        assert_eq!(virtual_mic_hint(), Text::MicHintMacos);
+        let hint = virtual_mic_hint().render(Lang::En);
+        assert!(hint.contains("scripts/install-driver-macos.sh"), "{hint}");
+        assert!(
+            hint.contains("\"Sound-Babound Mic\" as the microphone"),
+            "{hint}"
+        );
+        let hint = virtual_mic_hint().render(Lang::Ru);
+        assert!(hint.contains("scripts/install-driver-macos.sh"), "{hint}");
+        assert!(
+            hint.contains("«Sound-Babound Mic» в качестве микрофона"),
+            "{hint}"
+        );
         assert_eq!(
             virtual_device_setup(),
             DeviceSetup::Driver {

@@ -312,17 +312,17 @@ Five things carry the design:
 
 - Modify: `crates/app/src/install/{runner,archive,manifest,driver,driver_runner,driver_flow,flow,note}.rs`, `crates/app/src/window/device_block.rs`, `crates/app/src/platform/{mod,macos,windows,linux}.rs` (`virtual_mic_hint`, `DeviceSetup`), `crates/app/src/app.rs`, `crates/app/src/text/*`
 
-- [ ] `FailReason`, one enum for the runners' failures, each with its typed values and an io or OS detail kept as text:
+- [x] `FailReason`, one enum for the runners' failures, each with its typed values and an io or OS detail kept as text:
   - the VB-CABLE runner: lock, cleanup, no folder, create folder, `Pack(PackError)`, launch (detail), lost track (detail);
   - the driver runner: broken manifest (detail), no longer matches (`Mismatch`), non-UTF-8 path, cannot start (detail);
   - the app's unstarted cases: not available, no payload, no thread (detail).
 
   `PackError` and `NameProblem` (and the manifest's `Mismatch`) render through the catalogue. Their `Display` stays today's text.
 
-- [ ] Add `text::ru_plural(n, one, few, many)`. It is used for every count inside a Russian sentence (`TooManyEntries { count, max }`, `TooLarge { max }` bytes, the manifest's lengths, anything else found). Test it at 0, 1, 2, 5, 11, 12, 21, 22, 25, 111 and 112, and the messages at 1, 2, 5, 11, 21 and 111.
-- [ ] `runner::Step::Failed(FailReason)` and `DriverStep::Failed(FailReason)`.
-- [ ] `DriverStep::NotCommitted(TxStep)` and `OfferNote::NotCommitted(TxStep)`. `TxStep` gets a hand-written `Debug` that prints its quoted wire word, so `?step` still logs `NotCommitted("copy")`.
-- [ ] `DriverStep::Unknown(UnknownCause)` and `OfferNote::Unknown(UnknownCause)`. `UnknownCause` is one of:
+- [x] Add `text::ru_plural(n, one, few, many)`. It is used for every count inside a Russian sentence (`TooManyEntries { count, max }`, `TooLarge { max }` bytes, the manifest's lengths, anything else found). Test it at 0, 1, 2, 5, 11, 12, 21, 22, 25, 111 and 112, and the messages at 1, 2, 5, 11, 21 and 111.
+- [x] `runner::Step::Failed(FailReason)` and `DriverStep::Failed(FailReason)`.
+- [x] `DriverStep::NotCommitted(TxStep)` and `OfferNote::NotCommitted(TxStep)`. `TxStep` gets a hand-written `Debug` that prints its quoted wire word, so `?step` still logs `NotCommitted("copy")`.
+- [x] `DriverStep::Unknown(UnknownCause)` and `OfferNote::Unknown(UnknownCause)`. `UnknownCause` is one of:
   - exited (`code`, excerpt);
   - signal (excerpt);
   - no result;
@@ -332,9 +332,9 @@ Five things carry the design:
 
   Excerpts go through the existing `diagnostic` sanitization. The English rendering and `Display` are today's string, the 300-character cut over the composed English text included. The Russian rendering cuts the excerpt the same way and keeps saying that it is unknown whether the files were copied.
 
-- [ ] `OfferNote::Failed(FailReason)` and `InstallState::Installed { enable: Option<Result<(), EditFailure>> }`. `enable_mic_after_install` stops flattening the error.
-- [ ] `DeviceSetup::Hint(Text)` and `Driver { hint: Text }`; `platform::virtual_mic_hint() -> Text`. The status log line renders it in English.
-- [ ] `device_block` returns lines built from catalogue entries and typed values, rendered with a `Lang`. This covers:
+- [x] `OfferNote::Failed(FailReason)` and `InstallState::Installed { enable: Option<Result<(), EditFailure>> }`. `enable_mic_after_install` stops flattening the error.
+- [x] `DeviceSetup::Hint(Text)` and `Driver { hint: Text }`; `platform::virtual_mic_hint() -> Text`. The status log line renders it in English.
+- [x] `device_block` returns lines built from catalogue entries and typed values, rendered with a `Lang`. This covers:
   - `INTRO`, the VB-CABLE and driver texts;
   - every status line;
   - every note and failure text;
@@ -345,14 +345,14 @@ Five things carry the design:
 
   Codes stay exactly what each surface shows today: the exit code, the step, the denial code inside its excerpt. Wire words appear only in English and inside raw excerpts; a recognized step or reason is named in Russian. `capitalized` works on the rendered text in both languages. The Russian texts follow the glossary and keep every caution: the not-confirmed and unknown texts claim no more than the English ones, and the driver approval keeps both warnings.
 
-- [ ] Pure log functions. The shell's step handlers (`on_driver_install`, the VB-CABLE step handler) emit their logs through small functions that take the step and the language next to the rendering they feed.
-- [ ] Tests:
+- [x] Pure log functions. The shell's step handlers (`on_driver_install`, the VB-CABLE step handler) emit their logs through small functions that take the step and the language next to the rendering they feed.
+- [x] Tests:
   - every block state and note in both languages;
   - the existing English fact tests stay English cases (`the_not_confirmed_texts_never_claim_a_working_driver`, the approval's password and audio-stop facts, no privileges, the step and unknown texts, `RESTART_NEEDED`), each with an independent Russian expectation (for example, the Russian not-confirmed texts say the files were copied, name the unconfirmed step, advise «перезагрузите Mac» and contain no claim of a working driver);
   - one failed event (`NotCommitted(Copy)`, a `Failed`, an `Unknown`) gives a Russian block line and the unchanged English log, through `capture_logs` per language;
   - the `Unknown` line in Russian still says it is unknown whether the files were copied;
   - each platform's setup hint in both languages.
-- [ ] Run the gates; they must pass before Task 7.
+- [x] Run the gates; they must pass before Task 7.
 
 ### Task 7: The rest of the window's texts, accessibility names and the picker
 

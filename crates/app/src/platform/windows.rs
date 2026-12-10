@@ -149,9 +149,8 @@ pub fn system_language() -> Lang {
 }
 
 /// What the user does to get the virtual microphone.
-pub fn virtual_mic_hint() -> &'static str {
-    "install VB-CABLE from the Sound-Babound window (or from www.vb-cable.com), then choose \
-     \"CABLE Output\" as the microphone in the call app"
+pub fn virtual_mic_hint() -> Text {
+    Text::MicHintWindows
 }
 
 /// The tray status when no output matches the virtual device pattern.
@@ -521,7 +520,13 @@ mod tests {
             virtual_input_exclusions("CABLE Input"),
             ["CABLE Input", "CABLE Output"]
         );
-        assert!(virtual_mic_hint().contains("CABLE Output"));
+        assert_eq!(virtual_mic_hint(), Text::MicHintWindows);
+        assert!(virtual_mic_hint().render(Lang::En).contains("CABLE Output"));
+        assert!(
+            virtual_mic_hint()
+                .render(Lang::Ru)
+                .contains("«CABLE Output»")
+        );
         assert_eq!(
             virtual_mic_not_found().render(Lang::En),
             "not found, install VB-CABLE from the Sound-Babound window"
@@ -536,7 +541,8 @@ mod tests {
     #[test]
     fn the_texts_point_to_the_window_and_the_vendor() {
         let missing = virtual_device_missing_hint().render(Lang::En);
-        for text in [virtual_mic_hint(), missing.as_str()] {
+        let hint = virtual_mic_hint().render(Lang::En);
+        for text in [hint.as_str(), missing.as_str()] {
             assert!(text.contains("from the Sound-Babound window"), "{text}");
             assert!(text.contains("www.vb-cable.com"), "{text}");
         }

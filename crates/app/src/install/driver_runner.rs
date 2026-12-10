@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::driver::{DriverBackend, DriverPayload, parse_outcome, replaced};
 use super::driver_flow::{Cleanup, DriverEvent, DriverStep, RestartRequest};
+use super::fail::FailReason;
 use super::flow::DEVICE_WAIT;
 use super::manifest::{Manifest, Mismatch};
 
@@ -114,26 +115,19 @@ fn run(
     let manifest = match Manifest::parse(payload.manifest) {
         Ok(manifest) => manifest,
         Err(err) => {
-            return DriverStep::Failed(format!(
-                "the driver manifest of this build is broken: {err}"
-            ));
+            return DriverStep::Failed(FailReason::BrokenManifest(err.to_string()));
         }
     };
     if let Err(mismatch) = verify(&payload.source, &manifest) {
-        return DriverStep::Failed(format!(
-            "the bundled driver no longer matches its manifest: {mismatch}"
-        ));
+        return DriverStep::Failed(FailReason::NoLongerMatches(mismatch));
     }
     let Some(source) = payload.source.to_str() else {
-        return DriverStep::Failed(format!(
-            "the app's path is not valid UTF-8: {}",
-            payload.source.display()
-        ));
+        return DriverStep::Failed(FailReason::NotUtf8Path(payload.source.clone()));
     };
     tracing::info!("asking for authorization to install the Sound-Babound Mic driver");
     let raw = match backend.run_elevated(source, payload.manifest) {
         Ok(raw) => raw,
-        Err(err) => return DriverStep::Failed(format!("cannot start the installer: {err}")),
+        Err(err) => return DriverStep::Failed(FailReason::CannotStart(err.to_string())),
     };
     let (outcome, uids) = parse_outcome(&raw);
     if let Some(uids) = uids {
@@ -216,7 +210,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::install::driver::RawOutcome;
+    use crate::install::driver::{RawOutcome, TxStep};
     use crate::install::driver_flow::RestartRequest;
     use crate::install::manifest::{MismatchKind, verify_tree};
 
@@ -367,7 +361,7 @@ mod tests {
         });
         assert!(
             matches!(&sent[..], [DriverStep::Failed(reason), DriverStep::Finished]
-                if reason.contains("no longer matches") && reason.contains("Contents/MacOS/Fixture")),
+                if reason.to_string().contains("no longer matches") && reason.to_string().contains("Contents/MacOS/Fixture")),
             "{sent:?}"
         );
         assert!(backend.calls().is_empty());
@@ -397,7 +391,7 @@ mod tests {
         let sent = steps(&backend, &odd, |_, _| Ok(()));
         assert!(
             matches!(&sent[..], [DriverStep::Failed(reason), DriverStep::Finished]
-                if reason.contains("UTF-8")),
+                if reason.to_string().contains("UTF-8")),
             "{sent:?}"
         );
         assert!(backend.calls().is_empty());
@@ -429,7 +423,7 @@ mod tests {
             ),
             (
                 ok("SBTX1 not-committed signature"),
-                DriverStep::NotCommitted("signature".into()),
+                DriverStep::NotCommitted(TxStep::Signature),
             ),
             (ok("SBTX1 nothing-in-place"), DriverStep::NothingInPlace),
             (
@@ -479,7 +473,7 @@ mod tests {
         let sent = steps(&backend, &payload(), |_, _| Ok(()));
         assert!(
             matches!(&sent[..], [DriverStep::Failed(reason), DriverStep::Finished]
-                if reason.contains("no osascript")),
+                if reason.to_string().contains("no osascript")),
             "{sent:?}"
         );
         assert_eq!(backend.calls().len(), 1);

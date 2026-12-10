@@ -231,8 +231,9 @@ pub fn replaced(old: u32, old_gone: bool, pids: &[(u32, bool)]) -> bool {
     matches!((others.next(), others.next()), (Some((_, true)), None))
 }
 
-/// The transaction step a `not-committed` result names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The transaction step a `not-committed` result names. Its `Debug` is its
+/// quoted result-line word, so a logged step reads `NotCommitted("copy")`.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TxStep {
     Privileges,
     Manifest,
@@ -284,6 +285,12 @@ impl TxStep {
     }
 }
 
+impl fmt::Debug for TxStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
 /// The transaction's result line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxResult {
@@ -322,9 +329,73 @@ pub enum Outcome {
     /// The transaction ran and gave this result.
     Transaction(TxResult),
     /// No result could be read (a missing or garbled one, a non-zero exit,
-    /// a wrapper error): whether the files were copied is unknown. With a
-    /// one-line diagnostic.
-    Unknown(String),
+    /// a wrapper error): whether the files were copied is unknown, for this
+    /// cause.
+    Unknown(UnknownCause),
+}
+
+/// The installer's last line of output, sanitized ([`excerpt`]); empty
+/// when it printed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excerpt(pub String);
+
+/// Why an elevated run's result is unknown. Each excerpt is the installer's
+/// own output, sanitized ([`excerpt`]). Its `Display` is the one-line
+/// English diagnostic the log shows, at most [`MAX_DIAGNOSTIC`] characters;
+/// the window renders [`UnknownCause::text`] in its language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnknownCause {
+    /// The wrapper exited with a non-zero `code`.
+    Exited { code: i32, excerpt: Excerpt },
+    /// A signal ended the wrapper.
+    Signal { excerpt: Excerpt },
+    /// No header, or no result line.
+    NoResult,
+    /// The header is not the wrapper's (or not one it sends).
+    UnexpectedOutput { excerpt: String },
+    /// The result line does not parse.
+    UnreadableResult { excerpt: String },
+    /// The authorization failed with the wrapper's error `code` (as it
+    /// printed it) and message.
+    AuthorizationFailed { code: String, excerpt: String },
+    /// The runner finished without sending a result.
+    RunnerEnded,
+}
+
+impl UnknownCause {
+    /// The cause as a UI text.
+    pub fn text(&self) -> crate::text::Text {
+        use crate::text::Text;
+        match self {
+            UnknownCause::Exited { code, excerpt } => Text::UnknownExited {
+                code: *code,
+                excerpt: excerpt.clone(),
+            },
+            UnknownCause::Signal { excerpt } => Text::UnknownSignal {
+                excerpt: excerpt.clone(),
+            },
+            UnknownCause::NoResult => Text::UnknownNoResult,
+            UnknownCause::UnexpectedOutput { excerpt } => Text::UnknownUnexpectedOutput {
+                excerpt: excerpt.clone(),
+            },
+            UnknownCause::UnreadableResult { excerpt } => Text::UnknownUnreadableResult {
+                excerpt: excerpt.clone(),
+            },
+            UnknownCause::AuthorizationFailed { code, excerpt } => {
+                Text::UnknownAuthorizationFailed {
+                    code: code.clone(),
+                    excerpt: excerpt.clone(),
+                }
+            }
+            UnknownCause::RunnerEnded => Text::UnknownRunnerEnded,
+        }
+    }
+}
+
+impl fmt::Display for UnknownCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text().render(crate::lang::Lang::En))
+    }
 }
 
 impl Outcome {
@@ -333,7 +404,7 @@ impl Outcome {
         match self {
             Outcome::Cancelled => DriverStep::Cancelled,
             Outcome::Denied(_) => DriverStep::Denied,
-            Outcome::Unknown(diagnostic) => DriverStep::Unknown(diagnostic),
+            Outcome::Unknown(cause) => DriverStep::Unknown(cause),
             Outcome::Transaction(result) => result.step(),
         }
     }
@@ -347,7 +418,7 @@ impl TxResult {
         match self {
             TxResult::Busy => DriverStep::Busy,
             TxResult::NotCommitted(TxStep::Privileges) => DriverStep::NoPrivileges,
-            TxResult::NotCommitted(step) => DriverStep::NotCommitted(step.as_str().to_owned()),
+            TxResult::NotCommitted(step) => DriverStep::NotCommitted(step),
             TxResult::NothingInPlace => DriverStep::NothingInPlace,
             TxResult::Committed {
                 pid,
@@ -365,12 +436,39 @@ impl TxResult {
 
 /// `text` as one line of at most [`MAX_DIAGNOSTIC`] characters: control
 /// characters (line breaks included) become spaces, the ends are trimmed.
+// Only the macOS backend uses it for its own logs (and the tests).
+#[allow(dead_code)]
 pub fn diagnostic(text: &str) -> String {
     let line: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     line.trim().chars().take(MAX_DIAGNOSTIC).collect()
+}
+
+/// The installer's output `text` as an excerpt for a diagnostic: control
+/// characters become spaces, the end is trimmed (the start is kept, as
+/// [`diagnostic`] keeps it inside a line), and it is cut to
+/// [`MAX_DIAGNOSTIC`] characters.
+pub fn excerpt(text: &str) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    line.trim_end().chars().take(MAX_DIAGNOSTIC).collect()
+}
+
+/// A diagnostic line: `prefix` (which ends in `": "`) followed by an
+/// [`excerpt`], cut to [`MAX_DIAGNOSTIC`] characters. With the English
+/// prefix it is exactly [`diagnostic`] of the prefix and the raw output
+/// (an empty excerpt drops the prefix's trailing blank, as the trim did).
+pub fn compose_diagnostic(prefix: &str, excerpt: &str) -> String {
+    let line = if excerpt.is_empty() {
+        prefix.trim_end().to_owned()
+    } else {
+        format!("{prefix}{excerpt}")
+    };
+    line.chars().take(MAX_DIAGNOSTIC).collect()
 }
 
 /// Reads what the wrapper gave back: the outcome, and the transaction's
@@ -391,25 +489,29 @@ fn outcome(exit_code: Option<i32>, header: &str, body: &[&str]) -> Outcome {
     match exit_code {
         Some(0) => {}
         Some(code) => {
-            return Outcome::Unknown(diagnostic(&format!(
-                "the installer exited with code {code}: {}",
-                last_line(header, body)
-            )));
+            return Outcome::Unknown(UnknownCause::Exited {
+                code,
+                excerpt: Excerpt(excerpt(last_line(header, body))),
+            });
         }
         None => {
-            return Outcome::Unknown(diagnostic(&format!(
-                "the installer was ended by a signal: {}",
-                last_line(header, body)
-            )));
+            return Outcome::Unknown(UnknownCause::Signal {
+                excerpt: Excerpt(excerpt(last_line(header, body))),
+            });
         }
     }
+    let unexpected = || {
+        Outcome::Unknown(UnknownCause::UnexpectedOutput {
+            excerpt: excerpt(header),
+        })
+    };
     let mut words = header.splitn(3, ' ');
     if words.next() != Some(WRAPPER_HEADER) {
-        return Outcome::Unknown(if header.trim().is_empty() {
-            "the installer gave no result".to_owned()
+        return if header.trim().is_empty() {
+            Outcome::Unknown(UnknownCause::NoResult)
         } else {
-            diagnostic(&format!("unexpected installer output: {header}"))
-        });
+            unexpected()
+        };
     }
     let kind = words.next().unwrap_or("");
     let rest = words.next();
@@ -418,30 +520,27 @@ fn outcome(exit_code: Option<i32>, header: &str, body: &[&str]) -> Outcome {
         (WRAPPER_CANCELLED, None) => Outcome::Cancelled,
         (WRAPPER_DENIED, Some(code)) => match code.parse() {
             Ok(code) => Outcome::Denied(code),
-            Err(_) => Outcome::Unknown(diagnostic(&format!(
-                "unexpected installer output: {header}"
-            ))),
+            Err(_) => unexpected(),
         },
         (WRAPPER_ERROR, Some(rest)) => {
             let (code, message) = rest.split_once(' ').unwrap_or((rest, ""));
-            Outcome::Unknown(diagnostic(&format!(
-                "the authorization failed with error {code}: {message}"
-            )))
+            Outcome::Unknown(UnknownCause::AuthorizationFailed {
+                code: excerpt(code),
+                excerpt: excerpt(message),
+            })
         }
-        _ => Outcome::Unknown(diagnostic(&format!(
-            "unexpected installer output: {header}"
-        ))),
+        _ => unexpected(),
     }
 }
 
-/// The last non-empty line printed, for a diagnostic.
+/// The last non-empty line printed, for a diagnostic; empty for no output.
 fn last_line<'a>(header: &'a str, body: &[&'a str]) -> &'a str {
     body.iter()
         .rev()
         .chain(std::iter::once(&header))
         .find(|line| !line.trim().is_empty())
         .copied()
-        .unwrap_or("no output")
+        .unwrap_or("")
 }
 
 fn transaction(body: &[&str]) -> Outcome {
@@ -451,11 +550,13 @@ fn transaction(body: &[&str]) -> Outcome {
         .rev()
         .find_map(|line| Some((*line, line.strip_prefix(prefix.as_str())?)))
     else {
-        return Outcome::Unknown("the installer gave no result".to_owned());
+        return Outcome::Unknown(UnknownCause::NoResult);
     };
     match parse_result(rest) {
         Some(result) => Outcome::Transaction(result),
-        None => Outcome::Unknown(diagnostic(&format!("unreadable installer result: {line}"))),
+        None => Outcome::Unknown(UnknownCause::UnreadableResult {
+            excerpt: excerpt(line),
+        }),
     }
 }
 
@@ -836,7 +937,7 @@ mod protocol_tests {
 
     fn unknown(raw: &RawOutcome) -> String {
         match outcome_of(raw) {
-            Outcome::Unknown(diagnostic) => diagnostic,
+            Outcome::Unknown(cause) => cause.to_string(),
             other => panic!("expected an unknown outcome, got {other:?}"),
         }
     }
@@ -904,11 +1005,11 @@ mod protocol_tests {
         );
         assert_eq!(
             outcome_of(&ok("SBTX1 not-committed guard\n")).step(),
-            DriverStep::NotCommitted("guard".into())
+            DriverStep::NotCommitted(TxStep::Guard)
         );
         assert_eq!(
             outcome_of(&ok("SBTX1 not-committed extra-entry\n")).step(),
-            DriverStep::NotCommitted("extra-entry".into())
+            DriverStep::NotCommitted(TxStep::ExtraEntry)
         );
     }
 
@@ -930,8 +1031,13 @@ mod protocol_tests {
         assert_eq!(Outcome::Cancelled.step(), DriverStep::Cancelled);
         assert_eq!(Outcome::Denied(-60007).step(), DriverStep::Denied);
         assert_eq!(
-            Outcome::Unknown("x".into()).step(),
-            DriverStep::Unknown("x".into())
+            Outcome::Unknown(UnknownCause::UnexpectedOutput {
+                excerpt: "x".to_owned()
+            })
+            .step(),
+            DriverStep::Unknown(UnknownCause::UnexpectedOutput {
+                excerpt: "x".to_owned()
+            })
         );
         assert_eq!(
             Outcome::Transaction(TxResult::Busy).step(),
@@ -1152,5 +1258,117 @@ mod shared_constants_tests {
         assert!(COMMON.contains(
             "if macos_at_least \"$KILLALL_FIRST_MAJOR\" \"$KILLALL_FIRST_MINOR\"; then\n        killall coreaudiod || launchctl kickstart -k \"$COREAUDIOD_SERVICE\""
         ));
+    }
+}
+
+#[cfg(test)]
+mod unknown_cause_tests {
+    use super::*;
+
+    /// Today's diagnostic, as the parser composed it before the causes were
+    /// typed: the whole line through [`diagnostic`].
+    fn old_diagnostic(raw: &RawOutcome) -> String {
+        let mut lines = raw.stdout.lines();
+        let header = lines.next().unwrap_or("");
+        let body: Vec<&str> = lines.collect();
+        let last = body
+            .iter()
+            .rev()
+            .chain(std::iter::once(&header))
+            .find(|line| !line.trim().is_empty())
+            .copied()
+            .unwrap_or("no output");
+        match raw.exit_code {
+            Some(0) => {}
+            Some(code) => {
+                return diagnostic(&format!("the installer exited with code {code}: {last}"));
+            }
+            None => return diagnostic(&format!("the installer was ended by a signal: {last}")),
+        }
+        if header.trim().is_empty() {
+            return "the installer gave no result".to_owned();
+        }
+        if let Some(rest) = header.strip_prefix("SBOSA1 error ") {
+            let (code, message) = rest.split_once(' ').unwrap_or((rest, ""));
+            return diagnostic(&format!(
+                "the authorization failed with error {code}: {message}"
+            ));
+        }
+        if header == "SBOSA1 ok" {
+            return match body.iter().rev().find(|line| line.starts_with("SBTX1 ")) {
+                Some(line) => diagnostic(&format!("unreadable installer result: {line}")),
+                None => "the installer gave no result".to_owned(),
+            };
+        }
+        diagnostic(&format!("unexpected installer output: {header}"))
+    }
+
+    #[test]
+    fn an_unknown_cause_s_english_is_today_s_diagnostic_byte_for_byte() {
+        let long = "x".repeat(400);
+        // A run of blanks across the cut: the cut line ends in blanks.
+        let spaced = format!("{}{}tail", "y".repeat(260), " ".repeat(40));
+        let cases: Vec<(Option<i32>, String)> = vec![
+            (Some(1), "SBOSA1 ok\nsomething\n".to_owned()),
+            (Some(1), String::new()),
+            (Some(1), "   \n\t\n".to_owned()),
+            (Some(2), "SBOSA1 ok\n   indented line \t \n".to_owned()),
+            (Some(3), format!("SBOSA1 ok\n{long}\n")),
+            (Some(3), format!("SBOSA1 ok\n{spaced}\n")),
+            (None, "partial\x07output\r\n".to_owned()),
+            (Some(0), String::new()),
+            (Some(0), "garbage header".to_owned()),
+            (Some(0), format!("  {long}")),
+            (Some(0), "SBOSA1 denied x".to_owned()),
+            (Some(0), "SBOSA1 error -60008 not\tallowed  ".to_owned()),
+            (Some(0), "SBOSA1 error -60008".to_owned()),
+            (Some(0), "SBOSA1 error ".to_owned()),
+            (Some(0), format!("SBOSA1 error 1 {long}")),
+            (Some(0), "SBOSA1 ok\nSBTX1 committed what\n".to_owned()),
+            (Some(0), format!("SBOSA1 ok\nSBTX1 {long}\n")),
+            (Some(0), "SBOSA1 ok\nno result here\n".to_owned()),
+        ];
+        for (exit_code, stdout) in cases {
+            let raw = RawOutcome::new(exit_code, stdout.as_bytes());
+            let (outcome, _) = parse_outcome(&raw);
+            let Outcome::Unknown(cause) = outcome else {
+                panic!("{outcome:?} for {stdout:?}");
+            };
+            let english = cause.to_string();
+            assert_eq!(english, old_diagnostic(&raw), "{stdout:?}");
+            assert_eq!(cause.text().render(crate::lang::Lang::En), english);
+            assert!(english.chars().count() <= MAX_DIAGNOSTIC);
+            let russian = cause.text().render(crate::lang::Lang::Ru);
+            assert!(russian.chars().count() <= MAX_DIAGNOSTIC, "{russian}");
+            assert!(!russian.contains('\n') && !russian.contains('\t'));
+        }
+    }
+
+    #[test]
+    fn an_empty_excerpt_reads_as_no_output_in_each_language() {
+        let cause = UnknownCause::Exited {
+            code: 1,
+            excerpt: Excerpt(String::new()),
+        };
+        assert_eq!(
+            cause.to_string(),
+            "the installer exited with code 1: no output"
+        );
+        assert_eq!(
+            cause.text().render(crate::lang::Lang::Ru),
+            "установщик завершился с кодом 1: нет вывода"
+        );
+    }
+
+    #[test]
+    fn a_step_debugs_as_its_quoted_word() {
+        assert_eq!(format!("{:?}", TxStep::Copy), "\"copy\"");
+        assert_eq!(
+            format!("{:?}", DriverStep::NotCommitted(TxStep::ExtraEntry)),
+            "NotCommitted(\"extra-entry\")"
+        );
+        for step in TxStep::ALL {
+            assert_eq!(format!("{step:?}"), format!("{:?}", step.as_str()));
+        }
     }
 }

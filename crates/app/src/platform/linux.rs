@@ -164,8 +164,8 @@ pub fn system_language() -> Lang {
 }
 
 /// What the user does to get the virtual microphone.
-pub fn virtual_mic_hint() -> &'static str {
-    "choose \"Sound-Babound Mic\" as the microphone in the call app"
+pub fn virtual_mic_hint() -> Text {
+    Text::MicHintLinux
 }
 
 /// The tray status when no output matches the virtual device pattern: the
@@ -322,7 +322,17 @@ mod tests {
             virtual_input_exclusions("sound_babound_sink"),
             ["sound_babound_sink", "sound_babound_mic"]
         );
-        assert!(virtual_mic_hint().contains("Sound-Babound Mic"));
+        assert_eq!(virtual_mic_hint(), Text::MicHintLinux);
+        assert!(
+            virtual_mic_hint()
+                .render(Lang::En)
+                .contains("Sound-Babound Mic")
+        );
+        assert!(
+            virtual_mic_hint()
+                .render(Lang::Ru)
+                .contains("«Sound-Babound Mic»")
+        );
         assert_eq!(
             virtual_mic_not_found().render(Lang::En),
             "could not create it, see log"

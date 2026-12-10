@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 use super::{InstallerOs, LockedFile};
+use crate::lang::Lang;
+use crate::text::Text;
 
 /// The most entries a pack may have (pack 46 has 31 files).
 pub const MAX_ENTRIES: usize = 128;
@@ -79,23 +81,28 @@ pub enum NameProblem {
     ReservedName,
 }
 
+impl NameProblem {
+    /// The problem as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            NameProblem::NotUtf8 => Text::NameNotUtf8,
+            NameProblem::Empty => Text::NameEmpty,
+            NameProblem::Absolute => Text::NameAbsolute,
+            NameProblem::DrivePrefix => Text::NameDrivePrefix,
+            NameProblem::ParentDir => Text::NameParentDir,
+            NameProblem::CurrentDir => Text::NameCurrentDir,
+            NameProblem::EmptyComponent => Text::NameEmptyComponent,
+            NameProblem::Colon => Text::NameColon,
+            NameProblem::TrailingDotOrSpace => Text::NameTrailingDotOrSpace,
+            NameProblem::ForbiddenChar(ch) => Text::NameForbiddenChar { ch: *ch },
+            NameProblem::ReservedName => Text::NameReserved,
+        }
+    }
+}
+
 impl fmt::Display for NameProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            NameProblem::NotUtf8 => write!(f, "it is not UTF-8"),
-            NameProblem::Empty => write!(f, "it is empty"),
-            NameProblem::Absolute => write!(f, "it is an absolute path"),
-            NameProblem::DrivePrefix => write!(f, "it starts with a drive"),
-            NameProblem::ParentDir => write!(f, "it has a `..` component"),
-            NameProblem::CurrentDir => write!(f, "it has a `.` component"),
-            NameProblem::EmptyComponent => write!(f, "it has an empty component"),
-            NameProblem::Colon => write!(f, "it has a `:` (an alternate data stream)"),
-            NameProblem::TrailingDotOrSpace => {
-                write!(f, "a component ends with a dot or a space")
-            }
-            NameProblem::ForbiddenChar(c) => write!(f, "it has the character {c:?}"),
-            NameProblem::ReservedName => write!(f, "it uses a reserved device name"),
-        }
+        f.write_str(&self.text().render(Lang::En))
     }
 }
 
@@ -130,37 +137,41 @@ pub enum PackError {
     MissingSetup(String),
 }
 
+impl PackError {
+    /// The error as a UI text: the entry names and the zip or io detail as
+    /// they are.
+    pub fn text(&self) -> Text {
+        match self {
+            PackError::NotAnArchive(detail) => Text::PackNotAnArchive {
+                detail: detail.clone(),
+            },
+            PackError::TooManyEntries { count, max } => Text::PackTooManyEntries {
+                count: *count,
+                max: *max,
+            },
+            PackError::TooLarge { max } => Text::PackTooLarge { max: *max },
+            PackError::UnsafeName { name, problem } => Text::PackUnsafeName {
+                name: name.clone(),
+                problem: Box::new(problem.text()),
+            },
+            PackError::Link(name) => Text::PackLink { name: name.clone() },
+            PackError::Collision { name, other } => Text::PackCollision {
+                other: other.clone(),
+                name: name.clone(),
+            },
+            PackError::Unreadable { name, error } => Text::PackUnreadable {
+                name: name.clone(),
+                error: error.clone(),
+            },
+            PackError::Modified(name) => Text::PackModified { name: name.clone() },
+            PackError::MissingSetup(name) => Text::PackMissingSetup { name: name.clone() },
+        }
+    }
+}
+
 impl fmt::Display for PackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PackError::NotAnArchive(e) => write!(f, "the driver pack is not a readable zip: {e}"),
-            PackError::TooManyEntries { count, max } => write!(
-                f,
-                "the driver pack has {count} entries, more than the {max} allowed"
-            ),
-            PackError::TooLarge { max } => write!(
-                f,
-                "the driver pack expands to more than the {max} bytes allowed"
-            ),
-            PackError::UnsafeName { name, problem } => {
-                write!(f, "the driver pack entry {name:?} is refused: {problem}")
-            }
-            PackError::Link(name) => write!(f, "the driver pack entry {name:?} is a link"),
-            PackError::Collision { name, other } => write!(
-                f,
-                "the driver pack entries {other:?} and {name:?} collide when case is ignored"
-            ),
-            PackError::Unreadable { name, error } => {
-                write!(f, "the driver pack entry {name:?} cannot be read: {error}")
-            }
-            PackError::Modified(name) => write!(
-                f,
-                "the extracted file {name:?} differs from the driver pack"
-            ),
-            PackError::MissingSetup(name) => {
-                write!(f, "the driver pack has no setup program {name:?}")
-            }
-        }
+        f.write_str(&self.text().render(Lang::En))
     }
 }
 

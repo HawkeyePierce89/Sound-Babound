@@ -32,6 +32,24 @@ impl Drop for TempDir {
     }
 }
 
+/// `text`'s English rendering, leaked so a test can use it where a
+/// `&'static str` constant stood.
+pub fn en(text: crate::text::Text) -> &'static str {
+    Box::leak(text.render(crate::lang::Lang::En).into_boxed_str())
+}
+
+/// An edit that failed to write the config: its English text is
+/// [`READ_ONLY_TEXT`].
+pub fn read_only_config() -> crate::config_edit::EditFailure {
+    crate::config_edit::EditFailure::Update {
+        path: PathBuf::from("/cfg/config.toml"),
+        step: crate::config::UpdateStep::Write("read-only file system".to_owned()),
+    }
+}
+
+/// [`read_only_config`]'s English text.
+pub const READ_ONLY_TEXT: &str = "failed to write config /cfg/config.toml: read-only file system";
+
 /// Runs `f` with a `tracing` subscriber of its own (on this thread, for the
 /// closure only) and returns the lines it logged: the level, the message and
 /// the fields, with no time, no target and no ANSI codes, so a test can

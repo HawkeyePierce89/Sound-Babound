@@ -89,11 +89,11 @@ pub fn detects_virtual_device() -> bool {
 
 /// How the user gets the virtual device the app plays into, for the main
 /// window's missing-device block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceSetup {
     /// Only advice: the platform's [`virtual_mic_hint`].
     #[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
-    Hint(&'static str),
+    Hint(crate::text::Text),
     /// VB-CABLE, which the app can install (Windows).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     VbCable,
@@ -101,7 +101,7 @@ pub enum DeviceSetup {
     /// can install (macOS). `hint` is the advice the block shows when the
     /// bundle carries no installable driver.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Driver { hint: &'static str },
+    Driver { hint: crate::text::Text },
 }
 
 /// On Linux and other OSes the block shows the platform's hint.
@@ -214,8 +214,8 @@ pub fn system_language() -> crate::lang::Lang {
 
 /// Fallback for every other OS.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn virtual_mic_hint() -> &'static str {
-    "set [mic] virtual_device to a virtual audio cable's playback device"
+pub fn virtual_mic_hint() -> crate::text::Text {
+    crate::text::Text::MicHintOther
 }
 
 /// Fallback for every other OS: the tray status when nothing matches.

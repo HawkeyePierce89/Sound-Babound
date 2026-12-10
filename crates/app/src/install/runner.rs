@@ -21,7 +21,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::archive::{self, Limits};
+use super::archive::{self, Limits, PackError};
+use super::fail::FailReason;
 use super::pin::Pin;
 use super::{ElevationOwner, InstallerOs, LaunchError, RemoveOutcome};
 
@@ -40,7 +41,7 @@ pub enum Step {
     Busy,
     /// The attempt failed, with the reason. Ends the attempt; nothing was
     /// launched unless it came after [`Step::Installing`].
-    Failed(String),
+    Failed(FailReason),
     /// The pack verified; the elevation (UAC) prompt is about to show.
     AwaitingApproval,
     /// The user dismissed the elevation prompt. Ends the attempt.
@@ -155,27 +156,23 @@ pub fn attempt(
     let lock = match os.lock_machine() {
         Ok(Some(lock)) => lock,
         Ok(None) => return report(Step::Busy),
-        Err(e) => return report(Step::Failed(format!("cannot take the install lock: {e:#}"))),
+        Err(e) => return report(Step::Failed(FailReason::Lock(format!("{e:#}")))),
     };
     match remove_leftovers(os) {
         Ok(Leftovers::Removed) => {}
         Ok(Leftovers::InUse) => return report(Step::Busy),
         Err(e) => {
-            return report(Step::Failed(format!(
-                "cannot clean up an earlier attempt: {e:#}"
-            )));
+            return report(Step::Failed(FailReason::Cleanup(format!("{e:#}"))));
         }
     }
 
     let dir = match os.work_root() {
         Ok(root) => root.join(attempt_dir_name()),
-        Err(e) => return report(Step::Failed(format!("no install folder: {e:#}"))),
+        Err(e) => return report(Step::Failed(FailReason::NoFolder(format!("{e:#}")))),
     };
     if let Err(e) = os.create_private_dir(&dir) {
         // Not ours: never remove it.
-        return report(Step::Failed(format!(
-            "cannot create the install folder: {e:#}"
-        )));
+        return report(Step::Failed(FailReason::CreateFolder(format!("{e:#}"))));
     }
     let verified = archive::extract(os, pack, &dir, Limits::PACK)
         .and_then(|entries| archive::lock_and_verify(os, pack, &dir, &entries, &pin.setup_x64));
@@ -183,7 +180,7 @@ pub fn attempt(
         Ok(verified) => verified,
         Err(e) => {
             remove_attempt_dir(os, &dir);
-            return report(Step::Failed(format!("{e:#}")));
+            return report(Step::Failed(pack_failure(&e)));
         }
     };
 
@@ -196,9 +193,7 @@ pub fn attempt(
                 remove_attempt_dir(os, &dir);
                 return report(match error {
                     LaunchError::Cancelled => Step::Cancelled,
-                    LaunchError::Other(reason) => {
-                        Step::Failed(format!("cannot start the VB-CABLE setup: {reason}"))
-                    }
+                    LaunchError::Other(reason) => Step::Failed(FailReason::Launch(reason)),
                 });
             }
         };
@@ -212,8 +207,17 @@ pub fn attempt(
     drop(lock);
     report(match exited {
         Ok(_) => Step::Finished,
-        Err(e) => Step::Failed(format!("lost track of the VB-CABLE setup: {e:#}")),
+        Err(e) => Step::Failed(FailReason::LostTrack(format!("{e:#}"))),
     });
+}
+
+/// Why the extraction or the verification failed: the pack's own error,
+/// or the OS error's text.
+fn pack_failure(error: &anyhow::Error) -> FailReason {
+    match error.downcast_ref::<PackError>() {
+        Some(pack) => FailReason::Pack(pack.clone()),
+        None => FailReason::Extract(format!("{error:#}")),
+    }
 }
 
 enum Leftovers {
@@ -321,9 +325,9 @@ mod tests {
         attempt_dirs(&os.work_root().unwrap()).unwrap()
     }
 
-    fn failed(steps: &[Step]) -> &str {
+    fn failed(steps: &[Step]) -> String {
         match steps {
-            [Step::Failed(reason)] => reason,
+            [Step::Failed(reason)] => reason.to_string(),
             other => panic!("not a single failure: {other:?}"),
         }
     }
@@ -393,7 +397,7 @@ mod tests {
         os.set_dir_taken(true);
         let steps = steps(&os, &clean_pack(), 1);
         assert!(
-            matches!(steps.as_slice(), [Step::Failed(reason)] if reason.contains("cannot create")),
+            matches!(steps.as_slice(), [Step::Failed(reason)] if reason.to_string().contains("cannot create")),
             "{steps:?}"
         );
         assert!(os.launches().is_empty());

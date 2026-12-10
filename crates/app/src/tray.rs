@@ -184,9 +184,9 @@ impl MicStatusLine {
     }
 
     /// Takes the current `status`. When its English line changed, logs it
-    /// at info (and `hint`, how to use the device, for an active mic
-    /// sink), updates the tray's line and returns true.
-    pub fn update(&mut self, status: &MicStatus, not_found: Text, hint: &str) -> bool {
+    /// at info (and `hint`, how to use the device, in English, for an
+    /// active mic sink), updates the tray's line and returns true.
+    pub fn update(&mut self, status: &MicStatus, not_found: Text, hint: &Text) -> bool {
         let text = actions::mic_status_label(status, not_found);
         let english = text.render(Lang::En);
         if english == self.english {
@@ -194,7 +194,7 @@ impl MicStatusLine {
         }
         tracing::info!("{english}");
         if matches!(status, MicStatus::Active { .. }) {
-            tracing::info!("{hint}");
+            tracing::info!("{}", hint.render(Lang::En));
         }
         self.english = english;
         self.label = text.render(self.lang);
@@ -871,6 +871,7 @@ mod tests {
     }
 
     const HINT: &str = "choose \"Sound-Babound Mic\" as the microphone in the call app";
+    const HINT_TEXT: Text = Text::MicHintLinux;
 
     #[test]
     fn the_status_log_keeps_english_in_every_language() {
@@ -892,7 +893,7 @@ mod tests {
             let mut changes = Vec::new();
             let logs = crate::test_support::capture_logs(|| {
                 for (status, _) in &steps {
-                    changes.push(line.update(status, Text::MicNotFoundMacos, HINT));
+                    changes.push(line.update(status, Text::MicNotFoundMacos, &HINT_TEXT));
                 }
             });
             assert_eq!(
@@ -928,7 +929,7 @@ mod tests {
             assert!(line.update(
                 &MicStatus::NotFound("sound_babound_sink".to_string()),
                 Text::MicNotFoundLinux,
-                HINT,
+                &HINT_TEXT,
             ));
         });
         assert_eq!(logs, ["INFO Virtual mic: could not create it, see log"]);

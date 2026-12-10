@@ -13,7 +13,8 @@
 //! - input device, default input: устройство ввода, вход по умолчанию;
 //! - on, off (a state): вкл., выкл.
 
-use crate::text::TextValue;
+use crate::install::driver::{Excerpt, TxStep, compose_diagnostic};
+use crate::text::{TextValue, ru_plural};
 use babound_engine::{BackendDetail, BuildErrorKind, DeviceName};
 
 use crate::lang::Lang;
@@ -906,5 +907,616 @@ catalogue! {
     MissingHintOther => Monospace {
         en: "set [mic] virtual_device to a virtual audio cable's playback device",
         ru: "укажите в [mic] virtual_device устройство воспроизведения виртуального аудиокабеля",
+    }
+
+    // How the user gets the virtual device, one per OS: the missing-device
+    // block's hint (written to follow a colon; the block capitalizes it)
+    // and the status log's line. Each is constructed only by its own OS's
+    // platform module.
+
+    /// macOS: the driver, installed by hand.
+    #[allow(dead_code)]
+    MicHintMacos => Proportional {
+        en: "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh), then choose \
+             \"Sound-Babound Mic\" as the microphone in the call app",
+        ru: "установите драйвер Sound-Babound Mic (scripts/install-driver-macos.sh), затем \
+             выберите «Sound-Babound Mic» в качестве микрофона в приложении для звонков",
+    }
+    /// Windows: VB-CABLE.
+    #[allow(dead_code)]
+    MicHintWindows => Proportional {
+        en: "install VB-CABLE from the Sound-Babound window (or from www.vb-cable.com), then \
+             choose \"CABLE Output\" as the microphone in the call app",
+        ru: "установите VB-CABLE из окна Sound-Babound (или с www.vb-cable.com), затем выберите \
+             «CABLE Output» в качестве микрофона в приложении для звонков",
+    }
+    /// Linux: the app creates the device.
+    #[allow(dead_code)]
+    MicHintLinux => Proportional {
+        en: "choose \"Sound-Babound Mic\" as the microphone in the call app",
+        ru: "выберите «Sound-Babound Mic» в качестве микрофона в приложении для звонков",
+    }
+    /// Every other OS: a virtual cable through the config.
+    #[allow(dead_code)]
+    MicHintOther => Proportional {
+        en: "set [mic] virtual_device to a virtual audio cable's playback device",
+        ru: "укажите в [mic] virtual_device устройство воспроизведения виртуального аудиокабеля",
+    }
+
+    // The missing-device block's fixed lines.
+
+    /// What every platform block starts with: what is missing and why.
+    BlockIntro => Proportional {
+        en: "Mic to call needs a virtual audio cable: the app plays into it, and the call app \
+             records from it as its microphone.",
+        ru: "Для «Микрофона в звонок» нужен виртуальный аудиокабель: приложение воспроизводит в \
+             него звук, а приложение для звонков записывает из него, как из микрофона.",
+    }
+    /// The custom block: no output matches the pattern the config sets.
+    BlockCustomNotFound { pattern: String = "‹p›".to_owned() } => Proportional {
+        en: format!(
+            "No output device with \"{pattern}\" in its name was found. It is the virtual device \
+             that [mic] virtual_device in the config names."
+        ),
+        ru: format!(
+            "Не найдено устройство вывода, в названии которого есть \"{pattern}\". Это \
+             виртуальное устройство, которое указано в [mic] virtual_device в конфигурации."
+        ),
+    }
+    /// The Windows block's vendor line, before the link.
+    BlockVbCableLine => Proportional {
+        en: "VB-CABLE, a virtual audio cable by VB-Audio, provides it. It is donationware:",
+        ru: "Его даёт VB-CABLE, виртуальный аудиокабель от VB-Audio. Он распространяется как \
+             donationware:",
+    }
+    /// The vendor page's link text.
+    BlockVbCableLink => Proportional {
+        en: "www.vb-cable.com",
+        ru: "www.vb-cable.com",
+    }
+    /// What installing VB-CABLE asks for.
+    BlockVbCableApproval => Proportional {
+        en: "Windows will ask for administrator approval, and a restart of Windows may be needed.",
+        ru: "Windows попросит подтверждения администратора, и может понадобиться перезагрузка \
+             Windows.",
+    }
+    /// What the one-click install does once it is done (VB-CABLE and the
+    /// driver).
+    BlockEnablesWhenDone => Proportional {
+        en: "Installing it turns \"Mic to call\" on when it is done.",
+        ru: "Когда установка закончится, «Микрофон в звонок» включится.",
+    }
+    /// What happens after a manual install from the vendor page.
+    BlockVbCableManual => Proportional {
+        en: "Once it is installed, \"Mic to call\" can be turned on.",
+        ru: "Когда он будет установлен, «Микрофон в звонок» можно будет включить.",
+    }
+    /// The one-click VB-CABLE install button.
+    BlockInstallVbCable => Proportional {
+        en: "Install VB-CABLE",
+        ru: "Установить VB-CABLE",
+    }
+    /// The link offered instead of the button.
+    BlockDownloadVbCable => Proportional {
+        en: "Download VB-CABLE from www.vb-cable.com",
+        ru: "Скачать VB-CABLE с www.vb-cable.com",
+    }
+    /// The macOS block's driver line.
+    BlockDriverLine => Proportional {
+        en: "Sound-Babound Mic, the app's own audio driver, provides it. It comes with the app.",
+        ru: "Его даёт Sound-Babound Mic, собственный аудиодрайвер приложения. Он поставляется \
+             вместе с приложением.",
+    }
+    /// What installing the driver asks for.
+    BlockDriverApproval => Proportional {
+        en: "macOS will ask for an administrator password, and all audio on the Mac stops for a \
+             moment while the audio service restarts.",
+        ru: "macOS попросит пароль администратора, и весь звук на Mac ненадолго прервётся, пока \
+             перезапускается аудиослужба.",
+    }
+    /// The driver's one-click install button.
+    BlockInstallDriver => Proportional {
+        en: "Install Sound-Babound Mic",
+        ru: "Установить Sound-Babound Mic",
+    }
+
+    // The install's status lines.
+
+    /// The install is extracting and verifying the pack.
+    BlockPreparing => Proportional {
+        en: "Preparing the installation…",
+        ru: "Подготовка к установке…",
+    }
+    /// The elevation prompt is up.
+    BlockAwaitingApproval => Proportional {
+        en: "Waiting for Windows approval…",
+        ru: "Ожидание подтверждения Windows…",
+    }
+    /// What Windows may ask after the elevation prompt.
+    BlockDeviceSoftwareNote => Proportional {
+        en: "Windows may also ask whether to install the device software: allow it.",
+        ru: "Windows может также спросить, устанавливать ли программное обеспечение устройства: \
+             разрешите это.",
+    }
+    /// The setup program runs.
+    BlockInstalling => Proportional {
+        en: "Installing VB-CABLE…",
+        ru: "Установка VB-CABLE…",
+    }
+    /// The setup exited; Windows has not added the device yet.
+    BlockFinishing => Proportional {
+        en: "Finishing: waiting for Windows to add the VB-CABLE device…",
+        ru: "Завершение: ожидание, пока Windows добавит устройство VB-CABLE…",
+    }
+    /// The setup exited with 0, but the device did not show up in time.
+    /// It never says "installed".
+    BlockRestartNeeded => Proportional {
+        en: "Setup finished, but Sound-Babound hasn't detected VB-CABLE. Restart Windows. If the \
+             device is still missing, use the VB-Audio download page.",
+        ru: "Установщик завершил работу, но Sound-Babound не обнаружил VB-CABLE. Перезагрузите \
+             Windows. Если устройства по-прежнему нет, воспользуйтесь страницей загрузки \
+             VB-Audio.",
+    }
+    /// The setup has been running for a long time without exiting.
+    BlockSetupSlow => Proportional {
+        en: "Setup is taking unusually long. It is still running; wait for it to finish.",
+        ru: "Установщик работает необычно долго. Он ещё выполняется; дождитесь его завершения.",
+    }
+    /// Another install runs, or another user holds the installation guard.
+    BlockAlreadyRunning => Proportional {
+        en: "An installation is already running, or another user may hold the installation \
+             guard. Wait for it to finish, then try again.",
+        ru: "Установка уже выполняется, или защиту установки может удерживать другой \
+             пользователь. Дождитесь её завершения и попробуйте снова.",
+    }
+    /// The authorization dialog is up, or the privileged installer runs.
+    BlockAuthorizing => Proportional {
+        en: "Waiting for administrator approval, then installing Sound-Babound Mic…",
+        ru: "Ожидание подтверждения администратора, затем установка Sound-Babound Mic…",
+    }
+    /// The driver was committed; the audio service's restart is awaited.
+    BlockConfirmingRestart => Proportional {
+        en: "Driver files were copied. Waiting for the macOS audio service to restart…",
+        ru: "Файлы драйвера скопированы. Ожидание перезапуска аудиослужбы macOS…",
+    }
+    /// The audio service restarted; the device is awaited.
+    BlockDetectingDriver => Proportional {
+        en: "The macOS audio service restarted. Waiting for the Sound-Babound Mic device…",
+        ru: "Аудиослужба macOS перезапустилась. Ожидание устройства Sound-Babound Mic…",
+    }
+    /// Both restart commands of the audio service failed. Never says the
+    /// driver works.
+    BlockRestartFailed => Proportional {
+        en: "Driver files were copied, but the macOS audio service could not be restarted. \
+             Restart the Mac to finish.",
+        ru: "Файлы драйвера скопированы, но аудиослужбу macOS не удалось перезапустить. Чтобы \
+             завершить установку, перезагрузите Mac.",
+    }
+    /// The audio service's replacement was not seen. Never says the driver
+    /// works.
+    BlockReplacementUnconfirmed => Proportional {
+        en: "Driver files were copied, but Sound-Babound could not confirm that the macOS audio \
+             service restarted. Restart the Mac to finish.",
+        ru: "Файлы драйвера скопированы, но Sound-Babound не смог подтвердить, что аудиослужба \
+             macOS перезапустилась. Чтобы завершить установку, перезагрузите Mac.",
+    }
+    /// The device did not show up after the restart. Never says the driver
+    /// works.
+    BlockDeviceNotDetected => Proportional {
+        en: "Driver files were copied, but Sound-Babound hasn't detected the Sound-Babound Mic \
+             device. Restart the Mac to finish.",
+        ru: "Файлы драйвера скопированы, но Sound-Babound не обнаружил устройство Sound-Babound \
+             Mic. Чтобы завершить установку, перезагрузите Mac.",
+    }
+
+    // The install's notes and failures.
+
+    /// The administrator authorization was denied.
+    BlockDenied => Proportional {
+        en: "The administrator authorization was denied, so nothing was installed.",
+        ru: "В подтверждении администратора отказано, поэтому ничего не установлено.",
+    }
+    /// A reinstall's rollback failed: no driver is in place.
+    BlockNothingInPlace => Proportional {
+        en: "The installation failed while replacing the installed driver, and no driver is in \
+             place now. Try installing again.",
+        ru: "Установка не удалась при замене установленного драйвера, и сейчас драйвера нет. \
+             Попробуйте установить его снова.",
+    }
+    /// The privileged installer did not run with administrator rights.
+    BlockNoPrivileges => Proportional {
+        en: "The installer did not get administrator rights, so nothing was installed.",
+        ru: "Установщик не получил прав администратора, поэтому ничего не установлено.",
+    }
+    /// A driver transaction stopped before its commit, at `step`.
+    BlockNotCommitted { step: TxStep = TxStep::Copy } => Proportional {
+        en: format!(
+            "The installation stopped at the {} step. Nothing was changed: an installed driver \
+             was left as it was.",
+            step.value(Lang::En)
+        ),
+        ru: format!(
+            "Установка остановилась на шаге «{}». Ничего не изменено: установленный драйвер \
+             оставлен как был.",
+            step.value(Lang::Ru)
+        ),
+    }
+    /// A driver install whose result is unknown, for `cause`.
+    BlockCommitUnknown { cause: Box<Text> = Box::new(Text::UnknownNoResult) } => Proportional {
+        en: format!(
+            "The installer's result is unknown, so it is not known whether the driver files were \
+             copied: {}",
+            cause.value(Lang::En)
+        ),
+        ru: format!(
+            "Результат установщика неизвестен, поэтому неизвестно, были ли скопированы файлы \
+             драйвера: {}",
+            cause.value(Lang::Ru)
+        ),
+    }
+    /// A failed install, for `reason`.
+    BlockInstallFailed { reason: Box<Text> = Box::new(Text::InstallNoPack) } => Proportional {
+        en: format!("The installation failed: {}", reason.value(Lang::En)),
+        ru: format!("Установка не удалась: {}", reason.value(Lang::Ru)),
+    }
+    /// The VB-CABLE setup exited with a non-zero `code`.
+    BlockSetupExited { code: u32 = 7001 } => Proportional {
+        en: format!("VB-CABLE setup exited with code {code}"),
+        ru: format!("установщик VB-CABLE завершился с кодом {code}"),
+    }
+
+    // The post-install note.
+
+    /// VB-CABLE's note.
+    NoteVbCableInstalled => Proportional {
+        en: "VB-CABLE is installed. In your call app, choose \"CABLE Output\" as the microphone.",
+        ru: "VB-CABLE установлен. В приложении для звонков выберите «CABLE Output» в качестве \
+             микрофона.",
+    }
+    /// The driver's note.
+    NoteDriverInstalled => Proportional {
+        en: "Sound-Babound Mic is installed. In your call app, choose \"Sound-Babound Mic\" as \
+             the microphone.",
+        ru: "Sound-Babound Mic установлен. В приложении для звонков выберите «Sound-Babound \
+             Mic» в качестве микрофона.",
+    }
+    /// The app may not use the microphone: the call gets only the sounds.
+    NoteMicAccessDenied => Proportional {
+        en: "Sound-Babound has no access to your microphone, so the call hears only the sounds. \
+             Allow it in System Settings, Privacy & Security, Microphone.",
+        ru: "У Sound-Babound нет доступа к вашему микрофону, поэтому в звонке слышны только \
+             звуки. Разрешите доступ в Системных настройках: Конфиденциальность и безопасность, \
+             Микрофон.",
+    }
+    /// Turning the mic on after the install failed, for `error`.
+    NoteEnableFailed { error: Box<Text> = Box::new(Text::RefusalBroken) } => Proportional {
+        en: format!("\"Mic to call\" could not be turned on: {}", error.value(Lang::En)),
+        ru: format!("Не удалось включить «Микрофон в звонок»: {}", error.value(Lang::Ru)),
+    }
+
+    // The driver transaction's steps, named in a not-committed line. The
+    // English names are the result line's words.
+
+    TxPrivileges => Proportional { en: "privileges", ru: "права администратора" }
+    TxManifest => Proportional { en: "manifest", ru: "манифест" }
+    TxAncestors => Proportional { en: "ancestors", ru: "родительские папки" }
+    TxGuard => Proportional { en: "guard", ru: "защита установки" }
+    TxStaging => Proportional { en: "staging", ru: "подготовка" }
+    TxCopy => Proportional { en: "copy", ru: "копирование" }
+    TxExtraEntry => Proportional { en: "extra-entry", ru: "лишний элемент" }
+    TxMetadata => Proportional { en: "metadata", ru: "метаданные" }
+    TxVerify => Proportional { en: "verify", ru: "проверка" }
+    TxSignature => Proportional { en: "signature", ru: "подпись" }
+    TxCommit => Proportional { en: "commit", ru: "фиксация" }
+
+    // Why the driver installer's result is unknown. Each excerpt is the
+    // installer's own output (sanitized and cut), shown as it is; the whole
+    // line is cut to `MAX_DIAGNOSTIC` characters.
+
+    /// The installer exited with a non-zero `code`, its last line `excerpt`.
+    UnknownExited {
+        code: i32 = 7001,
+        excerpt: Excerpt = Excerpt("‹e›".to_owned()),
+    } => Proportional {
+        en: compose_diagnostic(
+            &format!("the installer exited with code {code}: "),
+            &excerpt.value(Lang::En),
+        ),
+        ru: compose_diagnostic(
+            &format!("установщик завершился с кодом {code}: "),
+            &excerpt.value(Lang::Ru),
+        ),
+    }
+    /// A signal ended the installer, its last line `excerpt`.
+    UnknownSignal { excerpt: Excerpt = Excerpt("‹e›".to_owned()) } => Proportional {
+        en: compose_diagnostic("the installer was ended by a signal: ", &excerpt.value(Lang::En)),
+        ru: compose_diagnostic("установщик был завершён сигналом: ", &excerpt.value(Lang::Ru)),
+    }
+    /// The installer printed no result line.
+    UnknownNoResult => Proportional {
+        en: "the installer gave no result",
+        ru: "установщик не сообщил результат",
+    }
+    /// The installer's output did not start with its header.
+    UnknownUnexpectedOutput { excerpt: String = "‹e›".to_owned() } => Proportional {
+        en: compose_diagnostic("unexpected installer output: ", excerpt),
+        ru: compose_diagnostic("неожиданный вывод установщика: ", excerpt),
+    }
+    /// The result line did not parse.
+    UnknownUnreadableResult { excerpt: String = "‹e›".to_owned() } => Proportional {
+        en: compose_diagnostic("unreadable installer result: ", excerpt),
+        ru: compose_diagnostic("нечитаемый результат установщика: ", excerpt),
+    }
+    /// The authorization failed with an error `code` and `excerpt`, the
+    /// message.
+    UnknownAuthorizationFailed {
+        code: String = "‹c›".to_owned(),
+        excerpt: String = "‹e›".to_owned(),
+    } => Proportional {
+        en: compose_diagnostic(&format!("the authorization failed with error {code}: "), excerpt),
+        ru: compose_diagnostic(&format!("авторизация не удалась, ошибка {code}: "), excerpt),
+    }
+    /// The runner finished without sending a result.
+    UnknownRunnerEnded => Proportional {
+        en: "the installer ended without a result",
+        ru: "установщик завершился, не сообщив результат",
+    }
+    /// The installer printed nothing.
+    NoOutput => Proportional {
+        en: "no output",
+        ru: "нет вывода",
+    }
+
+    // Why an install failed before or around its setup. The io or OS
+    // detail is shown as it is.
+
+    /// The VB-CABLE install's machine lock could not be taken.
+    InstallLockFailed { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot take the install lock: {detail}"),
+        ru: format!("не удалось занять блокировку установки: {detail}"),
+    }
+    /// An earlier attempt's folder could not be removed.
+    InstallCleanupFailed { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot clean up an earlier attempt: {detail}"),
+        ru: format!("не удалось убрать следы прошлой попытки: {detail}"),
+    }
+    /// There is no folder to install from.
+    InstallNoFolder { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("no install folder: {detail}"),
+        ru: format!("нет папки для установки: {detail}"),
+    }
+    /// The attempt's folder could not be created.
+    InstallCreateFolder { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot create the install folder: {detail}"),
+        ru: format!("не удалось создать папку для установки: {detail}"),
+    }
+    /// The pack was refused, for `error`.
+    InstallPack { error: Box<Text> = Box::new(Text::PackLink { name: "‹n›".to_owned() }) } => Proportional {
+        en: error.value(Lang::En),
+        ru: error.value(Lang::Ru),
+    }
+    /// Writing or checking the extracted pack failed in the OS.
+    InstallExtract { detail: String = "‹d›".to_owned() } => Proportional {
+        en: detail.clone(),
+        ru: format!("не удалось распаковать пакет VB-CABLE: {detail}"),
+    }
+    /// The VB-CABLE setup could not be started.
+    InstallLaunch { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot start the VB-CABLE setup: {detail}"),
+        ru: format!("не удалось запустить установщик VB-CABLE: {detail}"),
+    }
+    /// Waiting for the VB-CABLE setup failed.
+    InstallLostTrack { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("lost track of the VB-CABLE setup: {detail}"),
+        ru: format!("связь с установщиком VB-CABLE потеряна: {detail}"),
+    }
+    /// The build's driver manifest does not parse.
+    InstallManifestBroken { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("the driver manifest of this build is broken: {detail}"),
+        ru: format!("манифест драйвера в этой сборке повреждён: {detail}"),
+    }
+    /// The bundled driver changed since startup, at `mismatch`.
+    InstallNoLongerMatches {
+        mismatch: Box<Text> = Box::new(Text::MismatchAtRoot { kind: Box::new(Text::MismatchLink) }),
+    } => Proportional {
+        en: format!(
+            "the bundled driver no longer matches its manifest: {}",
+            mismatch.value(Lang::En)
+        ),
+        ru: format!(
+            "драйвер в составе приложения больше не совпадает со своим манифестом: {}",
+            mismatch.value(Lang::Ru)
+        ),
+    }
+    /// The app's path cannot be passed to the installer.
+    InstallPathNotUtf8 { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("the app's path is not valid UTF-8: {path}"),
+        ru: format!("путь к приложению не в кодировке UTF-8: {path}"),
+    }
+    /// The driver's installer could not be started.
+    InstallCannotStart { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot start the installer: {detail}"),
+        ru: format!("не удалось запустить установщик: {detail}"),
+    }
+    /// Windows: this system cannot install VB-CABLE with one click.
+    InstallOneClickUnavailable => Proportional {
+        en: "the one-click install is not available on this system",
+        ru: "установка одним нажатием недоступна в этой системе",
+    }
+    /// Windows: this build embeds no VB-CABLE pack.
+    InstallNoPack => Proportional {
+        en: "this build has no VB-CABLE pack",
+        ru: "в этой сборке нет пакета VB-CABLE",
+    }
+    /// Windows: this build's VB-CABLE pin does not parse.
+    InstallBadPin { detail: String = "‹d›".to_owned() } => Proportional {
+        en: detail.clone(),
+        ru: format!("описание версии VB-CABLE в этой сборке повреждено: {detail}"),
+    }
+    /// macOS: this system cannot run the driver install.
+    InstallDriverUnavailable => Proportional {
+        en: "the driver install is not available on this system",
+        ru: "установка драйвера недоступна в этой системе",
+    }
+    /// macOS: the app carries no driver that matched its manifest.
+    InstallNoDriver => Proportional {
+        en: "this app carries no installable driver",
+        ru: "в этом приложении нет драйвера, который можно установить",
+    }
+    /// The install's thread could not be started.
+    InstallNoThread { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot start the install thread: {detail}"),
+        ru: format!("не удалось запустить поток установки: {detail}"),
+    }
+
+    // Why the VB-CABLE pack was refused. Entry names are shown as they
+    // are, quoted.
+
+    /// The pack is not a zip.
+    PackNotAnArchive { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("the driver pack is not a readable zip: {detail}"),
+        ru: format!("пакет драйвера не читается как zip-архив: {detail}"),
+    }
+    /// The pack has more entries than allowed.
+    PackTooManyEntries { count: usize = 7001, max: usize = 7002 } => Proportional {
+        en: format!("the driver pack has {count} entries, more than the {max} allowed"),
+        ru: format!(
+            "в пакете драйвера {count} {}, а допускается не больше {max}",
+            ru_plural(*count as u64, "элемент", "элемента", "элементов")
+        ),
+    }
+    /// The pack expands to more bytes than allowed.
+    PackTooLarge { max: u64 = 7001 } => Proportional {
+        en: format!("the driver pack expands to more than the {max} bytes allowed"),
+        ru: format!(
+            "пакет драйвера при распаковке превышает допустимый размер: {max} {}",
+            ru_plural(*max, "байт", "байта", "байт")
+        ),
+    }
+    /// An entry's name is refused, for `problem`.
+    PackUnsafeName {
+        name: String = "‹n›".to_owned(),
+        problem: Box<Text> = Box::new(Text::NameEmpty),
+    } => Proportional {
+        en: format!("the driver pack entry {name:?} is refused: {}", problem.value(Lang::En)),
+        ru: format!("элемент пакета драйвера {name:?} отклонён: {}", problem.value(Lang::Ru)),
+    }
+    /// An entry is a link.
+    PackLink { name: String = "‹n›".to_owned() } => Proportional {
+        en: format!("the driver pack entry {name:?} is a link"),
+        ru: format!("элемент пакета драйвера {name:?} является ссылкой"),
+    }
+    /// Two entries collide once case is ignored.
+    PackCollision {
+        other: String = "‹o›".to_owned(),
+        name: String = "‹n›".to_owned(),
+    } => Proportional {
+        en: format!("the driver pack entries {other:?} and {name:?} collide when case is ignored"),
+        ru: format!(
+            "элементы пакета драйвера {other:?} и {name:?} совпадают без учёта регистра"
+        ),
+    }
+    /// An entry cannot be read.
+    PackUnreadable {
+        name: String = "‹n›".to_owned(),
+        error: String = "‹e›".to_owned(),
+    } => Proportional {
+        en: format!("the driver pack entry {name:?} cannot be read: {error}"),
+        ru: format!("элемент пакета драйвера {name:?} не читается: {error}"),
+    }
+    /// An extracted file changed.
+    PackModified { name: String = "‹n›".to_owned() } => Proportional {
+        en: format!("the extracted file {name:?} differs from the driver pack"),
+        ru: format!("распакованный файл {name:?} отличается от пакета драйвера"),
+    }
+    /// The pack has no setup program of that name.
+    PackMissingSetup { name: String = "‹n›".to_owned() } => Proportional {
+        en: format!("the driver pack has no setup program {name:?}"),
+        ru: format!("в пакете драйвера нет установщика {name:?}"),
+    }
+
+    // Why a pack entry's name is refused.
+
+    NameNotUtf8 => Proportional { en: "it is not UTF-8", ru: "имя не в кодировке UTF-8" }
+    NameEmpty => Proportional { en: "it is empty", ru: "имя пустое" }
+    NameAbsolute => Proportional { en: "it is an absolute path", ru: "это абсолютный путь" }
+    NameDrivePrefix => Proportional {
+        en: "it starts with a drive",
+        ru: "имя начинается с буквы диска",
+    }
+    NameParentDir => Proportional {
+        en: "it has a `..` component",
+        ru: "в имени есть компонент `..`",
+    }
+    NameCurrentDir => Proportional {
+        en: "it has a `.` component",
+        ru: "в имени есть компонент `.`",
+    }
+    NameEmptyComponent => Proportional {
+        en: "it has an empty component",
+        ru: "в имени есть пустой компонент",
+    }
+    NameColon => Proportional {
+        en: "it has a `:` (an alternate data stream)",
+        ru: "в имени есть `:` (альтернативный поток данных)",
+    }
+    NameTrailingDotOrSpace => Proportional {
+        en: "a component ends with a dot or a space",
+        ru: "компонент имени оканчивается точкой или пробелом",
+    }
+    NameForbiddenChar { ch: char = '¤' } => Proportional {
+        en: format!("it has the character {}", ch.value(Lang::En)),
+        ru: format!("в имени есть символ {}", ch.value(Lang::Ru)),
+    }
+    NameReserved => Proportional {
+        en: "it uses a reserved device name",
+        ru: "это зарезервированное имя устройства",
+    }
+
+    // How the bundled driver differs from its manifest. Entry paths are
+    // shown as they are.
+
+    /// The entry at `path` differs, as `kind`.
+    MismatchAt {
+        path: String = "‹p›".to_owned(),
+        kind: Box<Text> = Box::new(Text::MismatchMissing),
+    } => Proportional {
+        en: format!("{path}: {}", kind.value(Lang::En)),
+        ru: format!("{path}: {}", kind.value(Lang::Ru)),
+    }
+    /// The bundle root differs, as `kind`.
+    MismatchAtRoot { kind: Box<Text> = Box::new(Text::MismatchMissing) } => Proportional {
+        en: format!("the bundle root: {}", kind.value(Lang::En)),
+        ru: format!("корневая папка драйвера: {}", kind.value(Lang::Ru)),
+    }
+    MismatchMissing => Proportional { en: "missing", ru: "отсутствует" }
+    MismatchExtra => Proportional { en: "not in the manifest", ru: "нет в манифесте" }
+    MismatchTypeChanged => Proportional {
+        en: "of another type than the manifest's",
+        ru: "другого типа, чем в манифесте",
+    }
+    MismatchLink => Proportional { en: "a symbolic link", ru: "символическая ссылка" }
+    MismatchSpecial => Proportional {
+        en: "not a regular file or directory",
+        ru: "не обычный файл и не папка",
+    }
+    MismatchLength { actual: u64 = 7001, expected: u64 = 7002 } => Proportional {
+        en: format!("{actual} bytes, the manifest says {expected}"),
+        ru: format!(
+            "{actual} {}, а в манифесте {expected}",
+            ru_plural(*actual, "байт", "байта", "байт")
+        ),
+    }
+    MismatchOversized => Proportional {
+        en: "longer than the manifest's length",
+        ru: "длиннее, чем указано в манифесте",
+    }
+    MismatchDigest => Proportional {
+        en: "its SHA-256 differs from the manifest's",
+        ru: "SHA-256 не совпадает с манифестом",
+    }
+    MismatchIo { detail: String = "‹d›".to_owned() } => Proportional {
+        en: format!("cannot be read: {detail}"),
+        ru: format!("не читается: {detail}"),
     }
 }

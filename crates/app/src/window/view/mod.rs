@@ -49,8 +49,7 @@ use crate::text::Text;
 use crate::tray::{Indicator, mic_indicator};
 use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, ExitReport};
 use crate::window::device_block::{
-    self, BlockView, DOWNLOAD_LINK_TEXT, Line, LineKind, MIC_ACCESS_DENIED_NOTE, Offer,
-    PostInstallNote, VB_CABLE_URL,
+    self, BlockView, Line, LineKind, Offer, PostInstallNote, VB_CABLE_URL,
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
@@ -269,9 +268,8 @@ impl ViewPlatform {
             keys: platform::hotkey_keys(),
             hotkeys_supported: platform::global_hotkeys_supported(),
             missing_hint: platform::virtual_device_missing_hint(),
-            setup,
             offer: platform_offer(
-                setup,
+                &setup,
                 Installable {
                     pack_embedded: install::embedded_pack().is_some(),
                     one_click_supported: platform::one_click_install_supported(),
@@ -279,6 +277,7 @@ impl ViewPlatform {
                     driver_backend: platform::driver_backend().is_some(),
                 },
             ),
+            setup,
         }
     }
 }
@@ -299,7 +298,7 @@ pub struct Installable {
 /// The missing-device block's offer for `setup`: the driver's button needs
 /// a matching payload and a backend, VB-CABLE's an embedded pack and a
 /// machine that runs its setup. Pure.
-pub fn platform_offer(setup: DeviceSetup, can: Installable) -> Offer {
+pub fn platform_offer(setup: &DeviceSetup, can: Installable) -> Offer {
     match setup {
         DeviceSetup::Driver { .. } => device_block::offer(can.driver_payload, can.driver_backend),
         DeviceSetup::VbCable | DeviceSetup::Hint(_) => {
@@ -405,7 +404,7 @@ pub struct WindowView<S> {
     last_install_button: Option<(egui::Rect, bool)>,
     /// The install button's text the last frame drew.
     #[cfg(test)]
-    last_install_button_text: Option<&'static str>,
+    last_install_button_text: Option<String>,
     /// The install's lines the last frame drew in the block.
     #[cfg(test)]
     last_install_lines: Vec<String>,
@@ -774,9 +773,10 @@ impl<S: AuditionSpawner> WindowView<S> {
         let block = device_block::block(
             &host.snapshot().map.mic().target(),
             presence,
-            self.platform.setup,
+            &self.platform.setup,
             self.platform.offer,
             device_block::activity(&install.state),
+            self.platform.lang,
         );
         let note = host.note();
         let window_height = ui.max_rect().height();
@@ -1340,7 +1340,7 @@ impl<S: AuditionSpawner> WindowView<S> {
         }
         // An install's status shows in any block: the target may have
         // changed while its setup still runs.
-        let lines = device_block::install_lines(install);
+        let lines = device_block::install_lines(install, self.platform.lang);
         let block_style = TextStyle::Name(theme::BLOCK_STYLE.into());
         let _frame = widgets::notice_card(ui, BLOCK_LABEL, lines.tone(), |ui| {
             let text = token_color(ui, Token::Text);
@@ -1357,7 +1357,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                     // The link on its own line, so it never wraps.
                     Line::TextWithLink { text, link, url } => {
-                        let line = RichText::new(*text).color(muted);
+                        let line = RichText::new(text.as_str()).color(muted);
                         ui.label(line.text_style(block_style.clone()));
                         let link = widgets::link(link);
                         let response = ui.add(link).tip(url);
@@ -1377,10 +1377,11 @@ impl<S: AuditionSpawner> WindowView<S> {
             }
             match block.offer() {
                 Some(Offer::Button) => {
-                    let text = device_block::install_button_text(self.platform.setup);
+                    let text = device_block::install_button_text(&self.platform.setup)
+                        .render(self.platform.lang);
                     let enabled = lines.button_enabled
-                        && device_block::startable(self.platform.setup, presence);
-                    let button = widgets::button(ButtonKind::Primary, None, text);
+                        && device_block::startable(&self.platform.setup, presence);
+                    let button = widgets::button(ButtonKind::Primary, None, &text);
                     let response = ui.add_enabled(enabled, button);
                     #[cfg(test)]
                     {
@@ -1392,7 +1393,8 @@ impl<S: AuditionSpawner> WindowView<S> {
                     }
                 }
                 Some(Offer::Link) => {
-                    let link = widgets::link(DOWNLOAD_LINK_TEXT);
+                    let text = Text::BlockDownloadVbCable.render(self.platform.lang);
+                    let link = widgets::link(&text);
                     let response = ui.add(link).tip(VB_CABLE_URL);
                     #[cfg(test)]
                     self.last_block_links.push((VB_CABLE_URL, response.rect));
@@ -1424,18 +1426,13 @@ impl<S: AuditionSpawner> WindowView<S> {
             return;
         };
         let _frame = widgets::notice_card(ui, NOTE_LABEL, CardTone::Success, |ui| {
-            let text = device_block::note_text(self.platform.setup);
-            ui.label(RichText::new(text).color(token_color(ui, Token::Text)));
-            let denied = note.capture_denied.then_some(MIC_ACCESS_DENIED_NOTE);
-            if let Some(denied) = denied {
+            let lines = note.lines(&self.platform.setup, self.platform.lang);
+            ui.label(RichText::new(&lines.text).color(token_color(ui, Token::Text)));
+            if let Some(denied) = &lines.denied {
                 let look = status_line_look(LineKind::Warning);
                 widgets::status_line(ui, look, denied, ui.available_width());
             }
-            let failed = note
-                .enable_error
-                .as_deref()
-                .map(device_block::enable_failed_text);
-            if let Some(text) = &failed {
+            if let Some(text) = &lines.failed {
                 let look = status_line_look(LineKind::Problem);
                 widgets::status_line(ui, look, text, ui.available_width());
             }
@@ -1448,9 +1445,9 @@ impl<S: AuditionSpawner> WindowView<S> {
                 .inner;
             #[cfg(test)]
             {
-                let lines = std::iter::once(text.to_owned())
-                    .chain(denied.map(str::to_owned))
-                    .chain(failed)
+                let lines = std::iter::once(lines.text)
+                    .chain(lines.denied)
+                    .chain(lines.failed)
                     .collect();
                 self.last_note = Some((lines, response.rect));
             }

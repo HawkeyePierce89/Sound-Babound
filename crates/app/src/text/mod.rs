@@ -12,6 +12,8 @@
 
 use babound_engine::{BackendDetail, BuildError, BuildErrorKind, DeviceName};
 
+use crate::install::driver::{Excerpt, TxStep};
+use crate::install::manifest::{Mismatch, MismatchKind};
 use crate::lang::Lang;
 
 /// Declares the catalogue: one `Text` enum, its `render`, and the test-only
@@ -115,6 +117,54 @@ impl TextValue for usize {
     }
 }
 
+/// A size in bytes, in digits.
+impl TextValue for u64 {
+    fn value(&self, _lang: Lang) -> String {
+        self.to_string()
+    }
+}
+
+/// An exit code, in digits.
+impl TextValue for u32 {
+    fn value(&self, _lang: Lang) -> String {
+        self.to_string()
+    }
+}
+
+/// An exit code, in digits.
+impl TextValue for i32 {
+    fn value(&self, _lang: Lang) -> String {
+        self.to_string()
+    }
+}
+
+/// A character, quoted as Rust's `Debug` quotes it (`'<'`).
+impl TextValue for char {
+    fn value(&self, _lang: Lang) -> String {
+        format!("{self:?}")
+    }
+}
+
+/// A driver transaction step: its result-line word in English, its name
+/// in Russian.
+impl TextValue for TxStep {
+    fn value(&self, lang: Lang) -> String {
+        tx_step_text(*self).render(lang)
+    }
+}
+
+/// The installer's own output, shown as it is; no output in the
+/// language's words.
+impl TextValue for Excerpt {
+    fn value(&self, lang: Lang) -> String {
+        if self.0.is_empty() {
+            Text::NoOutput.render(lang)
+        } else {
+            self.0.clone()
+        }
+    }
+}
+
 /// A nested catalogue text, rendered in the same language.
 impl TextValue for Box<Text> {
     fn value(&self, lang: Lang) -> String {
@@ -170,6 +220,70 @@ pub fn build_error_text(err: &BuildError) -> Text {
     }
 }
 
+/// The Russian plural form of `n`: `one` (1, 21, 101, …), `few` (2–4,
+/// 22–24, …) or `many` (0, 5–20, 25–30, …, the teens included), for a
+/// count inside a sentence.
+pub fn ru_plural<'a>(n: u64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    let (last, last_two) = (n % 10, n % 100);
+    if (11..=14).contains(&last_two) {
+        many
+    } else if last == 1 {
+        one
+    } else if (2..=4).contains(&last) {
+        few
+    } else {
+        many
+    }
+}
+
+/// A driver transaction step's name.
+fn tx_step_text(step: TxStep) -> Text {
+    match step {
+        TxStep::Privileges => Text::TxPrivileges,
+        TxStep::Manifest => Text::TxManifest,
+        TxStep::Ancestors => Text::TxAncestors,
+        TxStep::Guard => Text::TxGuard,
+        TxStep::Staging => Text::TxStaging,
+        TxStep::Copy => Text::TxCopy,
+        TxStep::ExtraEntry => Text::TxExtraEntry,
+        TxStep::Metadata => Text::TxMetadata,
+        TxStep::Verify => Text::TxVerify,
+        TxStep::Signature => Text::TxSignature,
+        TxStep::Commit => Text::TxCommit,
+    }
+}
+
+/// How the bundled driver differs from its manifest, as a UI text: the
+/// entry's path as it is. Its English rendering is the mismatch's
+/// `Display` (`manifest.rs` stays free of the catalogue: `build.rs`
+/// includes it).
+pub fn mismatch_text(mismatch: &Mismatch) -> Text {
+    let kind = Box::new(match &mismatch.kind {
+        MismatchKind::Missing => Text::MismatchMissing,
+        MismatchKind::Extra => Text::MismatchExtra,
+        MismatchKind::TypeChanged => Text::MismatchTypeChanged,
+        MismatchKind::Link => Text::MismatchLink,
+        MismatchKind::Special => Text::MismatchSpecial,
+        MismatchKind::Length { expected, actual } => Text::MismatchLength {
+            actual: *actual,
+            expected: *expected,
+        },
+        MismatchKind::Oversized => Text::MismatchOversized,
+        MismatchKind::Digest => Text::MismatchDigest,
+        MismatchKind::Io(detail) => Text::MismatchIo {
+            detail: detail.clone(),
+        },
+    });
+    if mismatch.path.is_empty() {
+        Text::MismatchAtRoot { kind }
+    } else {
+        Text::MismatchAt {
+            path: mismatch.path.clone(),
+            kind,
+        }
+    }
+}
+
 /// How an entry is painted, for the font coverage test.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +314,7 @@ pub struct Sample {
 /// The entries whose Russian rendering may equal the English one: product
 /// names, symbols and numbers.
 #[cfg(test)]
-pub const SAME_IN_BOTH: &[&str] = &[];
+pub const SAME_IN_BOTH: &[&str] = &["BlockVbCableLink"];
 
 /// Checks one entry's pair of renderings, given each field's rendering in
 /// each language (`values_en`, `values_ru`). It fails on an empty Russian
@@ -360,6 +474,109 @@ mod tests {
                     .collect()
             });
             assert!(missing.is_empty(), "{family:?} lacks {missing:?}");
+        }
+    }
+
+    #[test]
+    fn ru_plural_picks_the_form_by_the_last_digits() {
+        let form = |n| ru_plural(n, "one", "few", "many");
+        for (n, expected) in [
+            (0, "many"),
+            (1, "one"),
+            (2, "few"),
+            (5, "many"),
+            (11, "many"),
+            (12, "many"),
+            (21, "one"),
+            (22, "few"),
+            (25, "many"),
+            (111, "many"),
+            (112, "many"),
+        ] {
+            assert_eq!(form(n), expected, "{n}");
+        }
+    }
+
+    #[test]
+    fn counts_inside_russian_sentences_agree() {
+        for (n, entries, bytes) in [
+            (1, "1 элемент,", "1 байт"),
+            (2, "2 элемента,", "2 байта"),
+            (5, "5 элементов,", "5 байт"),
+            (11, "11 элементов,", "11 байт"),
+            (21, "21 элемент,", "21 байт"),
+            (111, "111 элементов,", "111 байт"),
+        ] {
+            let many = Text::PackTooManyEntries {
+                count: n as usize,
+                max: 128,
+            }
+            .render(Lang::Ru);
+            assert_eq!(
+                many,
+                format!("в пакете драйвера {entries} а допускается не больше 128")
+            );
+            let large = Text::PackTooLarge { max: n }.render(Lang::Ru);
+            assert_eq!(
+                large,
+                format!("пакет драйвера при распаковке превышает допустимый размер: {bytes}")
+            );
+            let length = mismatch_text(&Mismatch {
+                path: "Contents/Info.plist".to_owned(),
+                kind: MismatchKind::Length {
+                    expected: 640,
+                    actual: n,
+                },
+            })
+            .render(Lang::Ru);
+            assert_eq!(
+                length,
+                format!("Contents/Info.plist: {bytes}, а в манифесте 640")
+            );
+        }
+        // English keeps today's wording, whatever the count.
+        assert_eq!(
+            Text::PackTooManyEntries { count: 1, max: 128 }.render(Lang::En),
+            "the driver pack has 1 entries, more than the 128 allowed"
+        );
+        assert_eq!(
+            Text::PackTooLarge { max: 21 }.render(Lang::En),
+            "the driver pack expands to more than the 21 bytes allowed"
+        );
+    }
+
+    #[test]
+    fn a_mismatch_renders_as_its_display_in_english() {
+        let kinds = [
+            MismatchKind::Missing,
+            MismatchKind::Extra,
+            MismatchKind::TypeChanged,
+            MismatchKind::Link,
+            MismatchKind::Special,
+            MismatchKind::Length {
+                expected: 3,
+                actual: 4,
+            },
+            MismatchKind::Oversized,
+            MismatchKind::Digest,
+            MismatchKind::Io("denied".to_owned()),
+        ];
+        for path in ["", "Contents/MacOS/SoundBaboundMic"] {
+            for kind in &kinds {
+                let mismatch = Mismatch {
+                    path: path.to_owned(),
+                    kind: kind.clone(),
+                };
+                let text = mismatch_text(&mismatch);
+                assert_eq!(text.render(Lang::En), mismatch.to_string());
+                let ru = text.render(Lang::Ru);
+                assert_ne!(ru, mismatch.to_string());
+                assert!(ru.starts_with(if path.is_empty() {
+                    "корневая папка драйвера: "
+                } else {
+                    "Contents/MacOS/SoundBaboundMic: "
+                }));
+            }
         }
     }
 }

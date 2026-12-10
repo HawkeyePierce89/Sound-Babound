@@ -1537,6 +1537,7 @@ mod wrapper_tests {
         let Outcome::Unknown(diagnostic) = outcome else {
             panic!("{outcome:?}");
         };
+        let diagnostic = diagnostic.to_string();
         assert!(diagnostic.contains("error 3"), "{diagnostic}");
     }
 
