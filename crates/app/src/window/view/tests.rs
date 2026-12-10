@@ -1658,15 +1658,7 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         .iter()
         .map(|text| (text.to_string(), FontFamily::Proportional))
         .collect();
-    // Captions are drawn upper-cased; the list's count is digits.
-    for lang in Lang::ALL {
-        for caption in [Text::ListCaption, Text::Settings, Text::MicBox] {
-            strings.push((
-                caption.render(lang).to_uppercase(),
-                FontFamily::Proportional,
-            ));
-        }
-    }
+    // The list's count is digits.
     strings.push(("0123456789".to_owned(), FontFamily::Proportional));
     // The monospace texts: the volume readouts, the mic report (with this
     // platform's missing-device hint), the banner's error and paths, whole
@@ -1708,19 +1700,22 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         for text in [MicRefusal.text(), Text::ChipTooltip] {
             strings.push((text.render(lang), FontFamily::Proportional));
         }
+        // Every painting of every entry; captions are drawn upper-cased.
         for sample in Text::samples() {
-            match sample.paint {
-                crate::text::Paint::Proportional => {
-                    strings.push((sample.text.render(lang), FontFamily::Proportional));
+            for paint in sample.paints {
+                let text = sample.text.render(lang);
+                match paint {
+                    crate::text::Paint::Proportional => {
+                        strings.push((text, FontFamily::Proportional));
+                    }
+                    crate::text::Paint::Caption => {
+                        strings.push((text.to_uppercase(), FontFamily::Proportional));
+                    }
+                    crate::text::Paint::Monospace => {
+                        strings.push((text, FontFamily::Monospace));
+                    }
+                    crate::text::Paint::NotPainted => {}
                 }
-                crate::text::Paint::Caption => strings.push((
-                    sample.text.render(lang).to_uppercase(),
-                    FontFamily::Proportional,
-                )),
-                crate::text::Paint::Monospace => {
-                    strings.push((sample.text.render(lang), FontFamily::Monospace));
-                }
-                crate::text::Paint::NotPainted => {}
             }
         }
     }

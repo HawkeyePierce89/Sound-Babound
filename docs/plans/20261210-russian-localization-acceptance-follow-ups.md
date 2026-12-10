@@ -229,14 +229,14 @@ translated stay as they are. There are six areas:
 - Modify: `crates/app/src/text/mod.rs`, `crates/app/src/text/entries.rs`,
   `crates/app/src/window/view/tests.rs` (`fixed_ui_strings`)
 
-- [ ] Add a test-only `Probe` trait (`fn probe(&self) -> Self`, a different
+- [x] Add a test-only `Probe` trait (`fn probe(&self) -> Self`, a different
   value whose rendering differs) for every field type:
   - `String`, the integers, `char`, `TxStep`, `Excerpt`, `Box<Text>`,
     `DeviceName`, `BackendDetail` and `BuildErrorKind`.
-- [ ] Have the macro generate the test-only `Text::probed(index)`: the same
+- [x] Have the macro generate the test-only `Text::probed(index)`: the same
   entry with field `index` replaced by its probe. It uses a running counter
   over the field initializers.
-- [ ] Replace `check_pair` by a pure `check_entry` over a render function
+- [x] Replace `check_pair` by a pure `check_entry` over a render function
   `Fn(Lang, Option<usize>) -> String` and a field count:
   - A field is dropped in a language when probing it does not change that
     rendering.
@@ -245,14 +245,14 @@ translated stay as they are. There are six areas:
     value or inside the prose cannot hide a dropped value.
   - The order check compares those positions, unless the entry has
     `reorder`.
-- [ ] Keep the empty and same-as-English checks.
-- [ ] Add a check that the Russian rendering contains a Cyrillic letter.
+- [x] Keep the empty and same-as-English checks.
+- [x] Add a check that the Russian rendering contains a Cyrillic letter.
   There are two separate exceptions:
   - the entries on `SAME_IN_BOTH`;
   - the entries whose Russian, with every value's rendering removed, holds no
     letter at all (value-only formatting such as `OwnerSound`, which is not
     put on `SAME_IN_BOTH`).
-- [ ] Let an entry declare several paintings: `=> Proportional + Caption { … }`,
+- [x] Let an entry declare several paintings: `=> Proportional + Caption { … }`,
   with `Sample.paints` a list.
   - Declare `ListCaption`, `Settings` and `MicBox` as
     `Proportional + Caption`.
@@ -260,11 +260,11 @@ translated stay as they are. There are six areas:
     `ConfigParseFailed`, and any other banner error entry the view draws in
     both families) as `Proportional + Monospace`.
   - Declare any other entry found painted in more than one way the same way.
-- [ ] Rework `fixed_ui_strings`: drop its hand-written caption loop and take
+- [x] Rework `fixed_ui_strings`: drop its hand-written caption loop and take
   every painting from `Sample.paints`. Keep its coverage of composed and
   run-time values: the formatted reports, paths, percentages, the errors in
   both families and the hotkey labels.
-- [ ] Add tests:
+- [x] Add tests:
   - `OwnerSound { name: "Kick" }` renders exactly «Kick» in Russian.
   - A prose entry whose "Russian" is Latin only and different from the
     English is rejected.
@@ -275,7 +275,7 @@ translated stay as they are. There are six areas:
   - A valid entry with such an overlap passes.
   - Swapped values are rejected.
   - The real catalogue walk passes.
-- [ ] Run `cargo test --workspace`. It must pass.
+- [x] Run `cargo test --workspace`. It must pass.
 
 ### Task 5: Independent Russian literals and the wider literal scan
 

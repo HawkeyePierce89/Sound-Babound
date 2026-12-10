@@ -17,26 +17,28 @@ use crate::install::manifest::{Mismatch, MismatchKind};
 use crate::lang::Lang;
 
 /// Declares the catalogue: one `Text` enum, its `render`, and the test-only
-/// `samples` and `values`.
+/// `samples`, `values` and `probed`.
 ///
 /// Each entry reads
 ///
 /// ```text
 /// /// Doc.
-/// Variant { field: Type = sample, … } => Painting {
+/// Variant { field: Type = sample, … } => Painting + Painting … {
 ///     reorder: true,          // optional: Russian may reorder the values
 ///     en: <expr over the fields>,
 ///     ru: <expr over the fields>,
 /// }
 /// ```
 ///
-/// where the field list is optional, `Painting` is a [`Paint`] variant and
-/// each rendering is a `&str` or `String` expression. A field is shown
-/// through [`TextValue::value`] in that rendering's language.
+/// where the field list is optional, each `Painting` is a [`Paint`] variant
+/// (one or more, joined by `+`: every way the entry is painted) and each
+/// rendering is a `&str` or `String` expression. A field is shown through
+/// [`TextValue::value`] in that rendering's language.
 macro_rules! catalogue {
     ($(
         $(#[$meta:meta])*
-        $variant:ident $({ $($field:ident : $ty:ty = $sample:expr),* $(,)? })? => $paint:ident {
+        $variant:ident $({ $($field:ident : $ty:ty = $sample:expr),* $(,)? })?
+            => $paint:ident $(+ $paints:ident)* {
             $(reorder: $reorder:literal,)?
             en: $en:expr,
             ru: $ru:expr $(,)?
@@ -72,7 +74,10 @@ macro_rules! catalogue {
                     $crate::text::Sample {
                         name: stringify!($variant),
                         text: Text::$variant $({ $($field: $sample),* })?,
-                        paint: $crate::text::Paint::$paint,
+                        paints: &[
+                            $crate::text::Paint::$paint
+                            $(, $crate::text::Paint::$paints)*
+                        ],
                         reorder: false $(|| $reorder)?,
                     },
                 )*]
@@ -86,6 +91,31 @@ macro_rules! catalogue {
                         Text::$variant $({ $($field),* })? => {
                             vec![$($($crate::text::TextValue::value($field, lang)),*)?]
                         }
+                    )*
+                }
+            }
+
+            /// The same entry with field `index` (in declaration order)
+            /// replaced by its [`Probe`](crate::text::Probe); an index past
+            /// the last field changes nothing.
+            #[cfg(test)]
+            #[allow(unused_assignments)]
+            pub fn probed(&self, index: usize) -> Text {
+                // A running counter over the field initializers, which
+                // Rust evaluates in the order written.
+                #[allow(unused_mut, unused_variables)]
+                let mut field = 0usize;
+                match self {
+                    $(
+                        Text::$variant $({ $($field),* })? => Text::$variant $({ $($field: {
+                            let probe = field == index;
+                            field += 1;
+                            if probe {
+                                $crate::text::Probe::probe($field)
+                            } else {
+                                ::std::clone::Clone::clone($field)
+                            }
+                        }),* })?,
                     )*
                 }
             }
@@ -287,7 +317,7 @@ pub fn mismatch_text(mismatch: &Mismatch) -> Text {
 
 /// How an entry is painted, for the font coverage test.
 #[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Paint {
     /// In the proportional family, as written.
     Proportional,
@@ -306,7 +336,8 @@ pub struct Sample {
     /// The entry's variant name.
     pub name: &'static str,
     pub text: Text,
-    pub paint: Paint,
+    /// Every way the entry is painted (one at least).
+    pub paints: &'static [Paint],
     /// Whether the Russian rendering may show the values in another order.
     pub reorder: bool,
 }
@@ -316,55 +347,253 @@ pub struct Sample {
 #[cfg(test)]
 pub const SAME_IN_BOTH: &[&str] = &["BlockVbCableLink", "WindowTitle"];
 
-/// Checks one entry's pair of renderings, given each field's rendering in
-/// each language (`values_en`, `values_ru`). It fails on an empty Russian
-/// rendering, a value either rendering leaves out, two values the Russian
-/// rendering shows out of the English order (unless `reorder_allowed`) and
-/// a Russian rendering equal to the English one (unless `same_allowed`).
+/// A different value of a field's type whose rendering differs in both
+/// languages, for the catalogue check: an entry drops a field when probing
+/// it leaves the rendering as it was.
 #[cfg(test)]
-pub fn check_pair(
-    en: &str,
-    ru: &str,
-    values_en: &[String],
-    values_ru: &[String],
-    reorder_allowed: bool,
-    same_allowed: bool,
-) -> Result<(), String> {
+pub trait Probe {
+    fn probe(&self) -> Self;
+}
+
+/// The probe's mark, put in front of a text value so that the rendering
+/// differs right where the value starts.
+#[cfg(test)]
+const PROBE_MARK: char = '⁂';
+
+#[cfg(test)]
+impl Probe for String {
+    fn probe(&self) -> Self {
+        format!("{PROBE_MARK}{self}")
+    }
+}
+
+#[cfg(test)]
+impl Probe for usize {
+    fn probe(&self) -> Self {
+        self.wrapping_add(1)
+    }
+}
+
+#[cfg(test)]
+impl Probe for u64 {
+    fn probe(&self) -> Self {
+        self.wrapping_add(1)
+    }
+}
+
+#[cfg(test)]
+impl Probe for u32 {
+    fn probe(&self) -> Self {
+        self.wrapping_add(1)
+    }
+}
+
+#[cfg(test)]
+impl Probe for i32 {
+    fn probe(&self) -> Self {
+        self.wrapping_add(1)
+    }
+}
+
+#[cfg(test)]
+impl Probe for char {
+    fn probe(&self) -> Self {
+        if *self == PROBE_MARK {
+            '¶'
+        } else {
+            PROBE_MARK
+        }
+    }
+}
+
+/// Another step, sharing no first letter with the sample's in either
+/// language.
+#[cfg(test)]
+impl Probe for TxStep {
+    fn probe(&self) -> Self {
+        if *self == TxStep::Verify {
+            TxStep::Copy
+        } else {
+            TxStep::Verify
+        }
+    }
+}
+
+#[cfg(test)]
+impl Probe for Excerpt {
+    fn probe(&self) -> Self {
+        match self {
+            Excerpt::Line(line) => Excerpt::Line(line.probe()),
+            Excerpt::NoOutput => Excerpt::Line(PROBE_MARK.to_string()),
+        }
+    }
+}
+
+/// Another text, rendered differently in both languages.
+#[cfg(test)]
+impl Probe for Box<Text> {
+    fn probe(&self) -> Self {
+        let differs = |other: &Text| {
+            Lang::ALL
+                .iter()
+                .all(|&lang| other.render(lang) != self.render(lang))
+        };
+        Box::new(
+            [Text::NoOutput, Text::UnknownDevice]
+                .into_iter()
+                .find(|other| differs(other))
+                .unwrap_or(Text::OwnerOtherSound),
+        )
+    }
+}
+
+#[cfg(test)]
+impl Probe for DeviceName {
+    fn probe(&self) -> Self {
+        match self {
+            DeviceName::Named(name) => DeviceName::Named(name.probe()),
+            DeviceName::Unknown => DeviceName::Named(PROBE_MARK.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Probe for BackendDetail {
+    fn probe(&self) -> Self {
+        match self {
+            BackendDetail::Message(message) => BackendDetail::Message(message.probe()),
+            BackendDetail::NoHost => BackendDetail::Message(PROBE_MARK.to_string()),
+        }
+    }
+}
+
+/// Another kind with another short reason.
+#[cfg(test)]
+impl Probe for BuildErrorKind {
+    fn probe(&self) -> Self {
+        if *self == BuildErrorKind::FeedbackExcluded {
+            BuildErrorKind::NoDevice
+        } else {
+            BuildErrorKind::FeedbackExcluded
+        }
+    }
+}
+
+/// An entry to check: its rendering in a language with one field probed
+/// (`Some(index)`) or none, and how many fields it has.
+#[cfg(test)]
+pub struct EntryCheck<'a> {
+    pub render: &'a dyn Fn(Lang, Option<usize>) -> String,
+    pub fields: usize,
+    /// Each field's rendering in Russian, for the letter exception.
+    pub values_ru: &'a [String],
+    pub reorder_allowed: bool,
+    pub same_allowed: bool,
+}
+
+/// Where field `index` shows in `lang`'s rendering: the first character
+/// (as a byte offset) where the rendering and the one with that field
+/// probed differ. `None` when probing changes nothing: the field is
+/// dropped. A sample that also occurs in another value or in the prose
+/// cannot hide a dropped value.
+#[cfg(test)]
+fn value_position(
+    render: &dyn Fn(Lang, Option<usize>) -> String,
+    lang: Lang,
+    index: usize,
+) -> Option<usize> {
+    let plain = render(lang, None);
+    let probed = render(lang, Some(index));
+    if plain == probed {
+        return None;
+    }
+    let mut at = plain.len();
+    for ((offset, a), b) in plain.char_indices().zip(probed.chars()) {
+        if a != b {
+            at = offset;
+            break;
+        }
+    }
+    Some(at)
+}
+
+/// Whether `text` holds a Cyrillic letter.
+#[cfg(test)]
+pub fn has_cyrillic(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_alphabetic() && ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+/// Checks one entry. It fails on an empty Russian rendering, a Russian
+/// rendering equal to the English one (unless `same_allowed`), a Russian
+/// rendering without a Cyrillic letter (unless `same_allowed`, or its prose,
+/// every value's rendering removed, holds no letter at all), a field that
+/// either rendering drops (probing it changes nothing) and two values the
+/// Russian rendering shows out of the English order (unless
+/// `reorder_allowed`).
+#[cfg(test)]
+pub fn check_entry(entry: &EntryCheck<'_>) -> Result<(), String> {
+    let render = entry.render;
+    let en = render(Lang::En, None);
+    let ru = render(Lang::Ru, None);
     if ru.trim().is_empty() {
         return Err("the Russian rendering is empty".to_owned());
     }
-    if !same_allowed && ru == en {
+    if !entry.same_allowed && ru == en {
         return Err(format!(
             "the Russian rendering equals the English one: {en:?}"
         ));
     }
-    if values_en.len() != values_ru.len() {
-        return Err("the two languages have different value counts".to_owned());
-    }
-    let positions = |text: &str, values: &[String], lang: &str| -> Result<Vec<usize>, String> {
-        values
+    if !entry.same_allowed && !has_cyrillic(&ru) {
+        let prose = entry
+            .values_ru
             .iter()
-            .map(|value| {
-                text.find(value.as_str())
-                    .ok_or_else(|| format!("the {lang} rendering {text:?} lacks {value:?}"))
+            .fold(ru.clone(), |prose, value| prose.replace(value.as_str(), ""));
+        if prose.chars().any(char::is_alphabetic) {
+            return Err(format!(
+                "the Russian rendering {ru:?} has no Cyrillic letter"
+            ));
+        }
+    }
+    let positions = |lang: Lang, name: &str, text: &str| -> Result<Vec<usize>, String> {
+        (0..entry.fields)
+            .map(|index| {
+                value_position(render, lang, index)
+                    .ok_or_else(|| format!("the {name} rendering {text:?} drops value {index}"))
             })
             .collect()
     };
-    let at_en = positions(en, values_en, "English")?;
-    let at_ru = positions(ru, values_ru, "Russian")?;
-    if !reorder_allowed {
+    let at_en = positions(Lang::En, "English", &en)?;
+    let at_ru = positions(Lang::Ru, "Russian", &ru)?;
+    if !entry.reorder_allowed {
         let mut order: Vec<usize> = (0..at_en.len()).collect();
         order.sort_by_key(|&index| at_en[index]);
         for pair in order.windows(2) {
             if at_ru[pair[0]] > at_ru[pair[1]] {
                 return Err(format!(
-                    "the Russian rendering {ru:?} shows {:?} after {:?}",
-                    values_ru[pair[0]], values_ru[pair[1]]
+                    "the Russian rendering {ru:?} shows value {} after value {}",
+                    pair[0], pair[1]
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// The check of a catalogue entry, by its sample.
+#[cfg(test)]
+pub fn check_sample(sample: &Sample) -> Result<(), String> {
+    let render = |lang: Lang, probe: Option<usize>| match probe {
+        None => sample.text.render(lang),
+        Some(index) => sample.text.probed(index).render(lang),
+    };
+    check_entry(&EntryCheck {
+        render: &render,
+        fields: sample.text.values(Lang::En).len(),
+        values_ru: &sample.text.values(Lang::Ru),
+        reorder_allowed: sample.reorder,
+        same_allowed: SAME_IN_BOTH.contains(&sample.name),
+    })
 }
 
 #[cfg(test)]
@@ -380,27 +609,13 @@ mod tests {
         let mut failures = Vec::new();
         for sample in &samples {
             assert!(names.insert(sample.name), "{} twice", sample.name);
-            let en = sample.text.render(Lang::En);
-            let ru = sample.text.render(Lang::Ru);
-            let values_en = sample.text.values(Lang::En);
-            let values_ru = sample.text.values(Lang::Ru);
-            // The samples are distinguishable, so a value is found where
-            // it belongs.
-            for values in [&values_en, &values_ru] {
-                let distinct: HashSet<&String> = values.iter().collect();
-                assert_eq!(distinct.len(), values.len(), "{}: {values:?}", sample.name);
-            }
-            if en.trim().is_empty() {
+            assert!(!sample.paints.is_empty(), "{} has no painting", sample.name);
+            let distinct: HashSet<&Paint> = sample.paints.iter().collect();
+            assert_eq!(distinct.len(), sample.paints.len(), "{}", sample.name);
+            if sample.text.render(Lang::En).trim().is_empty() {
                 failures.push(format!("{}: the English rendering is empty", sample.name));
             }
-            if let Err(err) = check_pair(
-                &en,
-                &ru,
-                &values_en,
-                &values_ru,
-                sample.reorder,
-                SAME_IN_BOTH.contains(&sample.name),
-            ) {
+            if let Err(err) = check_sample(sample) {
                 failures.push(format!("{}: {err}", sample.name));
             }
         }
@@ -409,6 +624,255 @@ mod tests {
         for name in SAME_IN_BOTH {
             assert!(names.contains(name), "{name} is not an entry");
         }
+    }
+
+    #[test]
+    fn every_probe_changes_the_rendering_in_both_languages() {
+        for sample in Text::samples() {
+            let fields = sample.text.values(Lang::En).len();
+            for index in 0..fields {
+                let probed = sample.text.probed(index);
+                assert_ne!(probed, sample.text, "{} field {index}", sample.name);
+                // Only that field changed.
+                let before = sample.text.values(Lang::En);
+                let after = probed.values(Lang::En);
+                for (other, (a, b)) in before.iter().zip(&after).enumerate() {
+                    assert_eq!(a == b, other != index, "{} field {other}", sample.name);
+                }
+            }
+            // An index past the last field changes nothing.
+            assert_eq!(sample.text.probed(fields), sample.text, "{}", sample.name);
+        }
+    }
+
+    #[test]
+    fn several_paintings_are_declared_where_an_entry_is_painted_several_ways() {
+        let paints = |name: &str| -> Vec<Paint> {
+            Text::samples()
+                .into_iter()
+                .find(|sample| sample.name == name)
+                .unwrap_or_else(|| panic!("{name} is not an entry"))
+                .paints
+                .to_vec()
+        };
+        for name in ["ListCaption", "Settings", "MicBox"] {
+            assert_eq!(
+                paints(name),
+                [Paint::Proportional, Paint::Caption],
+                "{name}"
+            );
+        }
+        for name in ["ConfigReadFailed", "ConfigParseFailed"] {
+            assert_eq!(
+                paints(name),
+                [Paint::Proportional, Paint::Monospace],
+                "{name}"
+            );
+        }
+        assert_eq!(paints("Play"), [Paint::Proportional]);
+    }
+
+    #[test]
+    fn a_value_only_entry_needs_no_cyrillic_letter() {
+        let owner = Text::OwnerSound {
+            name: "Kick".to_owned(),
+        };
+        assert_eq!(owner.render(Lang::Ru), "«Kick»");
+        let sample = Sample {
+            name: "OwnerSound",
+            text: owner,
+            paints: &[Paint::Proportional],
+            reorder: false,
+        };
+        assert_eq!(check_sample(&sample), Ok(()));
+        assert!(!SAME_IN_BOTH.contains(&"OwnerSound"));
+    }
+
+    /// An entry made by hand: `en` and `ru` render the two languages from
+    /// the field values, which start as `values` and become their probe
+    /// (`⁂` in front) when probed.
+    fn hand_check(
+        values: &[&str],
+        en: fn(&[String]) -> String,
+        ru: fn(&[String]) -> String,
+        reorder_allowed: bool,
+    ) -> Result<(), String> {
+        let render = |lang: Lang, probe: Option<usize>| {
+            let fields: Vec<String> = values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    let value = value.to_string();
+                    if probe == Some(index) {
+                        value.probe()
+                    } else {
+                        value
+                    }
+                })
+                .collect();
+            match lang {
+                Lang::En => en(&fields),
+                Lang::Ru => ru(&fields),
+            }
+        };
+        let values_ru: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+        check_entry(&EntryCheck {
+            render: &render,
+            fields: values.len(),
+            values_ru: &values_ru,
+            reorder_allowed,
+            same_allowed: false,
+        })
+    }
+
+    #[test]
+    fn the_checker_accepts_a_good_entry() {
+        let en = |v: &[String]| format!("from {} to {}", v[0], v[1]);
+        assert_eq!(
+            hand_check(
+                &["‹a›", "‹b›"],
+                en,
+                |v| format!("из {} в {}", v[0], v[1]),
+                false
+            ),
+            Ok(())
+        );
+        // A reordered entry passes where it is allowed.
+        assert_eq!(
+            hand_check(
+                &["‹a›", "‹b›"],
+                en,
+                |v| format!("в {} из {}", v[1], v[0]),
+                true
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_checker_accepts_a_valid_entry_whose_samples_overlap() {
+        // One sample occurs inside the other, and both in the prose.
+        assert_eq!(
+            hand_check(
+                &["a", "ab"],
+                |v| format!("a cab: {} and {}", v[0], v[1]),
+                |v| format!("такси ab: {} и {}", v[0], v[1]),
+                false,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_checker_rejects_a_dropped_value_hidden_inside_another_value() {
+        // The Russian drops "a", whose sample occurs inside "ab".
+        let err = hand_check(
+            &["a", "ab"],
+            |v| format!("{} and {}", v[0], v[1]),
+            |v| format!("только {}", v[1]),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Russian") && err.contains("drops value 0"),
+            "{err}"
+        );
+        // So does the English.
+        let err = hand_check(
+            &["a", "ab"],
+            |v| format!("only {}", v[1]),
+            |v| format!("{} и {}", v[0], v[1]),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("English") && err.contains("drops value 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_checker_rejects_a_dropped_value_hidden_in_the_prose() {
+        // The sample "из" is also a word of the Russian prose.
+        let err = hand_check(
+            &["из", "‹b›"],
+            |v| format!("from {} to {}", v[0], v[1]),
+            |v| format!("из файла в {}", v[1]),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Russian") && err.contains("drops value 0"),
+            "{err}"
+        );
+        // The sample "to" is also a word of the English prose.
+        let err = hand_check(
+            &["to", "‹b›"],
+            |v| format!("from file to {}", v[1]),
+            |v| format!("из {} в {}", v[0], v[1]),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("English") && err.contains("drops value 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_checker_rejects_two_swapped_values() {
+        let err = hand_check(
+            &["‹a›", "‹b›"],
+            |v| format!("from {} to {}", v[0], v[1]),
+            |v| format!("в {} из {}", v[1], v[0]),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("after"), "{err}");
+    }
+
+    #[test]
+    fn the_checker_rejects_latin_only_prose() {
+        // Different from the English, but not Russian.
+        let err = hand_check(
+            &["‹a›"],
+            |v| format!("Open {}", v[0]),
+            |v| format!("Otkryt {}", v[0]),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("no Cyrillic letter"), "{err}");
+        // With the value removed there are still letters: a Latin value
+        // does not excuse Latin prose.
+        let err = hand_check(
+            &["Kick"],
+            |v| format!("{:?}", v[0]),
+            |v| format!("<{}> x", v[0]),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("no Cyrillic letter"), "{err}");
+        // Value-only formatting passes.
+        assert_eq!(
+            hand_check(
+                &["Kick"],
+                |v| format!("{:?}", v[0]),
+                |v| format!("«{}»", v[0]),
+                false
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_checker_rejects_an_empty_or_untranslated_rendering() {
+        let check = |en: fn(&[String]) -> String, ru: fn(&[String]) -> String| {
+            hand_check(&[], en, ru, false)
+        };
+        assert!(check(|_| "Quit".to_owned(), |_| String::new()).is_err());
+        assert!(check(|_| "Quit".to_owned(), |_| "  ".to_owned()).is_err());
+        assert!(check(|_| "Quit".to_owned(), |_| "Quit".to_owned()).is_err());
+        assert_eq!(check(|_| "Quit".to_owned(), |_| "Выход".to_owned()), Ok(()));
     }
 
     /// Whether a Russian text tells the user to restart («перезагрузить»)
@@ -487,49 +951,6 @@ mod tests {
             "Не найдено устройство вывода, в названии которого есть «BlackHole 2ch». Это \
              виртуальное устройство, которое указано в [mic] virtual_device в конфигурации."
         );
-    }
-
-    fn strings(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
-    #[test]
-    fn the_checker_accepts_a_good_pair() {
-        let en = strings(&["‹a›", "‹b›"]);
-        let ru = strings(&["‹a›", "‹b›"]);
-        assert_eq!(
-            check_pair("from ‹a› to ‹b›", "из ‹a› в ‹b›", &en, &ru, false, false),
-            Ok(())
-        );
-        // A reordered pair passes where the entry allows it.
-        assert_eq!(
-            check_pair("from ‹a› to ‹b›", "в ‹b› из ‹a›", &en, &ru, true, false),
-            Ok(())
-        );
-        // So does a pair the same in both where that is allowed.
-        assert_eq!(check_pair("7001", "7001", &[], &[], false, true), Ok(()));
-    }
-
-    #[test]
-    fn the_checker_rejects_a_dropped_value() {
-        let en = strings(&["‹a›", "‹b›"]);
-        let err = check_pair("from ‹a› to ‹b›", "из ‹a›", &en, &en, false, false).unwrap_err();
-        assert!(err.contains("‹b›"), "{err}");
-    }
-
-    #[test]
-    fn the_checker_rejects_two_swapped_values() {
-        let en = strings(&["‹a›", "‹b›"]);
-        let err =
-            check_pair("from ‹a› to ‹b›", "в ‹b› из ‹a›", &en, &en, false, false).unwrap_err();
-        assert!(err.contains("after"), "{err}");
-    }
-
-    #[test]
-    fn the_checker_rejects_an_empty_or_untranslated_rendering() {
-        assert!(check_pair("Quit", "", &[], &[], false, false).is_err());
-        assert!(check_pair("Quit", "  ", &[], &[], false, false).is_err());
-        assert!(check_pair("Quit", "Quit", &[], &[], false, false).is_err());
     }
 
     #[test]

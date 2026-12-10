@@ -261,7 +261,7 @@ catalogue! {
     ConfigReadFailed {
         path: String = "‹p›".to_owned(),
         detail: String = "‹d›".to_owned(),
-    } => Monospace {
+    } => Proportional + Monospace {
         en: format!("failed to read config {path}: {detail}"),
         ru: format!("не удалось прочитать конфигурацию {path}: {detail}"),
     }
@@ -269,7 +269,7 @@ catalogue! {
     ConfigParseFailed {
         path: String = "‹p›".to_owned(),
         detail: String = "‹d›".to_owned(),
-    } => Monospace {
+    } => Proportional + Monospace {
         en: format!("failed to parse config {path}: invalid config: {detail}"),
         ru: format!("не удалось разобрать конфигурацию {path}: ошибка в конфигурации: {detail}"),
     }
@@ -1568,14 +1568,14 @@ catalogue! {
              Запускайте звуки из меню в трее или кнопками воспроизведения.",
     }
     /// The header's "Mic to call" box, also the volume panel's caption.
-    MicBox => Proportional { en: "Mic to call", ru: "Микрофон в звонок" }
+    MicBox => Proportional + Caption { en: "Mic to call", ru: "Микрофон в звонок" }
     /// The "Mic to call" box's tooltip.
     MicBoxTooltip => Proportional {
         en: "Sends the sounds, and your microphone, into the call",
         ru: "Передаёт в звонок звуки и ваш микрофон",
     }
     /// The settings page's heading, also the header's switch to it.
-    Settings => Proportional { en: "Settings", ru: "Настройки" }
+    Settings => Proportional + Caption { en: "Settings", ru: "Настройки" }
     /// The settings switch's tooltip.
     SettingsTooltip => Proportional {
         en: "Shows the settings; click again for the sound list",
@@ -1638,7 +1638,7 @@ catalogue! {
     // The sound list.
 
     /// The list toolbar's caption (shown upper-cased, with the row count).
-    ListCaption => Caption { en: "Sounds", ru: "Звуки" }
+    ListCaption => Proportional + Caption { en: "Sounds", ru: "Звуки" }
     /// The "Add sound…" button.
     AddSound => Proportional { en: "Add sound…", ru: "Добавить звук…" }
     /// The "Add sound…" button's tooltip.
