@@ -5459,7 +5459,9 @@ fn scroll_down_at(
     }
 }
 
-/// Which edges of an item a scroll showed inside its viewport.
+/// Which edges of an item a scroll showed inside its viewport, each in
+/// some frame: that the item can be reached, not that it was ever wholly
+/// visible (see [`wholly_inside`] for that).
 #[derive(Debug, Default)]
 struct EdgesSeen {
     top: bool,
@@ -5477,6 +5479,84 @@ impl EdgesSeen {
     fn both(&self) -> bool {
         self.top && self.bottom
     }
+}
+
+/// Whether `item` lies wholly inside `viewport` (to half a point) in one
+/// frame.
+fn wholly_inside(item: egui::Rect, viewport: egui::Rect) -> bool {
+    viewport.expand(0.5).contains_rect(item)
+}
+
+/// An item taller than the viewport shows both its edges over two
+/// frames, which only says it can be reached; it is never wholly inside.
+#[test]
+fn a_whole_item_must_fit_its_viewport_in_one_frame() {
+    let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(200.0, 116.0));
+    let at = |top: f32| egui::Rect::from_min_size(egui::pos2(10.0, top), Vec2::new(50.0, 22.0));
+    let mut seen = EdgesSeen::default();
+    for top in [110.0, 92.0] {
+        seen.see(at(top), viewport);
+        assert!(!wholly_inside(at(top), viewport), "{top}");
+    }
+    assert!(seen.both());
+    let tall = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(200.0, 130.0));
+    assert!(wholly_inside(at(104.0), tall));
+    assert!(wholly_inside(at(100.4), tall));
+    assert!(!wholly_inside(at(99.0), tall));
+}
+
+/// Scrolls the notices of a `size` window down, 1000 pt at most, until
+/// `item` of the last frame lies wholly inside their viewport in one
+/// frame; returns whether it did. Each step is at most 5 pt (under 8 pt,
+/// so egui applies it unsmoothed) and never more than what brings the
+/// item's bottom to the viewport's bottom, so an item that fits the
+/// viewport cannot be scrolled past between two frames, and one taller
+/// than it never counts as seen.
+fn scroll_wholly_into_notices(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    item: impl Fn(&WindowView<FakeSpawner>) -> egui::Rect,
+) -> bool {
+    // An earlier scroll's large steps leave egui smoothing the rest of
+    // their delta into whatever is hovered next; ending the gesture drops
+    // it, and steps under 8 pt are applied at once, unsmoothed.
+    let notices = view.last_notices_rect.expect("the notices");
+    let end = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::ZERO,
+        phase: egui::TouchPhase::End,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame_sized(
+        ctx,
+        view,
+        host,
+        size,
+        vec![Event::PointerMoved(notices.center()), end],
+    );
+    let mut scrolled = 0.0;
+    while scrolled < 1000.0 {
+        let notices = view.last_notices_rect.expect("the notices");
+        let rect = item(view);
+        if wholly_inside(rect, notices) {
+            return true;
+        }
+        let below = rect.bottom() - notices.bottom();
+        if below <= 0.0 {
+            return false;
+        }
+        let step = below.clamp(0.5, 5.0);
+        scroll_down_at(ctx, view, host, size, notices.center(), step, 1);
+        if item(view).top() == rect.top() {
+            // The notices are at their end: the item cannot come closer.
+            return false;
+        }
+        scrolled += step;
+    }
+    false
 }
 
 /// The fixed controls the last frame drew, checked: each one's text (and
@@ -5828,10 +5908,14 @@ fn assert_layout_matrix(lang: Lang, size: Size) {
                 report.offset
             );
 
-            // The scroll steps by at most half the notices' viewport, so
-            // no edge passes between two steps however short the viewport
-            // (the Russian header's second row leaves the notices only a
-            // few points at the minimum size); a 1000 pt scroll in all.
+            // Reachable, not wholly visible: in this overloaded fixture at
+            // the minimum size (the long report, the Wayland notice and
+            // the message bar besides the block and the note) the notices'
+            // viewport is shorter than a button, so each edge only has to
+            // show at some point. The scroll steps by at most half the
+            // viewport, so no edge passes between two steps; a 1000 pt
+            // scroll in all. The tests that promise a whole button use
+            // `scroll_wholly_into_notices`.
             let notices = view.last_notices_rect.expect("the notices");
             let step = (notices.height() / 2.0).min(5.0);
             let steps = (1000.0 / step).ceil() as usize;
@@ -5850,11 +5934,11 @@ fn assert_layout_matrix(lang: Lang, size: Size) {
             }
             assert!(
                 button_seen.both(),
-                "{at}: the install button came into view"
+                "{at}: the install button can be reached"
             );
             assert!(
                 dismiss_seen.both(),
-                "{at}: the note's Dismiss came into view"
+                "{at}: the note's Dismiss can be reached"
             );
 
             match page {
@@ -5954,41 +6038,31 @@ fn the_banner_and_the_driver_block_stay_reachable_at_the_minimum_size() {
             "{theme:?}"
         );
 
-        let mut reload_seen = EdgesSeen::default();
-        let mut button_seen = EdgesSeen::default();
-        let mut dismiss_seen = EdgesSeen::default();
-        for _ in 0..300 {
-            let notices = view.last_notices_rect.expect("the notices");
-            assert!(notices.height() > 0.0, "{theme:?}: {notices:?}");
-            let reload = view.last_banner.as_ref().expect("the banner").reload;
-            let (button, _) = view.last_install_button.expect("the button");
-            let (_, dismiss) = view.last_note.clone().expect("the note");
-            reload_seen.see(reload, notices);
-            button_seen.see(button, notices);
-            dismiss_seen.see(dismiss, notices);
-            scroll_down_at(
-                &ctx,
-                &mut view,
-                &mut host,
-                MIN_SIZE,
-                notices.center(),
-                5.0,
-                1,
-            );
-        }
-        assert!(reload_seen.both(), "{theme:?}: Reload came into view");
+        let notices = view.last_notices_rect.expect("the notices");
+        assert!(notices.height() > 0.0, "{theme:?}: {notices:?}");
+        let reload =
+            |view: &WindowView<FakeSpawner>| view.last_banner.as_ref().expect("the banner").reload;
+        let button =
+            |view: &WindowView<FakeSpawner>| view.last_install_button.expect("the button").0;
+        let dismiss = |view: &WindowView<FakeSpawner>| view.last_note.clone().expect("the note").1;
         assert!(
-            button_seen.both(),
-            "{theme:?}: the install button came into view"
+            scroll_wholly_into_notices(&ctx, &mut view, &mut host, MIN_SIZE, reload),
+            "{theme:?}: Reload came wholly into view"
         );
-        assert!(dismiss_seen.both(), "{theme:?}: Dismiss came into view");
+        assert!(
+            scroll_wholly_into_notices(&ctx, &mut view, &mut host, MIN_SIZE, button),
+            "{theme:?}: the install button came wholly into view"
+        );
+        assert!(
+            scroll_wholly_into_notices(&ctx, &mut view, &mut host, MIN_SIZE, dismiss),
+            "{theme:?}: Dismiss came wholly into view"
+        );
     }
 }
 
-/// Scrolls the notices of a `size` window down by at most half their
-/// viewport per step (no edge passes between two steps), 1000 pt in all,
-/// until `item` of the last frame has shown both its edges inside them;
-/// returns whether it did.
+/// Scrolls the notices of a `size` window down until `item` of the last
+/// frame lies wholly inside them in one frame (see
+/// [`scroll_wholly_into_notices`]); returns whether it did.
 fn scroll_notices_to(
     ctx: &egui::Context,
     view: &mut WindowView<FakeSpawner>,
@@ -5997,19 +6071,11 @@ fn scroll_notices_to(
     item: impl Fn(&WindowView<FakeSpawner>) -> egui::Rect,
 ) -> bool {
     let notices = view.last_notices_rect.expect("the notices");
-    let step = (notices.height() / 2.0).min(5.0);
-    assert!(step > 0.0, "the notices keep a viewport: {notices:?}");
-    let steps = (1000.0 / step).ceil() as usize;
-    let mut seen = EdgesSeen::default();
-    for _ in 0..steps {
-        let notices = view.last_notices_rect.expect("the notices");
-        seen.see(item(view), notices);
-        if seen.both() {
-            break;
-        }
-        scroll_down_at(ctx, view, host, size, notices.center(), step, 1);
-    }
-    seen.both()
+    assert!(
+        notices.height() > 0.0,
+        "the notices keep a viewport: {notices:?}"
+    );
+    scroll_wholly_into_notices(ctx, view, host, size, item)
 }
 
 /// The editable window on the macOS driver platform, in each language,
