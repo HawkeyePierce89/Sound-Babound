@@ -2201,7 +2201,7 @@ mod tests {
             (
                 Refusal::Broken,
                 "the config file has an error; fix it and reload the config before editing",
-                "в файле конфигурации ошибка; исправьте её и перезагрузите конфигурацию, \
+                "в файле конфигурации ошибка; исправьте её и перечитайте конфигурацию, \
                  прежде чем что-то менять",
             ),
             (

@@ -776,6 +776,31 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
+    fn mic_statuses_debug_device_names_as_quoted_strings() {
+        let active = MicStatus::Active {
+            device: DeviceName::from("BlackHole 2ch"),
+            capture: CaptureStatus::Running(DeviceName::from("MacBook Pro Microphone")),
+        };
+        assert_eq!(
+            format!("{active:?}"),
+            r#"Active { device: "BlackHole 2ch", capture: Running("MacBook Pro Microphone") }"#
+        );
+        let unknown = MicStatus::Active {
+            device: DeviceName::Unknown,
+            capture: CaptureStatus::Running(DeviceName::Unknown),
+        };
+        assert_eq!(
+            format!("{unknown:?}"),
+            r#"Active { device: "<unknown device>", capture: Running("<unknown device>") }"#
+        );
+        // A device really named like the placeholder prints the same text.
+        assert_eq!(
+            format!("{:?}", DeviceName::from("<unknown device>")),
+            format!("{:?}", DeviceName::Unknown)
+        );
+    }
+
+    #[test]
     fn a_missing_mic_sink_is_absent_and_other_failures_stay_errors() {
         assert_eq!(
             found(Ok("CABLE Input".into())).unwrap(),

@@ -53,9 +53,10 @@ use crate::window::device_block::{
 };
 use crate::window::keys::{self, KeyCapture, Mods};
 use crate::window::layout::{
-    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, ITEM_GAP, MARGIN, MESSAGE_BAR_PADDING,
-    PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP, VolumeColumns, Widths,
-    columns, elide_end, elide_middle, message_bar_height, notices_cap, report_cap, volume_columns,
+    COLUMN_GAP, CONTROL_HEIGHT, Columns, HAIRLINE, HeaderRows, ITEM_GAP, MARGIN,
+    MESSAGE_BAR_PADDING, PANEL_PADDING, REMOVE_WIDTH, ROW_PITCH, SCROLL_GUTTER, VOLUME_ROW_GAP,
+    VolumeColumns, Widths, columns, elide_end, elide_middle, header_rows, message_bar_height,
+    notices_cap, report_cap, volume_columns,
 };
 use crate::window::model::{
     AUDIO_EXTENSIONS, Problem, RowView, SLIDER_MAX, Snapshot, VolumeControl, WindowModel,
@@ -279,6 +280,13 @@ pub struct WindowView<S> {
     /// Where the last frame drew the indicator chip.
     #[cfg(test)]
     last_chip: Option<egui::Rect>,
+    /// Where the last frame put the chip: on the first header row or on
+    /// a second one.
+    #[cfg(test)]
+    last_header_rows: Option<HeaderRows>,
+    /// The room the last frame's first header row left the chip.
+    #[cfg(test)]
+    last_chip_room: Option<f32>,
     /// The missing-device block the last frame drew.
     #[cfg(test)]
     last_block: Option<BlockView>,
@@ -471,6 +479,10 @@ impl<S: AuditionSpawner> WindowView<S> {
             last_mic_box: None,
             #[cfg(test)]
             last_chip: None,
+            #[cfg(test)]
+            last_header_rows: None,
+            #[cfg(test)]
+            last_chip_room: None,
             #[cfg(test)]
             last_block: None,
             #[cfg(test)]
@@ -982,7 +994,10 @@ impl<S: AuditionSpawner> WindowView<S> {
     ///
     /// The chip gets the width the settings switch leaves, so a long
     /// status is elided (its full text then leads the tooltip) and never
-    /// pushes the switch out of the window. Its dot and chevron are
+    /// pushes the switch out of the window. When that width is less than
+    /// the language's [`Widths::chip_room`] ([`header_rows`]), the chip goes
+    /// alone onto a second row, left-aligned, with the panel's width as its
+    /// room; English never does from the minimum size up. Its dot and chevron are
     /// painted, not glyphs: the shipped fonts have no "●".
     ///
     /// The mic box is disabled while the config is broken, and while it is
@@ -1006,7 +1021,10 @@ impl<S: AuditionSpawner> WindowView<S> {
         let indicator = mic_indicator(enabled, status);
         let mic_box_label = Text::MicBox.render(self.platform.lang);
         let settings = Text::Settings.render(self.platform.lang);
-        ui.horizontal(|ui| {
+        // The panel's width, before a first row too wide for a tiny
+        // window widens the panel's region.
+        let panel_width = ui.available_width();
+        let rows = ui.horizontal(|ui| {
             ui.heading(Text::WindowTitle.render(self.platform.lang));
             ui.add_space(COLUMN_GAP);
             let mut on = enabled;
@@ -1029,19 +1047,14 @@ impl<S: AuditionSpawner> WindowView<S> {
             let active = self.page == Page::Settings;
             let switch = widgets::button(ButtonKind::SettingsSwitch { active }, None, &settings);
             let room = ui.available_width() - switch.width(ui) - ui.spacing().item_spacing.x;
-            let look = chip_look(indicator.state, self.report.is_open());
             let lang = self.platform.lang;
-            let text = chip_text(&indicator, lang);
-            let (chip, elided) = widgets::chip(ui, look, &text, room.max(0.0));
-            let tooltip = chip_tooltip(&text, &Text::ChipTooltip.render(lang), elided);
-            let chip = chip.tip(&tooltip);
+            let rows = header_rows(room, Widths::of(lang).chip_room);
             #[cfg(test)]
             {
-                self.last_chip = Some(chip.rect);
-                self.last_chip_tooltip = Some(tooltip);
+                self.last_chip_room = Some(room);
             }
-            if chip.clicked() {
-                intents.push(Intent::ToggleReport);
+            if rows == HeaderRows::One {
+                self.chip(ui, &indicator, room.max(0.0), intents);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -1052,7 +1065,18 @@ impl<S: AuditionSpawner> WindowView<S> {
                     intents.push(Intent::SwitchPage);
                 }
             });
+            rows
         });
+        let rows = rows.inner;
+        if rows == HeaderRows::Two {
+            ui.horizontal(|ui| {
+                self.chip(ui, &indicator, panel_width.max(0.0), intents);
+            });
+        }
+        #[cfg(test)]
+        {
+            self.last_header_rows = Some(rows);
+        }
         #[cfg(test)]
         {
             self.last_wayland = None;
@@ -1137,6 +1161,26 @@ impl<S: AuditionSpawner> WindowView<S> {
                 checking: output.inner.0,
                 content: output.inner.1,
             });
+        }
+    }
+
+    /// The indicator chip, given `room`: its look, its text elided to the
+    /// room, its tooltip (the full text first when elided) and its click,
+    /// which toggles the report.
+    fn chip(&mut self, ui: &mut Ui, indicator: &Indicator, room: f32, intents: &mut Vec<Intent>) {
+        let look = chip_look(indicator.state, self.report.is_open());
+        let lang = self.platform.lang;
+        let text = chip_text(indicator, lang);
+        let (chip, elided) = widgets::chip(ui, look, &text, room);
+        let tooltip = chip_tooltip(&text, &Text::ChipTooltip.render(lang), elided);
+        let chip = chip.tip(&tooltip);
+        #[cfg(test)]
+        {
+            self.last_chip = Some(chip.rect);
+            self.last_chip_tooltip = Some(tooltip);
+        }
+        if chip.clicked() {
+            intents.push(Intent::ToggleReport);
         }
     }
 

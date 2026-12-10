@@ -66,9 +66,12 @@ pub mod flow;
 pub mod intent;
 pub mod manifest;
 pub mod note;
+pub mod os_error;
 pub mod runner;
 
 mod pin;
+
+pub use os_error::OsError;
 
 /// The pin file's text, as checked in.
 const PIN_TEXT: &str = include_str!("../../vbcable-release.toml");
@@ -88,7 +91,7 @@ impl<T: Read + Seek + Send> LockedFile for T {}
 /// A started setup program.
 pub trait RunningInstaller: Send {
     /// Waits for the program to exit and gives its exit code.
-    fn wait(self: Box<Self>) -> anyhow::Result<u32>;
+    fn wait(self: Box<Self>) -> Result<u32, OsError>;
 }
 
 /// Why the elevated setup did not start. Only the Windows implementation
@@ -98,8 +101,8 @@ pub trait RunningInstaller: Send {
 pub enum LaunchError {
     /// The user dismissed the elevation (UAC) prompt.
     Cancelled,
-    /// Any other failure, with its text.
-    Other(String),
+    /// Any other failure.
+    Other(OsError),
 }
 
 /// What [`InstallerOs::remove_dir`] did. Only the Windows implementation
@@ -116,28 +119,28 @@ pub enum RemoveOutcome {
     Failed(String),
 }
 
-/// The OS calls of an install: the only part of it that is not pure. The
-/// Windows implementation lives in `platform/windows_installer.rs`; the
+/// The OS calls of an install: the only part of it that is not pure. Each
+/// failure is a typed [`OsError`]. The Windows implementation lives in `platform/windows_installer.rs`; the
 /// tests use [`fake::FakeOs`].
 pub trait InstallerOs: Send {
     /// Takes the machine-wide install lock, held until the returned guard
     /// drops; `None` when another install holds it.
-    fn lock_machine(&self) -> anyhow::Result<Option<Box<dyn Send>>>;
+    fn lock_machine(&self) -> Result<Option<Box<dyn Send>>, OsError>;
     /// The directory the attempt directories are created in. Every entry
     /// in it named `attempt-…` is an attempt's, which a later attempt or the
     /// startup cleanup removes.
-    fn work_root(&self) -> anyhow::Result<PathBuf>;
+    fn work_root(&self) -> Result<PathBuf, OsError>;
     /// Creates a directory only the current user can access; fails if it
     /// already exists.
-    fn create_private_dir(&self, path: &Path) -> anyhow::Result<()>;
+    fn create_private_dir(&self, path: &Path) -> Result<(), OsError>;
     /// Writes a new file; fails if it already exists.
-    fn write_new(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()>;
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> Result<(), OsError>;
     /// Opens a file for reading through a handle that denies writing and
     /// deleting (or renaming) to everyone else while it is open.
-    fn open_locked(&self, path: &Path) -> anyhow::Result<Box<dyn LockedFile>>;
+    fn open_locked(&self, path: &Path) -> Result<Box<dyn LockedFile>, OsError>;
     /// Holds a directory so that it cannot be deleted or renamed while the
     /// returned guard lives.
-    fn lock_dir(&self, path: &Path) -> anyhow::Result<Box<dyn Send>>;
+    fn lock_dir(&self, path: &Path) -> Result<Box<dyn Send>, OsError>;
     /// Starts `exe` with `args` in `dir`, elevated (the UAC prompt), with
     /// the prompt owned by the window `owner` names (see
     /// [`ElevationOwner`]), or by no window. Returns once the prompt is

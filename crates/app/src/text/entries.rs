@@ -10,10 +10,21 @@
 //! - microphone (the capture): микрофон; its access: доступ к микрофону;
 //! - sounds, the call: звуки, звонок;
 //! - config: конфигурация; log: журнал ("see log": «см. журнал»);
+//! - reload (read the config file again): перечитать ("Reload config":
+//!   «Перечитать конфигурацию», the banner's Reload: «Перечитать»);
+//! - restart (the Mac, Windows): перезагрузить («перезагрузите Mac»,
+//!   «Перезагрузите Windows», «перезагрузка Windows»); never used for the
+//!   config;
+//! - the audio service restarting: перезапуститься;
+//! - Quit: «Выход»; Dismiss: «Закрыть»;
+//! - "Open config folder": «Открыть папку конфигурации»;
+//! - Stop all: «Остановить все»; "Stop all hotkey": «Горячая клавиша
+//!   «Остановить все»»;
 //! - input device, default input: устройство ввода, вход по умолчанию;
 //! - on, off (a state): вкл., выкл.
 
-use crate::install::driver::{Excerpt, TxStep, compose_diagnostic};
+use crate::install::driver::{Excerpt, TxStep, compose_diagnostic, excerpt as trimmed};
+use crate::install::os_error::OsError;
 use crate::text::{TextValue, ru_plural};
 use babound_engine::{BackendDetail, BuildErrorKind, DeviceName};
 
@@ -40,7 +51,7 @@ catalogue! {
     /// Reloads the config file.
     TrayReload => NotPainted {
         en: "Reload config",
-        ru: "Перезагрузить конфигурацию",
+        ru: "Перечитать конфигурацию",
     }
     /// Opens the folder that holds the config file.
     TrayOpenConfigFolder => NotPainted {
@@ -251,7 +262,7 @@ catalogue! {
     ConfigReadFailed {
         path: String = "‹p›".to_owned(),
         detail: String = "‹d›".to_owned(),
-    } => Monospace {
+    } => Proportional + Monospace {
         en: format!("failed to read config {path}: {detail}"),
         ru: format!("не удалось прочитать конфигурацию {path}: {detail}"),
     }
@@ -259,7 +270,7 @@ catalogue! {
     ConfigParseFailed {
         path: String = "‹p›".to_owned(),
         detail: String = "‹d›".to_owned(),
-    } => Monospace {
+    } => Proportional + Monospace {
         en: format!("failed to parse config {path}: invalid config: {detail}"),
         ru: format!("не удалось разобрать конфигурацию {path}: ошибка в конфигурации: {detail}"),
     }
@@ -328,7 +339,7 @@ catalogue! {
     /// The target sound changed in the file since the window read it.
     EditTargetChanged => Proportional {
         en: "the sound changed in the config file meanwhile; reload the config and try again",
-        ru: "звук тем временем изменился в файле конфигурации; перезагрузите конфигурацию и попробуйте снова",
+        ru: "звук тем временем изменился в файле конфигурации; перечитайте конфигурацию и попробуйте снова",
     }
     /// A built-in sound's row is renamed or removed.
     EditBuiltinRow => Proportional {
@@ -366,7 +377,7 @@ catalogue! {
     /// The config file did not load.
     RefusalBroken => Proportional {
         en: "the config file has an error; fix it and reload the config before editing",
-        ru: "в файле конфигурации ошибка; исправьте её и перезагрузите конфигурацию, прежде чем что-то менять",
+        ru: "в файле конфигурации ошибка; исправьте её и перечитайте конфигурацию, прежде чем что-то менять",
     }
     /// The config file's location is unknown.
     RefusalNoConfigFile => Proportional {
@@ -959,7 +970,7 @@ catalogue! {
              that [mic] virtual_device in the config names."
         ),
         ru: format!(
-            "Не найдено устройство вывода, в названии которого есть \"{pattern}\". Это \
+            "Не найдено устройство вывода, в названии которого есть «{pattern}». Это \
              виртуальное устройство, которое указано в [mic] virtual_device в конфигурации."
         ),
     }
@@ -1238,7 +1249,7 @@ catalogue! {
     /// The installer exited with a non-zero `code`, its last line `excerpt`.
     UnknownExited {
         code: i32 = 7001,
-        excerpt: Excerpt = Excerpt("‹e›".to_owned()),
+        excerpt: Excerpt = Excerpt::Line("‹e›".to_owned()),
     } => Proportional {
         en: compose_diagnostic(
             &format!("the installer exited with code {code}: "),
@@ -1250,7 +1261,7 @@ catalogue! {
         ),
     }
     /// A signal ended the installer, its last line `excerpt`.
-    UnknownSignal { excerpt: Excerpt = Excerpt("‹e›".to_owned()) } => Proportional {
+    UnknownSignal { excerpt: Excerpt = Excerpt::Line("‹e›".to_owned()) } => Proportional {
         en: compose_diagnostic("the installer was ended by a signal: ", &excerpt.value(Lang::En)),
         ru: compose_diagnostic("установщик был завершён сигналом: ", &excerpt.value(Lang::Ru)),
     }
@@ -1270,13 +1281,17 @@ catalogue! {
         ru: compose_diagnostic("нечитаемый результат установщика: ", excerpt),
     }
     /// The authorization failed with an error `code` and `excerpt`, the
-    /// message.
+    /// message. The code comes untrimmed (control characters blanked): the
+    /// English keeps it whole, the Russian trims its end.
     UnknownAuthorizationFailed {
         code: String = "‹c›".to_owned(),
         excerpt: String = "‹e›".to_owned(),
     } => Proportional {
         en: compose_diagnostic(&format!("the authorization failed with error {code}: "), excerpt),
-        ru: compose_diagnostic(&format!("авторизация не удалась, ошибка {code}: "), excerpt),
+        ru: compose_diagnostic(
+            &format!("авторизация не удалась, ошибка {}: ", trimmed(code)),
+            excerpt,
+        ),
     }
     /// The runner finished without sending a result.
     UnknownRunnerEnded => Proportional {
@@ -1289,28 +1304,107 @@ catalogue! {
         ru: "нет вывода",
     }
 
+    // What the VB-CABLE install's OS layer was doing when an OS call
+    // failed. Paths and the OS's own text are shown as they are.
+
+    /// The app's words for the step, then the OS's text.
+    OsFailure { context: Box<Text> = Box::new(Text::OsWait), os: String = "‹o›".to_owned() } => Proportional {
+        en: format!("{}: {os}", context.value(Lang::En)),
+        ru: format!("{}: {os}", context.value(Lang::Ru)),
+    }
+    /// A bare OS error: the OS's own text, as it is in both languages.
+    OsMessage { os: String = "‹o›".to_owned() } => Proportional {
+        en: os.clone(),
+        ru: os.clone(),
+    }
+    /// Creating the machine-wide install mutex failed.
+    OsCreateMutex => Proportional {
+        en: "cannot create the install mutex",
+        ru: "не удалось создать мьютекс установки",
+    }
+    /// The install mutex's name holds a NUL.
+    OsMutexNameNul => Proportional {
+        en: "the install mutex's name contains a NUL",
+        ru: "имя мьютекса установки содержит символ NUL",
+    }
+    /// There is no local app data directory.
+    OsNoLocalAppData => Proportional {
+        en: "found no local app data directory",
+        ru: "не найдена локальная папка данных приложений",
+    }
+    /// Creating `path` failed.
+    OsCreate { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("cannot create {path}"),
+        ru: format!("не удалось создать {path}"),
+    }
+    /// Writing `path` failed.
+    OsWrite { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("cannot write {path}"),
+        ru: format!("не удалось записать {path}"),
+    }
+    /// Opening `path` failed.
+    OsOpen { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("cannot open {path}"),
+        ru: format!("не удалось открыть {path}"),
+    }
+    /// Reading `path` failed.
+    OsRead { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("cannot read {path}"),
+        ru: format!("не удалось прочитать {path}"),
+    }
+    /// `path` is not a plain directory.
+    OsNotPlainDir { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("{path} is not a plain directory"),
+        ru: format!("{path} не является обычной папкой"),
+    }
+    /// `path` holds a NUL.
+    OsPathHasNul { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("{path} contains a NUL"),
+        ru: format!("{path} содержит символ NUL"),
+    }
+    /// The setup's arguments hold a NUL.
+    OsArgsHaveNul => Proportional {
+        en: "the setup arguments contain a NUL",
+        ru: "аргументы установщика содержат символ NUL",
+    }
+    /// The elevated launch started no process.
+    OsNoProcess => Proportional {
+        en: "the VB-CABLE setup started no process",
+        ru: "установщик VB-CABLE не запустил процесс",
+    }
+    /// Waiting for the VB-CABLE setup failed.
+    OsWait => Proportional {
+        en: "waiting for the VB-CABLE setup failed",
+        ru: "не удалось дождаться завершения установщика VB-CABLE",
+    }
+    /// The VB-CABLE setup's exit code could not be read.
+    OsExitCode => Proportional {
+        en: "cannot read the VB-CABLE setup's exit code",
+        ru: "не удалось прочитать код завершения установщика VB-CABLE",
+    }
+
     // Why an install failed before or around its setup. The io or OS
     // detail is shown as it is.
 
     /// The VB-CABLE install's machine lock could not be taken.
-    InstallLockFailed { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("cannot take the install lock: {detail}"),
-        ru: format!("не удалось занять блокировку установки: {detail}"),
+    InstallLockFailed { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("cannot take the install lock: {}", detail.value(Lang::En)),
+        ru: format!("не удалось занять блокировку установки: {}", detail.value(Lang::Ru)),
     }
     /// An earlier attempt's folder could not be removed.
-    InstallCleanupFailed { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("cannot clean up an earlier attempt: {detail}"),
-        ru: format!("не удалось убрать следы прошлой попытки: {detail}"),
+    InstallCleanupFailed { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("cannot clean up an earlier attempt: {}", detail.value(Lang::En)),
+        ru: format!("не удалось убрать следы прошлой попытки: {}", detail.value(Lang::Ru)),
     }
     /// There is no folder to install from.
-    InstallNoFolder { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("no install folder: {detail}"),
-        ru: format!("нет папки для установки: {detail}"),
+    InstallNoFolder { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("no install folder: {}", detail.value(Lang::En)),
+        ru: format!("нет папки для установки: {}", detail.value(Lang::Ru)),
     }
     /// The attempt's folder could not be created.
-    InstallCreateFolder { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("cannot create the install folder: {detail}"),
-        ru: format!("не удалось создать папку для установки: {detail}"),
+    InstallCreateFolder { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("cannot create the install folder: {}", detail.value(Lang::En)),
+        ru: format!("не удалось создать папку для установки: {}", detail.value(Lang::Ru)),
     }
     /// The pack was refused, for `error`.
     InstallPack { error: Box<Text> = Box::new(Text::PackLink { name: "‹n›".to_owned() }) } => Proportional {
@@ -1318,19 +1412,19 @@ catalogue! {
         ru: error.value(Lang::Ru),
     }
     /// Writing or checking the extracted pack failed in the OS.
-    InstallExtract { detail: String = "‹d›".to_owned() } => Proportional {
-        en: detail.clone(),
-        ru: format!("не удалось распаковать пакет VB-CABLE: {detail}"),
+    InstallExtract { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: detail.value(Lang::En),
+        ru: format!("не удалось распаковать пакет VB-CABLE: {}", detail.value(Lang::Ru)),
     }
     /// The VB-CABLE setup could not be started.
-    InstallLaunch { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("cannot start the VB-CABLE setup: {detail}"),
-        ru: format!("не удалось запустить установщик VB-CABLE: {detail}"),
+    InstallLaunch { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("cannot start the VB-CABLE setup: {}", detail.value(Lang::En)),
+        ru: format!("не удалось запустить установщик VB-CABLE: {}", detail.value(Lang::Ru)),
     }
     /// Waiting for the VB-CABLE setup failed.
-    InstallLostTrack { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("lost track of the VB-CABLE setup: {detail}"),
-        ru: format!("связь с установщиком VB-CABLE потеряна: {detail}"),
+    InstallLostTrack { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("lost track of the VB-CABLE setup: {}", detail.value(Lang::En)),
+        ru: format!("связь с установщиком VB-CABLE потеряна: {}", detail.value(Lang::Ru)),
     }
     /// The build's driver manifest does not parse.
     InstallManifestBroken { detail: String = "‹d›".to_owned() } => Proportional {
@@ -1554,14 +1648,14 @@ catalogue! {
              Запускайте звуки из меню в трее или кнопками воспроизведения.",
     }
     /// The header's "Mic to call" box, also the volume panel's caption.
-    MicBox => Proportional { en: "Mic to call", ru: "Микрофон в звонок" }
+    MicBox => Proportional + Caption { en: "Mic to call", ru: "Микрофон в звонок" }
     /// The "Mic to call" box's tooltip.
     MicBoxTooltip => Proportional {
         en: "Sends the sounds, and your microphone, into the call",
         ru: "Передаёт в звонок звуки и ваш микрофон",
     }
     /// The settings page's heading, also the header's switch to it.
-    Settings => Proportional { en: "Settings", ru: "Настройки" }
+    Settings => Proportional + Caption { en: "Settings", ru: "Настройки" }
     /// The settings switch's tooltip.
     SettingsTooltip => Proportional {
         en: "Shows the settings; click again for the sound list",
@@ -1611,7 +1705,7 @@ catalogue! {
              ничего изменить нельзя.",
     }
     /// The banner's Reload button.
-    ConfigReload => Proportional { en: "Reload", ru: "Перезагрузить" }
+    ConfigReload => Proportional { en: "Reload", ru: "Перечитать" }
     /// The note's Dismiss button, also the message bar's dismiss cross.
     Dismiss => Proportional { en: "Dismiss", ru: "Закрыть" }
     /// The broken-config banner, as accessibility reads it (never drawn).
@@ -1624,7 +1718,7 @@ catalogue! {
     // The sound list.
 
     /// The list toolbar's caption (shown upper-cased, with the row count).
-    ListCaption => Caption { en: "Sounds", ru: "Звуки" }
+    ListCaption => Proportional + Caption { en: "Sounds", ru: "Звуки" }
     /// The "Add sound…" button.
     AddSound => Proportional { en: "Add sound…", ru: "Добавить звук…" }
     /// The "Add sound…" button's tooltip.

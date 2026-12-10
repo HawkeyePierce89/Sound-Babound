@@ -450,6 +450,7 @@ impl InstallFlow {
 
 #[cfg(test)]
 mod tests {
+    use crate::install::OsError;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -666,7 +667,7 @@ mod tests {
 
         let mut flow = slow();
         flow.event(
-            event(1, Step::Failed(FailReason::Extract("lost".to_owned()))),
+            event(1, Step::Failed(FailReason::Extract(OsError::os("lost")))),
             later,
         );
         assert_eq!(failure(flow.state()), "lost");
@@ -1037,7 +1038,7 @@ mod tests {
 
         // A failure ends an attempt, so the next click starts another.
         flow.event(
-            event(2, Step::Failed(FailReason::Extract("no".to_owned()))),
+            event(2, Step::Failed(FailReason::Extract(OsError::os("no")))),
             now,
         );
         assert_eq!(flow.start(cable(), false), Some(Effect::Run(3)));
@@ -1049,7 +1050,7 @@ mod tests {
         let now = Instant::now();
         flow.start(cable(), false);
         flow.event(
-            event(1, Step::Failed(FailReason::Extract("x".to_owned()))),
+            event(1, Step::Failed(FailReason::Extract(OsError::os("x")))),
             now,
         );
         flow.start(cable(), false);
@@ -1115,8 +1116,8 @@ mod tests {
         };
         for (step, note) in [
             (
-                Step::Failed(FailReason::Extract("no".to_owned())),
-                OfferNote::Failed(FailReason::Extract("no".to_owned())),
+                Step::Failed(FailReason::Extract(OsError::os("no"))),
+                OfferNote::Failed(FailReason::Extract(OsError::os("no"))),
             ),
             (Step::Busy, OfferNote::AlreadyRunning),
         ] {
@@ -1189,7 +1190,7 @@ mod tests {
         // device's block.
         for step in [
             Step::Exited(3),
-            Step::Failed(FailReason::Extract("no pack".to_owned())),
+            Step::Failed(FailReason::Extract(OsError::os("no pack"))),
             Step::Busy,
         ] {
             for presence_first in [true, false] {

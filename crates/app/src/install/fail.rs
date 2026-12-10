@@ -7,31 +7,33 @@ use std::path::PathBuf;
 
 use super::archive::PackError;
 use super::manifest::Mismatch;
+use super::os_error::OsError;
 use crate::lang::Lang;
 use crate::text::{Text, mismatch_text};
 
-/// Why an install attempt failed. Each io or OS detail is kept as its text.
+/// Why an install attempt failed. The VB-CABLE runner's OS failures are
+/// typed [`OsError`]s; every other io or OS detail is kept as its text.
 /// Its `Display` is the English text the log shows; the window renders
 /// [`FailReason::text`] in its language, the details as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailReason {
     // The VB-CABLE runner's.
     /// The machine-wide install lock could not be taken.
-    Lock(String),
+    Lock(OsError),
     /// An earlier attempt's folder could not be removed.
-    Cleanup(String),
+    Cleanup(OsError),
     /// There is no work root to install from.
-    NoFolder(String),
+    NoFolder(OsError),
     /// The attempt's folder could not be created.
-    CreateFolder(String),
+    CreateFolder(OsError),
     /// The pack was refused.
     Pack(PackError),
     /// Writing or checking the extracted pack failed in the OS.
-    Extract(String),
+    Extract(OsError),
     /// The setup could not be started.
-    Launch(String),
+    Launch(OsError),
     /// Waiting for the setup failed.
-    LostTrack(String),
+    LostTrack(OsError),
 
     // The driver runner's.
     /// The manifest bound into this build does not parse.
@@ -101,30 +103,34 @@ mod tests {
     use super::*;
     use crate::install::archive::NameProblem;
     use crate::install::manifest::MismatchKind;
+    use crate::install::os_error::OsStep;
 
     /// Every reason with its English text (today's) and an independent
     /// Russian expectation.
     fn cases() -> Vec<(FailReason, &'static str, &'static str)> {
         vec![
             (
-                FailReason::Lock("denied".into()),
+                FailReason::Lock(OsError::os("denied")),
                 "cannot take the install lock: denied",
                 "не удалось занять блокировку установки: denied",
             ),
             (
-                FailReason::Cleanup("in use".into()),
+                FailReason::Cleanup(OsError::os("in use")),
                 "cannot clean up an earlier attempt: in use",
                 "не удалось убрать следы прошлой попытки: in use",
             ),
             (
-                FailReason::NoFolder("no LOCALAPPDATA".into()),
-                "no install folder: no LOCALAPPDATA",
-                "нет папки для установки: no LOCALAPPDATA",
+                FailReason::NoFolder(OsError::app(OsStep::NoLocalAppData)),
+                "no install folder: found no local app data directory",
+                "нет папки для установки: не найдена локальная папка данных приложений",
             ),
             (
-                FailReason::CreateFolder("exists".into()),
-                "cannot create the install folder: exists",
-                "не удалось создать папку для установки: exists",
+                FailReason::CreateFolder(OsError::new(
+                    OsStep::Create(PathBuf::from(r"C:\w\attempt-1")),
+                    "exists",
+                )),
+                "cannot create the install folder: cannot create C:\\w\\attempt-1: exists",
+                "не удалось создать папку для установки: не удалось создать C:\\w\\attempt-1: exists",
             ),
             (
                 FailReason::Pack(PackError::Link("a/b".into())),
@@ -132,19 +138,19 @@ mod tests {
                 "элемент пакета драйвера \"a/b\" является ссылкой",
             ),
             (
-                FailReason::Extract("disk full".into()),
+                FailReason::Extract(OsError::os("disk full")),
                 "disk full",
                 "не удалось распаковать пакет VB-CABLE: disk full",
             ),
             (
-                FailReason::Launch("error 2".into()),
-                "cannot start the VB-CABLE setup: error 2",
-                "не удалось запустить установщик VB-CABLE: error 2",
+                FailReason::Launch(OsError::app(OsStep::NoProcess)),
+                "cannot start the VB-CABLE setup: the VB-CABLE setup started no process",
+                "не удалось запустить установщик VB-CABLE: установщик VB-CABLE не запустил процесс",
             ),
             (
-                FailReason::LostTrack("wait failed".into()),
-                "lost track of the VB-CABLE setup: wait failed",
-                "связь с установщиком VB-CABLE потеряна: wait failed",
+                FailReason::LostTrack(OsError::new(OsStep::Wait, "error 6")),
+                "lost track of the VB-CABLE setup: waiting for the VB-CABLE setup failed: error 6",
+                "связь с установщиком VB-CABLE потеряна: не удалось дождаться завершения установщика VB-CABLE: error 6",
             ),
             (
                 FailReason::BrokenManifest("line 2: bad".into()),

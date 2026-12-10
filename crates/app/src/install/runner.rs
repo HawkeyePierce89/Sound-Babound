@@ -21,8 +21,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::archive::{self, Limits, PackError};
+use super::archive::{self, ExtractError, Limits};
 use super::fail::FailReason;
+use super::os_error::OsError;
 use super::pin::Pin;
 use super::{ElevationOwner, InstallerOs, LaunchError, RemoveOutcome};
 
@@ -128,14 +129,14 @@ pub fn cleanup(os: &dyn InstallerOs, send: &dyn Fn(InstallEvent)) {
         Ok(Some(lock)) => lock,
         Ok(None) => return report(Step::Busy),
         Err(e) => {
-            tracing::warn!("cannot take the VB-CABLE install lock: {e:#}");
+            tracing::warn!("cannot take the VB-CABLE install lock: {e}");
             return;
         }
     };
     match remove_leftovers(os) {
         Ok(Leftovers::Removed) => {}
         Ok(Leftovers::InUse) => report(Step::Busy),
-        Err(e) => tracing::warn!("cannot clean up earlier VB-CABLE install attempts: {e:#}"),
+        Err(e) => tracing::warn!("cannot clean up earlier VB-CABLE install attempts: {e}"),
     }
 }
 
@@ -156,23 +157,21 @@ pub fn attempt(
     let lock = match os.lock_machine() {
         Ok(Some(lock)) => lock,
         Ok(None) => return report(Step::Busy),
-        Err(e) => return report(Step::Failed(FailReason::Lock(format!("{e:#}")))),
+        Err(e) => return report(Step::Failed(FailReason::Lock(e))),
     };
     match remove_leftovers(os) {
         Ok(Leftovers::Removed) => {}
         Ok(Leftovers::InUse) => return report(Step::Busy),
-        Err(e) => {
-            return report(Step::Failed(FailReason::Cleanup(format!("{e:#}"))));
-        }
+        Err(e) => return report(Step::Failed(FailReason::Cleanup(e))),
     }
 
     let dir = match os.work_root() {
         Ok(root) => root.join(attempt_dir_name()),
-        Err(e) => return report(Step::Failed(FailReason::NoFolder(format!("{e:#}")))),
+        Err(e) => return report(Step::Failed(FailReason::NoFolder(e))),
     };
     if let Err(e) = os.create_private_dir(&dir) {
         // Not ours: never remove it.
-        return report(Step::Failed(FailReason::CreateFolder(format!("{e:#}"))));
+        return report(Step::Failed(FailReason::CreateFolder(e)));
     }
     let verified = archive::extract(os, pack, &dir, Limits::PACK)
         .and_then(|entries| archive::lock_and_verify(os, pack, &dir, &entries, &pin.setup_x64));
@@ -180,7 +179,7 @@ pub fn attempt(
         Ok(verified) => verified,
         Err(e) => {
             remove_attempt_dir(os, &dir);
-            return report(Step::Failed(pack_failure(&e)));
+            return report(Step::Failed(pack_failure(e)));
         }
     };
 
@@ -207,16 +206,16 @@ pub fn attempt(
     drop(lock);
     report(match exited {
         Ok(_) => Step::Finished,
-        Err(e) => Step::Failed(FailReason::LostTrack(format!("{e:#}"))),
+        Err(e) => Step::Failed(FailReason::LostTrack(e)),
     });
 }
 
 /// Why the extraction or the verification failed: the pack's own error,
-/// or the OS error's text.
-fn pack_failure(error: &anyhow::Error) -> FailReason {
-    match error.downcast_ref::<PackError>() {
-        Some(pack) => FailReason::Pack(pack.clone()),
-        None => FailReason::Extract(format!("{error:#}")),
+/// or the OS's.
+fn pack_failure(error: ExtractError) -> FailReason {
+    match error {
+        ExtractError::Pack(pack) => FailReason::Pack(pack),
+        ExtractError::Os(os) => FailReason::Extract(os),
     }
 }
 
@@ -228,7 +227,7 @@ enum Leftovers {
 /// Removes every attempt directory under the work root. A directory that
 /// cannot be removed for another reason is logged and skipped: the next
 /// attempt uses a fresh name anyway.
-fn remove_leftovers(os: &dyn InstallerOs) -> anyhow::Result<Leftovers> {
+fn remove_leftovers(os: &dyn InstallerOs) -> Result<Leftovers, OsError> {
     let mut outcome = Leftovers::Removed;
     for dir in attempt_dirs(&os.work_root()?)? {
         match os.remove_dir(&dir) {
@@ -244,21 +243,21 @@ fn remove_leftovers(os: &dyn InstallerOs) -> anyhow::Result<Leftovers> {
 }
 
 /// The attempt directories under `root` (none if `root` does not exist),
-/// sorted. A link is never one.
-fn attempt_dirs(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+/// sorted. A link is never one. Its failures are bare OS errors.
+fn attempt_dirs(root: &Path) -> Result<Vec<PathBuf>, OsError> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(OsError::os(e)),
     };
     let mut dirs = Vec::new();
     for entry in entries {
-        let entry = entry?;
+        let entry = entry.map_err(OsError::os)?;
         let is_attempt = entry
             .file_name()
             .to_str()
             .is_some_and(|name| name.starts_with(ATTEMPT_PREFIX));
-        if is_attempt && entry.file_type()?.is_dir() {
+        if is_attempt && entry.file_type().map_err(OsError::os)?.is_dir() {
             dirs.push(entry.path());
         }
     }
@@ -330,6 +329,52 @@ mod tests {
             [Step::Failed(reason)] => reason.to_string(),
             other => panic!("not a single failure: {other:?}"),
         }
+    }
+
+    /// A work root that cannot be listed fails the attempt with the bare
+    /// OS error, before anything is created or launched; the startup
+    /// cleanup only logs it.
+    #[test]
+    fn an_unreadable_work_root_fails_the_cleanup_with_the_bare_os_error() {
+        use crate::install::os_error::OsStep;
+        use crate::lang::Lang;
+
+        let tmp = TempDir::new("runner-root-file");
+        let os = FakeOs::new(tmp.path());
+        let root = os.work_root().unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+
+        let steps = steps(&os, &clean_pack(), 1);
+        let [Step::Failed(FailReason::Cleanup(error))] = steps.as_slice() else {
+            panic!("not a cleanup failure: {steps:?}");
+        };
+        assert_eq!(error.what, OsStep::Os);
+        let os_text = error.os.clone().expect("the OS's text");
+        assert!(!os_text.is_empty());
+        let reason = FailReason::Cleanup(error.clone());
+        assert_eq!(
+            reason.to_string(),
+            format!("cannot clean up an earlier attempt: {os_text}")
+        );
+        assert_eq!(
+            reason.text().render(Lang::Ru),
+            format!("не удалось убрать следы прошлой попытки: {os_text}")
+        );
+        assert!(os.launches().is_empty());
+        assert!(!os.machine_locked());
+
+        let events = Mutex::new(Vec::new());
+        let logs = crate::test_support::capture_logs(|| {
+            cleanup(&os, &|e: InstallEvent| events.lock().unwrap().push(e.step));
+        });
+        assert!(events.into_inner().unwrap().is_empty());
+        assert_eq!(
+            logs,
+            [format!(
+                "WARN cannot clean up earlier VB-CABLE install attempts: {os_text}"
+            )]
+        );
     }
 
     #[test]
@@ -614,7 +659,7 @@ mod tests {
     fn a_failed_launch_is_a_failure_and_cleaned_up() {
         let tmp = TempDir::new("runner-launchfail");
         let os = FakeOs::new(tmp.path());
-        os.set_launch(Launch::Fails("access denied".to_owned()));
+        os.set_launch(Launch::Fails(OsError::os("access denied")));
         let steps = steps(&os, &clean_pack(), 1);
         assert_eq!(steps[0], Step::AwaitingApproval);
         assert!(failed(&steps[1..]).contains("access denied"), "{steps:?}");
@@ -642,7 +687,7 @@ mod tests {
             Launch::Exits(0),
             Launch::Exits(1),
             Launch::Cancelled,
-            Launch::Fails("no".to_owned()),
+            Launch::Fails(OsError::os("no")),
         ] {
             let tmp = TempDir::new("runner-final");
             let os = FakeOs::new(tmp.path());
@@ -762,6 +807,40 @@ mod tests {
         assert!(os.held().is_empty(), "{:?}", os.held());
         assert_eq!(os.removed(), std::slice::from_ref(&dir));
         assert!(!dir.exists());
+    }
+
+    /// The startup cleanup's warnings keep their English, through the
+    /// typed errors' `Display`.
+    #[test]
+    fn the_startup_cleanup_warns_in_english() {
+        use crate::install::fake::{Call, FAKE_OS_TEXT};
+        use crate::install::os_error::OsStep;
+        use crate::test_support::capture_logs;
+
+        let tmp = TempDir::new("runner-cleanup-warn");
+        let os = FakeOs::new(tmp.path());
+        os.fail(
+            Call::LockMachine,
+            0,
+            OsError::new(OsStep::CreateMutex, FAKE_OS_TEXT),
+        );
+        os.fail(Call::WorkRoot, 0, OsError::app(OsStep::NoLocalAppData));
+        let sent = Mutex::new(Vec::new());
+        let send = |e: InstallEvent| sent.lock().unwrap().push(e);
+        assert_eq!(
+            capture_logs(|| cleanup(&os, &send)),
+            [
+                "WARN cannot take the VB-CABLE install lock: cannot create the install mutex: \
+              Access is denied. (os error 5)"
+            ]
+        );
+        assert_eq!(
+            capture_logs(|| cleanup(&os, &send)),
+            ["WARN cannot clean up earlier VB-CABLE install attempts: \
+              found no local app data directory"]
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!os.machine_locked());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::config_edit::EntryTarget;
 use crate::controller::{ConfigState, Refusal, Revision};
 use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
 use crate::hotkeys;
+use crate::install::OsError;
 use crate::install::driver::{TxStep, UnknownCause};
 use crate::install::driver_flow::{Cleanup, DriverEvent, DriverFlow, DriverStep, RestartRequest};
 use crate::install::fail::FailReason;
@@ -30,7 +31,9 @@ use crate::tray::IndicatorState;
 use crate::window::audition::{AuditionError, RunningAudition, SpawnError};
 use crate::window::device_block::InstallActivity;
 use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
-use crate::window::layout::{DEFAULT_SIZE, MIN_SIZE, MIN_SLIDER_WIDTH, Size, Widths, list_width};
+use crate::window::layout::{
+    DEFAULT_SIZE, ELLIPSIS, MIN_SIZE, MIN_SLIDER_WIDTH, Size, Widths, list_width,
+};
 use crate::window::style::{ButtonLook, ChipDot, ControlState};
 
 /// The chip's hint in English.
@@ -766,7 +769,7 @@ fn the_message_bar_shows_a_failed_edit_in_the_views_language() {
         (
             Lang::Ru,
             EditFailure::Refused(Refusal::Broken),
-            "в файле конфигурации ошибка; исправьте её и перезагрузите конфигурацию, \
+            "в файле конфигурации ошибка; исправьте её и перечитайте конфигурацию, \
              прежде чем что-то менять",
         ),
         (
@@ -776,7 +779,7 @@ fn the_message_bar_shows_a_failed_edit_in_the_views_language() {
                 error: crate::config_edit::EditError::TargetChanged,
             },
             "не удалось изменить конфигурацию /cfg/config.toml: звук тем временем изменился \
-             в файле конфигурации; перезагрузите конфигурацию и попробуйте снова",
+             в файле конфигурации; перечитайте конфигурацию и попробуйте снова",
         ),
         (
             Lang::Ru,
@@ -1397,25 +1400,52 @@ fn the_sliders_stay_in_place_at_the_minimum_size() {
 /// scrolled fully into view.
 #[test]
 fn the_block_and_the_note_stay_reachable_at_the_minimum_size() {
+    let ctx = egui::Context::default();
+    setup_context(&ctx);
+    assert_block_and_note_reachable(&ctx, Lang::En);
+}
+
+/// In Russian the chip takes a second header row at the minimum size;
+/// with the block and the note (no report, no Wayland notice, no
+/// message) the list still keeps two row pitches, and the install button
+/// and Dismiss still come into view, in each theme.
+#[test]
+fn the_block_and_the_note_stay_reachable_at_the_minimum_size_in_russian() {
+    for theme in THEMES {
+        assert_block_and_note_reachable(&themed(theme), Lang::Ru);
+    }
+}
+
+/// The block and the note at the minimum size in `lang`: the list keeps
+/// two row pitches beside the notices, and the install button and the
+/// note's Dismiss each come wholly into view as the notices scroll.
+fn assert_block_and_note_reachable(ctx: &egui::Context, lang: Lang) {
+    let ctx = ctx.clone();
     let mut host = FakeHost::of(VOLUMES);
     host.presence = Presence::Absent;
     host.note = Some(PostInstallNote::default());
-    let ctx = egui::Context::default();
-    setup_context(&ctx);
-    let mut view = view(&host);
+    let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
     for _ in 0..2 {
         frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
     }
+    let rows = match lang {
+        Lang::En => HeaderRows::One,
+        Lang::Ru => HeaderRows::Two,
+    };
+    assert_eq!(view.last_header_rows, Some(rows), "{lang:?}");
     let window =
         egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(MIN_SIZE.width, MIN_SIZE.height));
     let notices = view.last_notices_rect.expect("the notices were drawn");
-    assert!(window.contains_rect(notices), "notices at {notices:?}");
+    assert!(
+        window.contains_rect(notices),
+        "{lang:?}: notices at {notices:?}"
+    );
     let list = view.last_list_rect.expect("the list was drawn");
     assert!(
         list.height() >= 2.0 * ROW_PITCH && window.contains_rect(list),
-        "list at {list:?}"
+        "{lang:?}: list at {list:?}"
     );
-    assert!(!notices.intersects(list.shrink(1.0)));
+    assert!(!notices.intersects(list.shrink(1.0)), "{lang:?}");
 
     let (mut button_seen, mut dismiss_seen) = (false, false);
     let inside = egui::pos2(notices.center().x, notices.center().y);
@@ -1442,8 +1472,8 @@ fn the_block_and_the_note_stay_reachable_at_the_minimum_size() {
             frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
         }
     }
-    assert!(button_seen, "the install button came into view");
-    assert!(dismiss_seen, "the note's Dismiss came into view");
+    assert!(button_seen, "{lang:?}: the install button came into view");
+    assert!(dismiss_seen, "{lang:?}: the note's Dismiss came into view");
 }
 
 #[test]
@@ -1517,6 +1547,15 @@ fn block_on_waits_for_a_wake_from_another_thread() {
 /// Every indicator the chip can show: each live status with the mic on,
 /// and the mic off.
 fn every_indicator() -> Vec<Indicator> {
+    every_indicator_input()
+        .iter()
+        .map(|(enabled, status)| mic_indicator(*enabled, status))
+        .collect()
+}
+
+/// The inputs of [`every_indicator`]: whether the mic is on, and its
+/// status.
+fn every_indicator_input() -> Vec<(bool, MicStatus)> {
     let active = |capture| MicStatus::Active {
         device: "Cable".into(),
         capture,
@@ -1542,12 +1581,10 @@ fn every_indicator() -> Vec<Indicator> {
             error: "boom".to_string(),
         }));
     }
-    let mut indicators: Vec<Indicator> = statuses
-        .iter()
-        .map(|status| mic_indicator(true, status))
-        .collect();
-    indicators.push(mic_indicator(false, &MicStatus::Off));
-    indicators
+    let mut inputs: Vec<(bool, MicStatus)> =
+        statuses.into_iter().map(|status| (true, status)).collect();
+    inputs.push((false, MicStatus::Off));
+    inputs
 }
 
 #[test]
@@ -1658,15 +1695,7 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         .iter()
         .map(|text| (text.to_string(), FontFamily::Proportional))
         .collect();
-    // Captions are drawn upper-cased; the list's count is digits.
-    for lang in Lang::ALL {
-        for caption in [Text::ListCaption, Text::Settings, Text::MicBox] {
-            strings.push((
-                caption.render(lang).to_uppercase(),
-                FontFamily::Proportional,
-            ));
-        }
-    }
+    // The list's count is digits.
     strings.push(("0123456789".to_owned(), FontFamily::Proportional));
     // The monospace texts: the volume readouts, the mic report (with this
     // platform's missing-device hint), the banner's error and paths, whole
@@ -1708,19 +1737,22 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         for text in [MicRefusal.text(), Text::ChipTooltip] {
             strings.push((text.render(lang), FontFamily::Proportional));
         }
+        // Every painting of every entry; captions are drawn upper-cased.
         for sample in Text::samples() {
-            match sample.paint {
-                crate::text::Paint::Proportional => {
-                    strings.push((sample.text.render(lang), FontFamily::Proportional));
+            for paint in sample.paints {
+                let text = sample.text.render(lang);
+                match paint {
+                    crate::text::Paint::Proportional => {
+                        strings.push((text, FontFamily::Proportional));
+                    }
+                    crate::text::Paint::Caption => {
+                        strings.push((text.to_uppercase(), FontFamily::Proportional));
+                    }
+                    crate::text::Paint::Monospace => {
+                        strings.push((text, FontFamily::Monospace));
+                    }
+                    crate::text::Paint::NotPainted => {}
                 }
-                crate::text::Paint::Caption => strings.push((
-                    sample.text.render(lang).to_uppercase(),
-                    FontFamily::Proportional,
-                )),
-                crate::text::Paint::Monospace => {
-                    strings.push((sample.text.render(lang), FontFamily::Monospace));
-                }
-                crate::text::Paint::NotPainted => {}
             }
         }
     }
@@ -1822,9 +1854,9 @@ fn every_install_state() -> Vec<InstallState> {
             note: OfferNote::None,
         },
         InstallState::Offer {
-            note: OfferNote::Failed(FailReason::Extract(
-                "VB-CABLE setup exited with code 1".to_owned(),
-            )),
+            note: OfferNote::Failed(FailReason::Extract(OsError::os(
+                "VB-CABLE setup exited with code 1",
+            ))),
         },
         InstallState::Offer {
             note: OfferNote::Exited(1),
@@ -3170,14 +3202,16 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
         };
         let full = mic_indicator(true, &host.status).text.render(Lang::En);
         let mut view = view(&host);
-        // At this width the chip's room lies between its fixed parts
-        // and its fixed parts plus the ellipsis.
+        // Far below the minimum size the chip goes onto a second row,
+        // where the panel's width leaves it between its fixed parts and
+        // its fixed parts plus the ellipsis.
         let narrow = Size {
-            width: 405.0,
+            width: 2.0 * PANEL_PADDING + widgets::CHIP_FIXED + 6.0,
             height: MIN_SIZE.height,
         };
         frame_sized(&ctx, &mut view, &mut host, narrow, Vec::new());
         let shapes = painted_frame(&ctx, &mut view, &mut host, narrow);
+        assert_eq!(view.last_header_rows, Some(HeaderRows::Two), "{theme:?}");
         let chip = widgets::records()
             .into_iter()
             .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
@@ -3208,6 +3242,340 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
             inside.is_empty(),
             "{theme:?}: {inside:?} in the chip at {rect:?}"
         );
+    }
+}
+
+/// The widths the chip tests sweep: from the minimum size up, past the
+/// default size and past the Russian threshold.
+fn chip_sweep() -> Vec<f32> {
+    let mut widths = vec![MIN_SIZE.width, DEFAULT_SIZE.width];
+    let mut width = MIN_SIZE.width;
+    while width <= 1100.0 {
+        widths.push(width);
+        width += 40.0;
+    }
+    widths
+}
+
+/// The chip record the last frame drew.
+fn chip_record() -> widgets::Record {
+    widgets::records()
+        .into_iter()
+        .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
+        .expect("the chip was recorded")
+}
+
+/// Clicks at `pos` in a window of `size`, in two frames.
+fn click_sized(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    pos: egui::Pos2,
+) {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame_sized(
+        ctx,
+        view,
+        host,
+        size,
+        vec![Event::PointerMoved(pos), button(true)],
+    );
+    frame_sized(ctx, view, host, size, vec![button(false)]);
+    frame_sized(ctx, view, host, size, vec![Event::PointerGone]);
+}
+
+/// Every indicator, in both languages and both themes, at the minimum
+/// size, the default size and a sweep of widths: the chip paints its dot,
+/// its chevron and at least one character of its status inside its rect
+/// (a cut text a start of the full one and the ellipsis), and the
+/// checkbox and the Settings switch lie inside the window, whole. At the
+/// two named sizes a click on the chip opens the report and a second one
+/// closes it.
+#[test]
+fn the_chip_paints_its_status_at_every_width() {
+    for lang in Lang::ALL {
+        for theme in THEMES {
+            for (enabled, status) in every_indicator_input() {
+                let ctx = themed(theme);
+                let mut host = FakeHost::of(&format!("[mic]\nenabled = {enabled}\n"));
+                host.status = status.clone();
+                let platform = ViewPlatform { lang, ..PLATFORM };
+                let mut view = view_on(&host, platform);
+                let full = mic_indicator(enabled, &status).text.render(lang);
+                for width in chip_sweep() {
+                    let size = Size {
+                        width,
+                        height: if width == DEFAULT_SIZE.width {
+                            DEFAULT_SIZE.height
+                        } else {
+                            MIN_SIZE.height
+                        },
+                    };
+                    let at = format!("{lang:?} {theme:?} {full:?} at {width}");
+                    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+                    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+                    let chip = chip_record();
+                    assert_eq!(chip.label, full, "{at}");
+                    assert_chip_paint(&at, &chip);
+                    assert!(
+                        chip.rect.left() >= -0.5 && chip.rect.right() <= width + 0.5,
+                        "{at}: the chip at {:?}",
+                        chip.rect
+                    );
+                    for label in [Text::Settings.render(lang), Text::MicBox.render(lang)] {
+                        let record = painted(&label);
+                        assert!(
+                            record.rect.left() >= -0.5 && record.rect.right() <= width + 0.5,
+                            "{at}: {label:?} at {:?}",
+                            record.rect
+                        );
+                        assert!(!record.elided, "{at}: {label:?} is elided");
+                        if let Some(content) = record.content {
+                            assert!(
+                                record.rect.expand(0.5).contains_rect(content),
+                                "{at}: {label:?}"
+                            );
+                        }
+                    }
+                    let room = view.last_chip_room.expect("the header measured its room");
+                    let rows = header_rows(room, Widths::of(lang).chip_room);
+                    assert_eq!(view.last_header_rows, Some(rows), "{at}");
+                    if lang == Lang::En {
+                        assert_english_chip_in_place(&at, &ctx, &chip, room);
+                    }
+                    if size == MIN_SIZE || size == DEFAULT_SIZE {
+                        for open in [true, false] {
+                            let pos = chip.rect.center();
+                            click_sized(&ctx, &mut view, &mut host, size, pos);
+                            assert_eq!(view.report.is_open(), open, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The width of `text` in the chip's font.
+fn chip_text_width(ctx: &egui::Context, text: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(&ctx.global_style());
+    ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    })
+}
+
+/// The English chip as it always was: on the first row, which left it at
+/// least its chip room, right after the checkbox and level with it, before
+/// the Settings switch, as wide as its fixed parts and its text (whole, or
+/// cut to the room).
+fn assert_english_chip_in_place(at: &str, ctx: &egui::Context, chip: &widgets::Record, room: f32) {
+    assert!(room >= Widths::of(Lang::En).chip_room, "{at}: room {room}");
+    let mic_box = painted(&Text::MicBox.render(Lang::En));
+    let switch = painted(&Text::Settings.render(Lang::En));
+    assert!(
+        (chip.rect.center().y - mic_box.rect.center().y).abs() < 0.5,
+        "{at}: the chip at {:?}, the box at {:?}",
+        chip.rect,
+        mic_box.rect
+    );
+    assert!(
+        (chip.rect.left() - (mic_box.rect.right() + COLUMN_GAP)).abs() < 0.5,
+        "{at}: the chip at {:?} after the box at {:?}",
+        chip.rect,
+        mic_box.rect
+    );
+    assert!(chip.rect.width() <= room + 0.5, "{at}");
+    assert!(
+        chip.rect.right() <= switch.rect.left() - COLUMN_GAP + 0.5,
+        "{at}"
+    );
+    let painted_text = chip
+        .chip
+        .as_ref()
+        .and_then(|paint| paint.text.as_ref())
+        .map(|(text, _)| text.clone())
+        .unwrap_or_default();
+    let width = widgets::CHIP_FIXED + chip_text_width(ctx, &painted_text);
+    assert!(
+        (chip.rect.width() - width).abs() < 0.5,
+        "{at}: the chip is {} wide for {painted_text:?}",
+        chip.rect.width()
+    );
+    if !chip.elided {
+        assert_eq!(painted_text, chip.label, "{at}");
+    }
+}
+
+/// The first header row's room and the chip's record in a window of
+/// `width`, after two frames.
+fn header_at(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    width: f32,
+) -> (f32, widgets::Record) {
+    let size = Size {
+        width,
+        height: MIN_SIZE.height,
+    };
+    frame_sized(ctx, view, host, size, Vec::new());
+    frame_sized(ctx, view, host, size, Vec::new());
+    let room = view.last_chip_room.expect("the header measured its room");
+    (room, chip_record())
+}
+
+/// Russian puts the chip alone on a second row, left-aligned under the
+/// title, at the minimum and the default size, and back on the first row
+/// once the window leaves it the Russian chip room: just under the
+/// threshold width it stacks, just past it it does not, and its widest
+/// label then shows whole.
+#[test]
+fn russian_stacks_the_chip_only_below_its_threshold() {
+    let need = Widths::of(Lang::Ru).chip_room;
+    for theme in THEMES {
+        let ctx = themed(theme);
+        let mut host = FakeHost::of("[mic]\nenabled = true\n");
+        host.status = MicStatus::Failed("boom".to_string());
+        let full = mic_indicator(true, &host.status).text.render(Lang::Ru);
+        let platform = ViewPlatform {
+            lang: Lang::Ru,
+            ..PLATFORM
+        };
+        let mut view = view_on(&host, platform);
+        for size in [MIN_SIZE, DEFAULT_SIZE] {
+            let at = format!("{theme:?} at {}", size.width);
+            frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+            frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+            assert_eq!(view.last_header_rows, Some(HeaderRows::Two), "{at}");
+            let chip = chip_record();
+            let mic_box = painted(&Text::MicBox.render(Lang::Ru));
+            let header = view.last_header.expect("the header was drawn");
+            assert!(chip.rect.top() >= mic_box.rect.bottom(), "{at}");
+            assert!(
+                (chip.rect.left() - (header.left() + PANEL_PADDING)).abs() < 0.5,
+                "{at}: the chip at {:?} in {header:?}",
+                chip.rect
+            );
+            assert!(!chip.elided, "{at}: {full:?}");
+            assert!(header.contains_rect(chip.rect), "{at}");
+        }
+        // The room grows one for one with the width.
+        let (room, _) = header_at(&ctx, &mut view, &mut host, DEFAULT_SIZE.width);
+        let threshold = DEFAULT_SIZE.width + (need - room);
+        assert!(threshold > DEFAULT_SIZE.width, "{theme:?}: {threshold}");
+        let (below, _) = header_at(&ctx, &mut view, &mut host, threshold - 1.0);
+        assert!(below < need, "{theme:?}: {below}");
+        assert_eq!(view.last_header_rows, Some(HeaderRows::Two), "{theme:?}");
+        for width in [threshold + 1.0, 1200.0] {
+            let (above, chip) = header_at(&ctx, &mut view, &mut host, width);
+            let at = format!("{theme:?} at {width}");
+            assert!(above >= need, "{at}: {above}");
+            assert_eq!(view.last_header_rows, Some(HeaderRows::One), "{at}");
+            let mic_box = painted(&Text::MicBox.render(Lang::Ru));
+            assert!(
+                (chip.rect.center().y - mic_box.rect.center().y).abs() < 0.5,
+                "{at}"
+            );
+            assert_eq!(chip.label, full, "{at}");
+            assert!(!chip.elided, "{at}: {full:?}");
+            assert_chip_paint(&at, &chip);
+        }
+    }
+}
+
+/// At the default size every status English shows whole, Russian shows
+/// whole too.
+#[test]
+fn at_the_default_size_russian_shows_whole_what_english_does() {
+    let mut whole_in_english = 0;
+    for (enabled, status) in every_indicator_input() {
+        let elided = |lang: Lang| {
+            let ctx = themed(egui::Theme::Light);
+            let mut host = FakeHost::of(&format!("[mic]\nenabled = {enabled}\n"));
+            host.status = status.clone();
+            let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+            frame_sized(&ctx, &mut view, &mut host, DEFAULT_SIZE, Vec::new());
+            frame_sized(&ctx, &mut view, &mut host, DEFAULT_SIZE, Vec::new());
+            let chip = chip_record();
+            assert_chip_paint(&format!("{lang:?} {status:?}"), &chip);
+            chip.elided
+        };
+        if !elided(Lang::En) {
+            whole_in_english += 1;
+            assert!(!elided(Lang::Ru), "{enabled} {status:?}");
+        }
+    }
+    // Every status but the denied and the unavailable microphone.
+    let denied_or_unavailable = every_indicator_input()
+        .iter()
+        .filter(|(_, status)| {
+            matches!(
+                status,
+                MicStatus::Active {
+                    capture: CaptureStatus::Disabled | CaptureStatus::Unavailable { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(denied_or_unavailable > 0);
+    assert_eq!(
+        whole_in_english,
+        every_indicator_input().len() - denied_or_unavailable
+    );
+}
+
+/// Each language's chip room holds its labels whole, measured in the
+/// shipped fonts, with no more than a point to spare: in English one
+/// character of any status and the ellipsis, which the first row leaves
+/// at the minimum size; in Russian every status but the denied and the
+/// unavailable microphone.
+#[test]
+fn the_chip_room_holds_its_labels_whole() {
+    let ctx = themed(egui::Theme::Light);
+    // The English first row at the minimum size holds the English room
+    // (the frames also load the fonts the measures need).
+    let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+    let mut view = view(&host);
+    let (room, _) = header_at(&ctx, &mut view, &mut host, MIN_SIZE.width);
+    assert!(room >= Widths::of(Lang::En).chip_room, "{room}");
+    assert_eq!(view.last_header_rows, Some(HeaderRows::One));
+    let mut widest = [0.0_f32; 2];
+    for indicator in every_indicator() {
+        let english = indicator.text.render(Lang::En);
+        let first: String = english.chars().take(1).chain([ELLIPSIS]).collect();
+        let need = widgets::CHIP_FIXED + chip_text_width(&ctx, &first);
+        assert!(
+            need <= Widths::of(Lang::En).chip_room,
+            "{first:?} needs {need}"
+        );
+        widest[0] = widest[0].max(need);
+        if matches!(
+            indicator.text,
+            Text::IndicatorDenied | Text::IndicatorUnavailable { .. }
+        ) {
+            continue;
+        }
+        let russian = indicator.text.render(Lang::Ru);
+        let need = widgets::CHIP_FIXED + chip_text_width(&ctx, &russian);
+        assert!(
+            need <= Widths::of(Lang::Ru).chip_room,
+            "{russian:?} needs {need}"
+        );
+        widest[1] = widest[1].max(need);
+    }
+    for (lang, widest) in [(Lang::En, widest[0]), (Lang::Ru, widest[1])] {
+        let room = Widths::of(lang).chip_room;
+        assert!(room - widest < 1.0, "{lang:?}: {room} for {widest}");
     }
 }
 
@@ -5091,7 +5459,9 @@ fn scroll_down_at(
     }
 }
 
-/// Which edges of an item a scroll showed inside its viewport.
+/// Which edges of an item a scroll showed inside its viewport, each in
+/// some frame: that the item can be reached, not that it was ever wholly
+/// visible (see [`wholly_inside`] for that).
 #[derive(Debug, Default)]
 struct EdgesSeen {
     top: bool,
@@ -5111,12 +5481,91 @@ impl EdgesSeen {
     }
 }
 
+/// Whether `item` lies wholly inside `viewport` (to half a point) in one
+/// frame.
+fn wholly_inside(item: egui::Rect, viewport: egui::Rect) -> bool {
+    viewport.expand(0.5).contains_rect(item)
+}
+
+/// An item taller than the viewport shows both its edges over two
+/// frames, which only says it can be reached; it is never wholly inside.
+#[test]
+fn a_whole_item_must_fit_its_viewport_in_one_frame() {
+    let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(200.0, 116.0));
+    let at = |top: f32| egui::Rect::from_min_size(egui::pos2(10.0, top), Vec2::new(50.0, 22.0));
+    let mut seen = EdgesSeen::default();
+    for top in [110.0, 92.0] {
+        seen.see(at(top), viewport);
+        assert!(!wholly_inside(at(top), viewport), "{top}");
+    }
+    assert!(seen.both());
+    let tall = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(200.0, 130.0));
+    assert!(wholly_inside(at(104.0), tall));
+    assert!(wholly_inside(at(100.4), tall));
+    assert!(!wholly_inside(at(99.0), tall));
+}
+
+/// Scrolls the notices of a `size` window down, 1000 pt at most, until
+/// `item` of the last frame lies wholly inside their viewport in one
+/// frame; returns whether it did. Each step is at most 5 pt (under 8 pt,
+/// so egui applies it unsmoothed) and never more than what brings the
+/// item's bottom to the viewport's bottom, so an item that fits the
+/// viewport cannot be scrolled past between two frames, and one taller
+/// than it never counts as seen.
+fn scroll_wholly_into_notices(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    item: impl Fn(&WindowView<FakeSpawner>) -> egui::Rect,
+) -> bool {
+    // An earlier scroll's large steps leave egui smoothing the rest of
+    // their delta into whatever is hovered next; ending the gesture drops
+    // it, and steps under 8 pt are applied at once, unsmoothed.
+    let notices = view.last_notices_rect.expect("the notices");
+    let end = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::ZERO,
+        phase: egui::TouchPhase::End,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame_sized(
+        ctx,
+        view,
+        host,
+        size,
+        vec![Event::PointerMoved(notices.center()), end],
+    );
+    let mut scrolled = 0.0;
+    while scrolled < 1000.0 {
+        let notices = view.last_notices_rect.expect("the notices");
+        let rect = item(view);
+        if wholly_inside(rect, notices) {
+            return true;
+        }
+        let below = rect.bottom() - notices.bottom();
+        if below <= 0.0 {
+            return false;
+        }
+        let step = below.clamp(0.5, 5.0);
+        scroll_down_at(ctx, view, host, size, notices.center(), step, 1);
+        if item(view).top() == rect.top() {
+            // The notices are at their end: the item cannot come closer.
+            return false;
+        }
+        scrolled += step;
+    }
+    false
+}
+
 /// The fixed controls the last frame drew, checked: each one's text (and
 /// its icon, dot or box) lies inside the control, and none is elided but
 /// the long binding (which must be), the chip (whose tooltip then leads
 /// with its full text) and the message bar's text. Nothing reaches past
-/// the window's width. Returns the hotkey fields' texts and whether each
-/// was elided.
+/// the window's width. The long binding is labelled in the view's own
+/// platform's hotkey style. Returns the hotkey fields' texts and whether
+/// each was elided.
 fn assert_fixed_controls(
     at: &str,
     view: &WindowView<FakeSpawner>,
@@ -5130,22 +5579,17 @@ fn assert_fixed_controls(
             "{at}: {label:?} at {:?}",
             record.rect
         );
-        let chip = matches!(record.look, widgets::Look::Chip { .. });
         if let Some(content) = record.content {
-            // An elided chip may clip its fixed parts; its rect stays in
-            // the window, and the tooltip carries the text.
-            if !(chip && record.elided) {
-                assert!(
-                    record.rect.expand(0.5).contains_rect(content),
-                    "{at}: {label:?} lays out {content:?} in {:?}",
-                    record.rect
-                );
-            }
+            assert!(
+                record.rect.expand(0.5).contains_rect(content),
+                "{at}: {label:?} lays out {content:?} in {:?}",
+                record.rect
+            );
         }
         match record.look {
             widgets::Look::Hotkey(_) => {
                 fields.push((label.clone(), record.elided));
-                if label == &hotkey_label(LONG_BINDING, PLATFORM.style) {
+                if label == &hotkey_label(LONG_BINDING, view.platform.style) {
                     assert!(record.elided, "{at}: the long binding is elided");
                 } else {
                     assert!(!record.elided, "{at}: {label:?} is elided");
@@ -5153,6 +5597,7 @@ fn assert_fixed_controls(
             }
             widgets::Look::Chip { elided, .. } => {
                 assert_eq!(elided, record.elided, "{at}");
+                assert_chip_paint(at, &record);
                 if elided {
                     let tooltip = view.last_chip_tooltip.as_deref().unwrap_or_default();
                     assert!(
@@ -5166,6 +5611,104 @@ fn assert_fixed_controls(
         }
     }
     fields
+}
+
+/// The chip `record` painted, checked: its dot or ring and its chevron
+/// lie whole inside the chip, and so does its painted text, which holds
+/// at least one character of the status and, when cut, is a start of the
+/// full text followed by the ellipsis.
+fn assert_chip_paint(at: &str, record: &widgets::Record) {
+    let label = &record.label;
+    let chip = record.rect.expand(0.5);
+    let paint = record.chip.as_ref().expect("the chip recorded its paint");
+    assert!(
+        chip.contains_rect(paint.dot),
+        "{at}: {label:?}: the dot at {:?} in {:?}",
+        paint.dot,
+        record.rect
+    );
+    assert!(
+        chip.contains_rect(paint.chevron),
+        "{at}: {label:?}: the chevron at {:?} in {:?}",
+        paint.chevron,
+        record.rect
+    );
+    let Some((text, rect)) = &paint.text else {
+        panic!(
+            "{at}: {label:?}: the chip painted no text in {:?}",
+            record.rect
+        );
+    };
+    assert!(
+        chip.contains_rect(*rect),
+        "{at}: {label:?}: the text {text:?} at {rect:?} in {:?}",
+        record.rect
+    );
+    let start = text.strip_suffix(ELLIPSIS).unwrap_or(text);
+    assert!(
+        !start.trim().is_empty(),
+        "{at}: {label:?}: the chip painted {text:?}"
+    );
+    if record.elided {
+        assert!(
+            text.ends_with(ELLIPSIS) && label.starts_with(start),
+            "{at}: {label:?}: the chip painted {text:?}"
+        );
+    } else {
+        assert_eq!(text, label, "{at}");
+    }
+}
+
+/// The chip's painted-content check refuses each wrong paint: a dot or a
+/// chevron outside the chip, no text, the ellipsis alone, a cut text that
+/// is not a start of the status, a text outside the chip and a whole text
+/// that differs from the status; it accepts a right one.
+#[test]
+fn the_chip_paint_check_refuses_wrong_paints() {
+    let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), Vec2::new(120.0, 22.0));
+    let inside = egui::Rect::from_min_size(egui::pos2(20.0, 16.0), Vec2::splat(9.0));
+    let outside = inside.translate(Vec2::new(200.0, 0.0));
+    let text_at = egui::Rect::from_min_size(egui::pos2(35.0, 13.0), Vec2::new(60.0, 16.0));
+    let record = |elided: bool, text: Option<&str>, dot, chevron, text_rect| widgets::Record {
+        label: "Mic not running".to_string(),
+        id: egui::Id::unique("chip"),
+        rect,
+        enabled: true,
+        look: widgets::Look::Chip {
+            look: chip_look(IndicatorState::Problem, false),
+            elided,
+        },
+        content: None,
+        elided,
+        chip: Some(widgets::ChipPaint {
+            text: text.map(|text| (text.to_string(), text_rect)),
+            dot,
+            chevron,
+        }),
+    };
+    let refused = |record: widgets::Record| {
+        std::panic::catch_unwind(|| assert_chip_paint("wrong", &record)).is_err()
+    };
+    assert_chip_paint(
+        "right",
+        &record(false, Some("Mic not running"), inside, inside, text_at),
+    );
+    assert_chip_paint(
+        "cut",
+        &record(true, Some("Mic not…"), inside, inside, text_at),
+    );
+    for wrong in [
+        record(false, Some("Mic not running"), outside, inside, text_at),
+        record(false, Some("Mic not running"), inside, outside, text_at),
+        record(true, None, inside, inside, text_at),
+        record(true, Some("…"), inside, inside, text_at),
+        record(true, Some("Mic off…"), inside, inside, text_at),
+        record(true, Some("Mic not"), inside, inside, text_at),
+        record(true, Some("Mic not…"), inside, inside, outside),
+        record(false, Some("Mic not"), inside, inside, text_at),
+    ] {
+        assert!(refused(wrong.clone()), "{wrong:?} was accepted");
+    }
 }
 
 /// Drives a capture of `target` through its two states and checks each
@@ -5218,8 +5761,13 @@ fn assert_layout_matrix(lang: Lang, size: Size) {
             let (ctx, mut view, mut host) = overloaded_view(lang, theme, page, size);
             let shapes = painted_frame(&ctx, &mut view, &mut host, size);
             let fields = assert_fixed_controls(&at, &view, size);
+            let rows = match lang {
+                Lang::En => HeaderRows::One,
+                Lang::Ru => HeaderRows::Two,
+            };
+            assert_eq!(view.last_header_rows, Some(rows), "{at}");
             if page == PassPage::List {
-                let long = hotkey_label(LONG_BINDING, PLATFORM.style);
+                let long = hotkey_label(LONG_BINDING, view.platform.style);
                 assert!(fields.contains(&(long, true)), "{at}: {fields:?}");
                 // The volume labels and the captions were recorded.
                 let records = widgets::records();
@@ -5360,9 +5908,20 @@ fn assert_layout_matrix(lang: Lang, size: Size) {
                 report.offset
             );
 
+            // Reachable, not wholly visible: in this overloaded fixture at
+            // the minimum size (the long report, the Wayland notice and
+            // the message bar besides the block and the note) the notices'
+            // viewport is shorter than a button, so each edge only has to
+            // show at some point. The scroll steps by at most half the
+            // viewport, so no edge passes between two steps; a 1000 pt
+            // scroll in all. The tests that promise a whole button use
+            // `scroll_wholly_into_notices`.
+            let notices = view.last_notices_rect.expect("the notices");
+            let step = (notices.height() / 2.0).min(5.0);
+            let steps = (1000.0 / step).ceil() as usize;
             let mut button_seen = EdgesSeen::default();
             let mut dismiss_seen = EdgesSeen::default();
-            for _ in 0..200 {
+            for _ in 0..steps {
                 let notices = view.last_notices_rect.expect("the notices");
                 let (button, _) = view.last_install_button.expect("the button");
                 let (_, dismiss) = view.last_note.clone().expect("the note");
@@ -5371,15 +5930,15 @@ fn assert_layout_matrix(lang: Lang, size: Size) {
                 if button_seen.both() && dismiss_seen.both() {
                     break;
                 }
-                scroll_down_at(&ctx, &mut view, &mut host, size, notices.center(), 5.0, 1);
+                scroll_down_at(&ctx, &mut view, &mut host, size, notices.center(), step, 1);
             }
             assert!(
                 button_seen.both(),
-                "{at}: the install button came into view"
+                "{at}: the install button can be reached"
             );
             assert!(
                 dismiss_seen.both(),
-                "{at}: the note's Dismiss came into view"
+                "{at}: the note's Dismiss can be reached"
             );
 
             match page {
@@ -5479,34 +6038,171 @@ fn the_banner_and_the_driver_block_stay_reachable_at_the_minimum_size() {
             "{theme:?}"
         );
 
-        let mut reload_seen = EdgesSeen::default();
-        let mut button_seen = EdgesSeen::default();
-        let mut dismiss_seen = EdgesSeen::default();
-        for _ in 0..300 {
-            let notices = view.last_notices_rect.expect("the notices");
-            assert!(notices.height() > 0.0, "{theme:?}: {notices:?}");
-            let reload = view.last_banner.as_ref().expect("the banner").reload;
-            let (button, _) = view.last_install_button.expect("the button");
-            let (_, dismiss) = view.last_note.clone().expect("the note");
-            reload_seen.see(reload, notices);
-            button_seen.see(button, notices);
-            dismiss_seen.see(dismiss, notices);
-            scroll_down_at(
-                &ctx,
-                &mut view,
-                &mut host,
-                MIN_SIZE,
-                notices.center(),
-                5.0,
-                1,
-            );
-        }
-        assert!(reload_seen.both(), "{theme:?}: Reload came into view");
+        let notices = view.last_notices_rect.expect("the notices");
+        assert!(notices.height() > 0.0, "{theme:?}: {notices:?}");
+        let reload =
+            |view: &WindowView<FakeSpawner>| view.last_banner.as_ref().expect("the banner").reload;
+        let button =
+            |view: &WindowView<FakeSpawner>| view.last_install_button.expect("the button").0;
+        let dismiss = |view: &WindowView<FakeSpawner>| view.last_note.clone().expect("the note").1;
         assert!(
-            button_seen.both(),
-            "{theme:?}: the install button came into view"
+            scroll_wholly_into_notices(&ctx, &mut view, &mut host, MIN_SIZE, reload),
+            "{theme:?}: Reload came wholly into view"
         );
-        assert!(dismiss_seen.both(), "{theme:?}: Dismiss came into view");
+        assert!(
+            scroll_wholly_into_notices(&ctx, &mut view, &mut host, MIN_SIZE, button),
+            "{theme:?}: the install button came wholly into view"
+        );
+        assert!(
+            scroll_wholly_into_notices(&ctx, &mut view, &mut host, MIN_SIZE, dismiss),
+            "{theme:?}: Dismiss came wholly into view"
+        );
+    }
+}
+
+/// Scrolls the notices of a `size` window down until `item` of the last
+/// frame lies wholly inside them in one frame (see
+/// [`scroll_wholly_into_notices`]); returns whether it did.
+fn scroll_notices_to(
+    ctx: &egui::Context,
+    view: &mut WindowView<FakeSpawner>,
+    host: &mut FakeHost,
+    size: Size,
+    item: impl Fn(&WindowView<FakeSpawner>) -> egui::Rect,
+) -> bool {
+    let notices = view.last_notices_rect.expect("the notices");
+    assert!(
+        notices.height() > 0.0,
+        "the notices keep a viewport: {notices:?}"
+    );
+    scroll_wholly_into_notices(ctx, view, host, size, item)
+}
+
+/// The editable window on the macOS driver platform, in each language,
+/// theme and size: the long binding is labelled in that platform's own
+/// hotkey style (not the Windows one) and elided, the driver block shows
+/// its install button, the matrix's fixed-control checks pass (both
+/// capture prompts on the long binding's row included) and the install
+/// button scrolls wholly into view.
+#[test]
+fn the_driver_platform_window_keeps_its_layout() {
+    let long = hotkey_label(LONG_BINDING, DRIVER_PLATFORM.style);
+    assert_ne!(long, hotkey_label(LONG_BINDING, PLATFORM.style));
+    for lang in Lang::ALL {
+        for size in [MIN_SIZE, DEFAULT_SIZE] {
+            for theme in THEMES {
+                let at = format!("{lang:?} {theme:?} {}x{}", size.width, size.height);
+                let ctx = themed(theme);
+                let mut host = FakeHost::of(&overloaded_config());
+                host.presence = Presence::Absent;
+                let platform = ViewPlatform {
+                    lang,
+                    ..DRIVER_PLATFORM
+                };
+                let mut view = view_on(&host, platform);
+                for _ in 0..3 {
+                    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+                }
+                assert!(matches!(host.state, ConfigState::Ok(_)), "{at}");
+                let row = drawn_row(&view, row_id(&view, "Long"));
+                assert!(
+                    matches!(row.name_look, NameLook::Field { .. }),
+                    "{at}: the row's name is editable"
+                );
+
+                let fields = assert_fixed_controls(&at, &view, size);
+                assert!(fields.contains(&(long.clone(), true)), "{at}: {fields:?}");
+                assert_eq!(
+                    view.last_install_button_text,
+                    Some(Text::BlockInstallDriver.render(lang)),
+                    "{at}"
+                );
+                let (_, enabled) = view.last_install_button.expect("the button");
+                assert!(enabled, "{at}: the install button takes a click");
+
+                let button = |view: &WindowView<FakeSpawner>| {
+                    view.last_install_button.expect("the button").0
+                };
+                assert!(
+                    scroll_notices_to(&ctx, &mut view, &mut host, size, button),
+                    "{at}: the install button came into view"
+                );
+
+                let target = CaptureTarget::Sound(row_id(&view, "Long"));
+                assert_capture_prompts(&at, &ctx, &mut view, &mut host, size, target, lang);
+            }
+        }
+    }
+}
+
+/// A broken config at a deliberately long path, in each language, theme
+/// and size: the banner's path is elided in the middle (its start and its
+/// file name kept) with the full path as its tooltip, the view's own, its
+/// rect does not overlap Reload's, the fixed controls pass the matrix's
+/// checks and Reload scrolls wholly into view.
+#[test]
+fn a_broken_config_with_a_long_path_keeps_its_layout() {
+    let long = format!(
+        "/Users/someone/{}config.toml",
+        "a-long-folder-name/".repeat(10)
+    );
+    for lang in Lang::ALL {
+        for size in [MIN_SIZE, DEFAULT_SIZE] {
+            for theme in THEMES {
+                let at = format!("{lang:?} {theme:?} {}x{}", size.width, size.height);
+                let ctx = themed(theme);
+                let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+                host.state = broken_state("TOML parse error at line 14", PathBuf::from(&long));
+                let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+                for _ in 0..3 {
+                    frame_sized(&ctx, &mut view, &mut host, size, Vec::new());
+                }
+                assert_fixed_controls(&at, &view, size);
+
+                let banner = view.last_banner.clone().expect("the banner was drawn");
+                let (start, end) = banner
+                    .path
+                    .split_once(ELLIPSIS)
+                    .unwrap_or_else(|| panic!("{at}: {:?} is not elided", banner.path));
+                assert!(
+                    !start.is_empty() && long.starts_with(start),
+                    "{at}: {:?}",
+                    banner.path
+                );
+                assert!(
+                    end.ends_with("config.toml") && long.ends_with(end),
+                    "{at}: {:?}",
+                    banner.path
+                );
+                assert_eq!(banner.path_tooltip.as_deref(), Some(long.as_str()), "{at}");
+                assert!(
+                    !banner.path_rect.intersect(banner.reload).is_positive(),
+                    "{at}: the path at {:?}, Reload at {:?}",
+                    banner.path_rect,
+                    banner.reload
+                );
+                // The path scrolled into view shows the view's tooltip.
+                let path = |view: &WindowView<FakeSpawner>| {
+                    view.last_banner.as_ref().expect("banner").path_rect
+                };
+                assert!(
+                    scroll_notices_to(&ctx, &mut view, &mut host, size, path),
+                    "{at}: the path came into view"
+                );
+                let banner = view.last_banner.clone().expect("the banner");
+                let hover = egui::pos2(banner.path_rect.left() + 8.0, banner.path_rect.center().y);
+                let shapes = hovered_shapes(&ctx, &mut view, &mut host, size, hover);
+                assert_one_view_tooltip(&shapes, theme, banner.path_rect, &long);
+
+                let reload = |view: &WindowView<FakeSpawner>| {
+                    view.last_banner.as_ref().expect("banner").reload
+                };
+                assert!(
+                    scroll_notices_to(&ctx, &mut view, &mut host, size, reload),
+                    "{at}: Reload came into view"
+                );
+            }
+        }
     }
 }
 
@@ -5544,8 +6240,9 @@ fn tab_moves_through_a_row_play_name_hotkey_remove() {
 }
 
 /// Hovers `pos` in a `size` window past the tooltip delay (the stepped
-/// time of `the_minimize_box_keeps_its_tooltip`) and returns what the last
-/// frame painted.
+/// time of `the_minimize_box_keeps_its_tooltip`, counted from the
+/// context's time, which never goes back) and returns what the last frame
+/// painted.
 fn hovered_shapes(
     ctx: &egui::Context,
     view: &mut WindowView<FakeSpawner>,
@@ -5553,10 +6250,11 @@ fn hovered_shapes(
     size: Size,
     pos: egui::Pos2,
 ) -> Vec<(egui::Rect, egui::Shape)> {
+    let start = ctx.input(|input| input.time);
     let mut shapes = Vec::new();
     for (step, time) in [0.0, 0.1, 1.0, 1.5, 2.0, 2.5, 3.0].into_iter().enumerate() {
         let mut raw = input_sized(size, Vec::new());
-        raw.time = Some(time);
+        raw.time = Some(start + time);
         if step == 1 {
             raw.events.push(Event::PointerMoved(pos));
         }
@@ -6008,12 +6706,19 @@ const CATALOGUED_FILES: &[&str] = &[
     "window/model.rs",
     "window/device_block.rs",
     "window/report.rs",
+    "window/audition.rs",
     "tray.rs",
+    "mic_report.rs",
+    "actions.rs",
+    "presence.rs",
+    "controller.rs",
 ];
 
 /// The worded literals those files may keep, per file: egui ids and style
-/// names, a thread name, the picker's file extensions and a URL. None of
-/// them is shown as a sentence in the window.
+/// names, thread names, menu ids, the picker's file extensions, a URL, the
+/// `play` CLI arguments, the markers read from a child's stderr, `anyhow`
+/// contexts that only reach the log and a debug comparison. None of them is
+/// shown as a sentence in the window or the tray.
 const WORDED_LITERALS_ALLOWED: &[(&str, &str)] = &[
     // egui ids.
     ("window/view/mod.rs", "header"),
@@ -6040,6 +6745,33 @@ const WORDED_LITERALS_ALLOWED: &[(&str, &str)] = &[
     ("window/model.rs", "ogg"),
     ("window/model.rs", "mp3"),
     ("window/device_block.rs", "https://www.vb-cable.com"),
+    // The audition's `play` command line and waiter thread.
+    ("window/audition.rs", "play"),
+    ("window/audition.rs", "--output-only"),
+    ("window/audition.rs", "--master-gain"),
+    ("window/audition.rs", "--gain"),
+    ("window/audition.rs", "audition-waiter"),
+    // What the audition looks for in the child's stderr: its `Error:` line
+    // and the panic's backtrace hint, which it skips.
+    ("window/audition.rs", "Error:"),
+    ("window/audition.rs", "note: run with `RUST_BACKTRACE"),
+    // The probe and presence threads.
+    ("mic_report.rs", "mic-report-probe"),
+    ("presence.rs", "presence"),
+    // The tray's menu ids.
+    ("actions.rs", "stop-all"),
+    ("actions.rs", "toggle-mic"),
+    ("actions.rs", "reload"),
+    ("actions.rs", "open-config"),
+    ("actions.rs", "quit"),
+    ("actions.rs", "open"),
+    ("actions.rs", "sound-{id}"),
+    // `anyhow` contexts that only reach the log.
+    ("actions.rs", "failed to start the mic path"),
+    ("actions.rs", "built-in default config is invalid"),
+    // `same_config`'s debug-text comparison.
+    ("controller.rs", "{a:?}"),
+    ("controller.rs", "{b:?}"),
 ];
 
 #[test]
@@ -6194,7 +6926,7 @@ const RUSSIAN: Words = Words {
                     Щёлкните поле, затем нажмите горячую клавишу; Escape её очищает.",
     broken: "Не удалось загрузить файл конфигурации. Пока он не загрузится, \
              ничего изменить нельзя.",
-    reload: "Перезагрузить",
+    reload: "Перечитать",
     dismiss: "Закрыть",
     banner: "Ошибка конфигурации",
     block: "Виртуальный аудиокабель",

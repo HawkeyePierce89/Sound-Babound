@@ -383,6 +383,7 @@ impl DriverFlow {
 
 #[cfg(test)]
 mod tests {
+    use crate::install::OsError;
     use std::time::Duration;
 
     use super::*;
@@ -579,8 +580,8 @@ mod tests {
         let cases = [
             (DriverStep::Busy, OfferNote::AlreadyRunning),
             (
-                DriverStep::Failed(FailReason::Extract("gone".to_owned())),
-                OfferNote::Failed(FailReason::Extract("gone".to_owned())),
+                DriverStep::Failed(FailReason::Extract(OsError::os("gone"))),
+                OfferNote::Failed(FailReason::Extract(OsError::os("gone"))),
             ),
             (DriverStep::Cancelled, OfferNote::None),
             (DriverStep::Denied, OfferNote::Denied),

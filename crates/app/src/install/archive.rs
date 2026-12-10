@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
+use super::os_error::OsError;
 use super::{InstallerOs, LockedFile};
 use crate::lang::Lang;
 use crate::text::Text;
@@ -106,8 +107,7 @@ impl fmt::Display for NameProblem {
     }
 }
 
-/// Why a pack was refused. Wrapped in an `anyhow::Error`; tests find it with
-/// `downcast_ref`.
+/// Why a pack was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackError {
     NotAnArchive(String),
@@ -177,6 +177,37 @@ impl fmt::Display for PackError {
 
 impl std::error::Error for PackError {}
 
+/// Why [`extract`] or [`lock_and_verify`] failed: the pack was refused, or
+/// an OS call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractError {
+    Pack(PackError),
+    Os(OsError),
+}
+
+impl From<PackError> for ExtractError {
+    fn from(error: PackError) -> ExtractError {
+        ExtractError::Pack(error)
+    }
+}
+
+impl From<OsError> for ExtractError {
+    fn from(error: OsError) -> ExtractError {
+        ExtractError::Os(error)
+    }
+}
+
+impl fmt::Display for ExtractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExtractError::Pack(error) => error.fmt(f),
+            ExtractError::Os(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ExtractError {}
+
 /// The verified extraction: holds the directory locks and every file's
 /// locked handle until it drops.
 pub struct Verified {
@@ -205,7 +236,7 @@ pub fn extract(
     pack: &[u8],
     dir: &Path,
     limits: Limits,
-) -> anyhow::Result<Vec<Entry>> {
+) -> Result<Vec<Entry>, ExtractError> {
     let mut archive = open(pack)?;
     if archive.len() > limits.max_entries {
         return Err(PackError::TooManyEntries {
@@ -286,7 +317,7 @@ pub fn lock_and_verify(
     dir: &Path,
     entries: &[Entry],
     setup_name: &str,
-) -> anyhow::Result<Verified> {
+) -> Result<Verified, ExtractError> {
     let setup = entries
         .iter()
         .find(|e| matches!(e.kind, EntryKind::File { .. }) && e.name == setup_name)
@@ -567,10 +598,10 @@ mod tests {
         Setup { _tmp: tmp, os, dir }
     }
 
-    fn pack_error(error: anyhow::Error) -> PackError {
-        match error.downcast_ref::<PackError>() {
-            Some(e) => e.clone(),
-            None => panic!("not a PackError: {error:#}"),
+    fn pack_error(error: ExtractError) -> PackError {
+        match error {
+            ExtractError::Pack(e) => e,
+            ExtractError::Os(e) => panic!("not a PackError: {e}"),
         }
     }
 
@@ -929,54 +960,102 @@ mod tests {
 
     #[test]
     fn errors_read_as_sentences() {
-        let error = anyhow::Error::from(PackError::Modified("a.sys".to_owned()));
+        let error = ExtractError::from(PackError::Modified("a.sys".to_owned()));
         assert_eq!(
             error.to_string(),
             "the extracted file \"a.sys\" differs from the driver pack"
         );
+        let error = ExtractError::from(OsError::new(
+            crate::install::os_error::OsStep::Write(PathBuf::from("a.sys")),
+            "disk full",
+        ));
+        assert_eq!(error.to_string(), "cannot write a.sys: disk full");
+    }
+
+    #[test]
+    fn an_os_failure_is_not_a_pack_error() {
+        let s = setup("archive-os");
+        let failure = OsError::os(crate::install::fake::FAKE_OS_TEXT);
+        s.os.fail(crate::install::fake::Call::WriteNew, 1, failure.clone());
+        let error = extract(&s.os, &clean_pack(), &s.dir, Limits::PACK).unwrap_err();
+        assert_eq!(error, ExtractError::Os(failure.clone()));
+
+        let s = setup("archive-os-lock");
+        let bytes = clean_pack();
+        let entries = extract(&s.os, &bytes, &s.dir, Limits::PACK).unwrap();
+        s.os.fail(crate::install::fake::Call::OpenLocked, 0, failure.clone());
+        let error = lock_and_verify(&s.os, &bytes, &s.dir, &entries, SETUP).unwrap_err();
+        assert_eq!(error, ExtractError::Os(failure));
     }
 
     /// Every refused name and every pack error: the English is today's
-    /// text, and the Russian is its own and keeps every value.
+    /// text, and the Russian is an exact, independently written literal.
     #[test]
     fn every_name_problem_and_pack_error_renders_in_both_languages() {
         let problems = [
-            (NameProblem::NotUtf8, "it is not UTF-8"),
-            (NameProblem::Empty, "it is empty"),
-            (NameProblem::Absolute, "it is an absolute path"),
-            (NameProblem::DrivePrefix, "it starts with a drive"),
-            (NameProblem::ParentDir, "it has a `..` component"),
-            (NameProblem::CurrentDir, "it has a `.` component"),
-            (NameProblem::EmptyComponent, "it has an empty component"),
+            (
+                NameProblem::NotUtf8,
+                "it is not UTF-8",
+                "имя не в кодировке UTF-8",
+            ),
+            (NameProblem::Empty, "it is empty", "имя пустое"),
+            (
+                NameProblem::Absolute,
+                "it is an absolute path",
+                "это абсолютный путь",
+            ),
+            (
+                NameProblem::DrivePrefix,
+                "it starts with a drive",
+                "имя начинается с буквы диска",
+            ),
+            (
+                NameProblem::ParentDir,
+                "it has a `..` component",
+                "в имени есть компонент `..`",
+            ),
+            (
+                NameProblem::CurrentDir,
+                "it has a `.` component",
+                "в имени есть компонент `.`",
+            ),
+            (
+                NameProblem::EmptyComponent,
+                "it has an empty component",
+                "в имени есть пустой компонент",
+            ),
             (
                 NameProblem::Colon,
                 "it has a `:` (an alternate data stream)",
+                "в имени есть `:` (альтернативный поток данных)",
             ),
             (
                 NameProblem::TrailingDotOrSpace,
                 "a component ends with a dot or a space",
+                "компонент имени оканчивается точкой или пробелом",
             ),
-            (NameProblem::ForbiddenChar('*'), "it has the character '*'"),
-            (NameProblem::ReservedName, "it uses a reserved device name"),
+            (
+                NameProblem::ForbiddenChar('*'),
+                "it has the character '*'",
+                "в имени есть символ '*'",
+            ),
+            (
+                NameProblem::ReservedName,
+                "it uses a reserved device name",
+                "это зарезервированное имя устройства",
+            ),
         ];
-        for (problem, en) in problems {
+        for (problem, en, ru) in problems {
             assert_eq!(problem.to_string(), en);
             assert_eq!(problem.text().render(Lang::En), en);
-            let ru = problem.text().render(Lang::Ru);
-            assert!(!ru.is_empty() && ru != en, "{problem:?}: {ru}");
+            assert_eq!(problem.text().render(Lang::Ru), ru, "{problem:?}");
         }
-        assert!(
-            NameProblem::ForbiddenChar('*')
-                .text()
-                .render(Lang::Ru)
-                .contains('*')
-        );
 
         let errors = [
             (
                 PackError::NotAnArchive("bad magic".into()),
                 "the driver pack is not a readable zip: bad magic",
-                vec!["bad magic"],
+                "пакет драйвера не читается как zip-архив: bad magic",
             ),
             (
                 PackError::TooManyEntries {
@@ -984,12 +1063,33 @@ mod tests {
                     max: 128,
                 },
                 "the driver pack has 7001 entries, more than the 128 allowed",
-                vec!["7001", "128"],
+                "в пакете драйвера 7001 элемент, а допускается не больше 128",
+            ),
+            (
+                PackError::TooManyEntries {
+                    count: 130,
+                    max: 128,
+                },
+                "the driver pack has 130 entries, more than the 128 allowed",
+                "в пакете драйвера 130 элементов, а допускается не больше 128",
+            ),
+            (
+                PackError::TooManyEntries {
+                    count: 133,
+                    max: 128,
+                },
+                "the driver pack has 133 entries, more than the 128 allowed",
+                "в пакете драйвера 133 элемента, а допускается не больше 128",
             ),
             (
                 PackError::TooLarge { max: 16777216 },
                 "the driver pack expands to more than the 16777216 bytes allowed",
-                vec!["16777216"],
+                "пакет драйвера при распаковке превышает допустимый размер: 16777216 байт",
+            ),
+            (
+                PackError::TooLarge { max: 1024 },
+                "the driver pack expands to more than the 1024 bytes allowed",
+                "пакет драйвера при распаковке превышает допустимый размер: 1024 байта",
             ),
             (
                 PackError::UnsafeName {
@@ -997,12 +1097,12 @@ mod tests {
                     problem: NameProblem::Colon,
                 },
                 "the driver pack entry \"a:b\" is refused: it has a `:` (an alternate data stream)",
-                vec!["a:b"],
+                "элемент пакета драйвера \"a:b\" отклонён: в имени есть `:` (альтернативный поток данных)",
             ),
             (
                 PackError::Link("l".into()),
                 "the driver pack entry \"l\" is a link",
-                vec!["\"l\""],
+                "элемент пакета драйвера \"l\" является ссылкой",
             ),
             (
                 PackError::Collision {
@@ -1010,7 +1110,7 @@ mod tests {
                     other: "a.sys".into(),
                 },
                 "the driver pack entries \"a.sys\" and \"A.SYS\" collide when case is ignored",
-                vec!["a.sys", "A.SYS"],
+                "элементы пакета драйвера \"a.sys\" и \"A.SYS\" совпадают без учёта регистра",
             ),
             (
                 PackError::Unreadable {
@@ -1018,27 +1118,23 @@ mod tests {
                     error: "crc mismatch".into(),
                 },
                 "the driver pack entry \"x.inf\" cannot be read: crc mismatch",
-                vec!["x.inf", "crc mismatch"],
+                "элемент пакета драйвера \"x.inf\" не читается: crc mismatch",
             ),
             (
                 PackError::Modified("a.sys".into()),
                 "the extracted file \"a.sys\" differs from the driver pack",
-                vec!["a.sys"],
+                "распакованный файл \"a.sys\" отличается от пакета драйвера",
             ),
             (
                 PackError::MissingSetup("setup.exe".into()),
                 "the driver pack has no setup program \"setup.exe\"",
-                vec!["setup.exe"],
+                "в пакете драйвера нет установщика \"setup.exe\"",
             ),
         ];
-        for (error, en, values) in errors {
+        for (error, en, ru) in errors {
             assert_eq!(error.to_string(), en);
             assert_eq!(error.text().render(Lang::En), en);
-            let ru = error.text().render(Lang::Ru);
-            assert!(!ru.is_empty() && ru != en, "{error:?}: {ru}");
-            for value in values {
-                assert!(ru.contains(value), "{error:?}: {ru} lacks {value}");
-            }
+            assert_eq!(error.text().render(Lang::Ru), ru, "{error:?}");
         }
     }
 }

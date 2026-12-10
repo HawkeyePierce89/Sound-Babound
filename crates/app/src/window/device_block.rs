@@ -438,6 +438,7 @@ fn capitalized(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::OsError;
     use crate::install::driver::{Excerpt, TxStep, UnknownCause};
     use crate::install::fail::FailReason;
     use crate::test_support::en;
@@ -731,9 +732,9 @@ mod tests {
     fn a_failure_shows_its_reason_as_a_problem() {
         let lines = install_lines(&view_of(
             InstallState::Offer {
-                note: OfferNote::Failed(FailReason::Extract(
-                    "VB-CABLE setup exited with code 3".to_owned(),
-                )),
+                note: OfferNote::Failed(FailReason::Extract(OsError::os(
+                    "VB-CABLE setup exited with code 3",
+                ))),
             },
             false,
         ));
@@ -881,7 +882,7 @@ mod tests {
                 note: OfferNote::None,
             },
             InstallState::Offer {
-                note: OfferNote::Failed(FailReason::Extract("x".to_owned())),
+                note: OfferNote::Failed(FailReason::Extract(OsError::os("x"))),
             },
             InstallState::Offer {
                 note: OfferNote::Exited(1),
@@ -1105,9 +1106,9 @@ mod tests {
             ),
             (InstallState::RestartNeeded, vec![Warning], CardTone::Warn),
             (
-                offer(OfferNote::Failed(FailReason::Extract(
-                    "disk full".to_owned(),
-                ))),
+                offer(OfferNote::Failed(FailReason::Extract(OsError::os(
+                    "disk full",
+                )))),
                 vec![Problem],
                 CardTone::Danger,
             ),
@@ -1405,9 +1406,9 @@ mod tests {
         let cases = [
             (offer(OfferNote::None), Vec::new()),
             (
-                offer(OfferNote::Failed(FailReason::Extract(
-                    "no install folder: denied".to_owned(),
-                ))),
+                offer(OfferNote::Failed(FailReason::Extract(OsError::os(
+                    "no install folder: denied",
+                )))),
                 one(
                     "The installation failed: no install folder: denied",
                     LineKind::Problem,
@@ -1448,7 +1449,7 @@ mod tests {
             (
                 offer(OfferNote::Unknown(UnknownCause::Exited {
                     code: 1,
-                    excerpt: Excerpt("execution error".to_owned()),
+                    excerpt: Excerpt::Line("execution error".to_owned()),
                 })),
                 one(
                     "The installer's result is unknown, so it is not known whether the driver \
@@ -1552,7 +1553,9 @@ mod tests {
             (offer(OfferNote::None), Vec::new()),
             (InstallState::Installed { enable: None }, Vec::new()),
             (
-                offer(OfferNote::Failed(FailReason::NoFolder("denied".to_owned()))),
+                offer(OfferNote::Failed(FailReason::NoFolder(OsError::os(
+                    "denied",
+                )))),
                 one(
                     "Установка не удалась: нет папки для установки: denied",
                     LineKind::Problem,
@@ -1628,7 +1631,7 @@ mod tests {
             (
                 offer(OfferNote::Unknown(UnknownCause::Exited {
                     code: 1,
-                    excerpt: Excerpt("execution error".to_owned()),
+                    excerpt: Excerpt::Line("execution error".to_owned()),
                 })),
                 one(
                     "Результат установщика неизвестен, поэтому неизвестно, были ли \
@@ -1803,20 +1806,20 @@ mod tests {
             (
                 UnknownCause::Exited {
                     code: 2,
-                    excerpt: Excerpt("boom".to_owned()),
+                    excerpt: Excerpt::Line("boom".to_owned()),
                 },
                 vec!["2", "boom"],
             ),
             (
                 UnknownCause::Exited {
                     code: 2,
-                    excerpt: Excerpt(String::new()),
+                    excerpt: Excerpt::NoOutput,
                 },
                 vec!["2", "нет вывода"],
             ),
             (
                 UnknownCause::Signal {
-                    excerpt: Excerpt("killed".to_owned()),
+                    excerpt: Excerpt::Line("killed".to_owned()),
                 },
                 vec!["killed"],
             ),
@@ -1940,7 +1943,7 @@ mod tests {
         assert_eq!(
             custom.lines()[1],
             Line::Text(
-                "Не найдено устройство вывода, в названии которого есть \"Speakers\". Это \
+                "Не найдено устройство вывода, в названии которого есть «Speakers». Это \
                  виртуальное устройство, которое указано в [mic] virtual_device в конфигурации."
                     .to_owned()
             )
