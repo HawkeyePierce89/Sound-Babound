@@ -288,19 +288,19 @@ translated stay as they are. There are six areas:
   `crates/app/src/window/audition.rs`, `crates/app/src/actions.rs`,
   `crates/app/src/presence.rs`, `crates/app/src/controller.rs`
 
-- [ ] Give an exact, independently written Russian expectation for at least
+- [x] Give an exact, independently written Russian expectation for at least
   one case of every variant of:
   - `NameProblem`;
   - `PackError`;
   - `BuildError`, in `every_build_error_renders_in_both_languages`, with
     `BackendDetail::NoHost` included.
-- [ ] Add the five files to `CATALOGUED_FILES`.
-- [ ] Add a narrow per-file `WORDED_LITERALS_ALLOWED` entry for each existing
+- [x] Add the five files to `CATALOGUED_FILES`.
+- [x] Add a narrow per-file `WORDED_LITERALS_ALLOWED` entry for each existing
   non-UI literal: the `play` CLI arguments, a thread name, the child's
   `Error:` marker, log and `anyhow` context texts. Move any worded literal
   the UI really shows into the catalogue.
-- [ ] Keep the check that every allowlisted literal is still used.
-- [ ] Run `cargo test --workspace`. It must pass.
+- [x] Keep the check that every allowlisted literal is still used.
+- [x] Run `cargo test --workspace`. It must pass.
 
 ### Task 6: Typed failures of the VB-CABLE installer's OS layer
 

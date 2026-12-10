@@ -1088,42 +1088,54 @@ mod tests {
     }
 
     /// Every stream build failure: the English is the error's `Display`
-    /// (today's text), and the Russian is its own and keeps the pattern,
-    /// the device name, the format and the backend's message as they are.
+    /// (today's text), and the Russian is an exact, independently written
+    /// literal that keeps the pattern, the device name, the format and the
+    /// backend's message as they are, and translates only the engine's own
+    /// `Unknown` and `NoHost`.
     #[test]
     fn every_build_error_renders_in_both_languages() {
         let errors = [
-            (BuildError::NoDevice, "no audio device", vec![]),
+            (
+                BuildError::NoDevice,
+                "no audio device",
+                "нет аудиоустройства",
+            ),
             (
                 BuildError::DeviceNotFound("BlackHole".into()),
                 "no output device matches \"BlackHole\"",
-                vec!["BlackHole"],
+                "ни одно устройство вывода не подходит под \"BlackHole\"",
             ),
             (
                 BuildError::FeedbackExcluded("Sound-Babound Mic".into()),
                 "default input \"Sound-Babound Mic\" is the virtual mic device; capture refused",
-                vec!["Sound-Babound Mic"],
+                "вход по умолчанию «Sound-Babound Mic» — виртуальный микрофон; захват отклонён",
+            ),
+            (
+                BuildError::FeedbackExcluded(DeviceName::Unknown),
+                "default input \"<unknown device>\" is the virtual mic device; capture refused",
+                "вход по умолчанию «<неизвестное устройство>» — виртуальный микрофон; захват отклонён",
             ),
             (
                 BuildError::UnsupportedFormat("i64".into()),
                 "unsupported sample format: i64",
-                vec!["i64"],
+                "неподдерживаемый формат сэмплов: i64",
             ),
             (
                 BuildError::Backend(BackendDetail::Message("device busy".into())),
                 "audio backend error: device busy",
-                vec!["device busy"],
+                "ошибка аудиосистемы: device busy",
+            ),
+            (
+                BuildError::Backend(BackendDetail::NoHost),
+                "audio backend error: no audio host could be opened",
+                "ошибка аудиосистемы: не удалось открыть ни одну аудиосистему",
             ),
         ];
-        for (error, en, values) in errors {
+        for (error, en, ru) in errors {
             assert_eq!(error.to_string(), en);
             let text = build_error_text(&error);
             assert_eq!(text.render(Lang::En), en);
-            let ru = text.render(Lang::Ru);
-            assert!(!ru.is_empty() && ru != en, "{error:?}: {ru}");
-            for value in values {
-                assert!(ru.contains(value), "{error:?}: {ru} lacks {value}");
-            }
+            assert_eq!(text.render(Lang::Ru), ru, "{error:?}");
         }
     }
 }

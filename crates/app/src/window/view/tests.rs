@@ -6003,12 +6003,19 @@ const CATALOGUED_FILES: &[&str] = &[
     "window/model.rs",
     "window/device_block.rs",
     "window/report.rs",
+    "window/audition.rs",
     "tray.rs",
+    "mic_report.rs",
+    "actions.rs",
+    "presence.rs",
+    "controller.rs",
 ];
 
 /// The worded literals those files may keep, per file: egui ids and style
-/// names, a thread name, the picker's file extensions and a URL. None of
-/// them is shown as a sentence in the window.
+/// names, thread names, menu ids, the picker's file extensions, a URL, the
+/// `play` CLI arguments, the markers read from a child's stderr, `anyhow`
+/// contexts that only reach the log and a debug comparison. None of them is
+/// shown as a sentence in the window or the tray.
 const WORDED_LITERALS_ALLOWED: &[(&str, &str)] = &[
     // egui ids.
     ("window/view/mod.rs", "header"),
@@ -6035,6 +6042,33 @@ const WORDED_LITERALS_ALLOWED: &[(&str, &str)] = &[
     ("window/model.rs", "ogg"),
     ("window/model.rs", "mp3"),
     ("window/device_block.rs", "https://www.vb-cable.com"),
+    // The audition's `play` command line and waiter thread.
+    ("window/audition.rs", "play"),
+    ("window/audition.rs", "--output-only"),
+    ("window/audition.rs", "--master-gain"),
+    ("window/audition.rs", "--gain"),
+    ("window/audition.rs", "audition-waiter"),
+    // What the audition looks for in the child's stderr: its `Error:` line
+    // and the panic's backtrace hint, which it skips.
+    ("window/audition.rs", "Error:"),
+    ("window/audition.rs", "note: run with `RUST_BACKTRACE"),
+    // The probe and presence threads.
+    ("mic_report.rs", "mic-report-probe"),
+    ("presence.rs", "presence"),
+    // The tray's menu ids.
+    ("actions.rs", "stop-all"),
+    ("actions.rs", "toggle-mic"),
+    ("actions.rs", "reload"),
+    ("actions.rs", "open-config"),
+    ("actions.rs", "quit"),
+    ("actions.rs", "open"),
+    ("actions.rs", "sound-{id}"),
+    // `anyhow` contexts that only reach the log.
+    ("actions.rs", "failed to start the mic path"),
+    ("actions.rs", "built-in default config is invalid"),
+    // `same_config`'s debug-text comparison.
+    ("controller.rs", "{a:?}"),
+    ("controller.rs", "{b:?}"),
 ];
 
 #[test]
