@@ -935,4 +935,110 @@ mod tests {
             "the extracted file \"a.sys\" differs from the driver pack"
         );
     }
+
+    /// Every refused name and every pack error: the English is today's
+    /// text, and the Russian is its own and keeps every value.
+    #[test]
+    fn every_name_problem_and_pack_error_renders_in_both_languages() {
+        let problems = [
+            (NameProblem::NotUtf8, "it is not UTF-8"),
+            (NameProblem::Empty, "it is empty"),
+            (NameProblem::Absolute, "it is an absolute path"),
+            (NameProblem::DrivePrefix, "it starts with a drive"),
+            (NameProblem::ParentDir, "it has a `..` component"),
+            (NameProblem::CurrentDir, "it has a `.` component"),
+            (NameProblem::EmptyComponent, "it has an empty component"),
+            (
+                NameProblem::Colon,
+                "it has a `:` (an alternate data stream)",
+            ),
+            (
+                NameProblem::TrailingDotOrSpace,
+                "a component ends with a dot or a space",
+            ),
+            (NameProblem::ForbiddenChar('*'), "it has the character '*'"),
+            (NameProblem::ReservedName, "it uses a reserved device name"),
+        ];
+        for (problem, en) in problems {
+            assert_eq!(problem.to_string(), en);
+            assert_eq!(problem.text().render(Lang::En), en);
+            let ru = problem.text().render(Lang::Ru);
+            assert!(!ru.is_empty() && ru != en, "{problem:?}: {ru}");
+        }
+        assert!(
+            NameProblem::ForbiddenChar('*')
+                .text()
+                .render(Lang::Ru)
+                .contains('*')
+        );
+
+        let errors = [
+            (
+                PackError::NotAnArchive("bad magic".into()),
+                "the driver pack is not a readable zip: bad magic",
+                vec!["bad magic"],
+            ),
+            (
+                PackError::TooManyEntries {
+                    count: 7001,
+                    max: 128,
+                },
+                "the driver pack has 7001 entries, more than the 128 allowed",
+                vec!["7001", "128"],
+            ),
+            (
+                PackError::TooLarge { max: 16777216 },
+                "the driver pack expands to more than the 16777216 bytes allowed",
+                vec!["16777216"],
+            ),
+            (
+                PackError::UnsafeName {
+                    name: "a:b".into(),
+                    problem: NameProblem::Colon,
+                },
+                "the driver pack entry \"a:b\" is refused: it has a `:` (an alternate data stream)",
+                vec!["a:b"],
+            ),
+            (
+                PackError::Link("l".into()),
+                "the driver pack entry \"l\" is a link",
+                vec!["\"l\""],
+            ),
+            (
+                PackError::Collision {
+                    name: "A.SYS".into(),
+                    other: "a.sys".into(),
+                },
+                "the driver pack entries \"a.sys\" and \"A.SYS\" collide when case is ignored",
+                vec!["a.sys", "A.SYS"],
+            ),
+            (
+                PackError::Unreadable {
+                    name: "x.inf".into(),
+                    error: "crc mismatch".into(),
+                },
+                "the driver pack entry \"x.inf\" cannot be read: crc mismatch",
+                vec!["x.inf", "crc mismatch"],
+            ),
+            (
+                PackError::Modified("a.sys".into()),
+                "the extracted file \"a.sys\" differs from the driver pack",
+                vec!["a.sys"],
+            ),
+            (
+                PackError::MissingSetup("setup.exe".into()),
+                "the driver pack has no setup program \"setup.exe\"",
+                vec!["setup.exe"],
+            ),
+        ];
+        for (error, en, values) in errors {
+            assert_eq!(error.to_string(), en);
+            assert_eq!(error.text().render(Lang::En), en);
+            let ru = error.text().render(Lang::Ru);
+            assert!(!ru.is_empty() && ru != en, "{error:?}: {ru}");
+            for value in values {
+                assert!(ru.contains(value), "{error:?}: {ru} lacks {value}");
+            }
+        }
+    }
 }

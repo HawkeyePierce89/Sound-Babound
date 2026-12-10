@@ -578,4 +578,44 @@ mod tests {
             }
         }
     }
+
+    /// Every stream build failure: the English is the error's `Display`
+    /// (today's text), and the Russian is its own and keeps the pattern,
+    /// the device name, the format and the backend's message as they are.
+    #[test]
+    fn every_build_error_renders_in_both_languages() {
+        let errors = [
+            (BuildError::NoDevice, "no audio device", vec![]),
+            (
+                BuildError::DeviceNotFound("BlackHole".into()),
+                "no output device matches \"BlackHole\"",
+                vec!["BlackHole"],
+            ),
+            (
+                BuildError::FeedbackExcluded("Sound-Babound Mic".into()),
+                "default input \"Sound-Babound Mic\" is the virtual mic device; capture refused",
+                vec!["Sound-Babound Mic"],
+            ),
+            (
+                BuildError::UnsupportedFormat("i64".into()),
+                "unsupported sample format: i64",
+                vec!["i64"],
+            ),
+            (
+                BuildError::Backend(BackendDetail::Message("device busy".into())),
+                "audio backend error: device busy",
+                vec!["device busy"],
+            ),
+        ];
+        for (error, en, values) in errors {
+            assert_eq!(error.to_string(), en);
+            let text = build_error_text(&error);
+            assert_eq!(text.render(Lang::En), en);
+            let ru = text.render(Lang::Ru);
+            assert!(!ru.is_empty() && ru != en, "{error:?}: {ru}");
+            for value in values {
+                assert!(ru.contains(value), "{error:?}: {ru} lacks {value}");
+            }
+        }
+    }
 }

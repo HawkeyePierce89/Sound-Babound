@@ -442,17 +442,17 @@ Five things carry the design:
 
 ### Task 11: Verify acceptance criteria
 
-- [ ] Walk the acceptance list and name each criterion's test:
-  - the pure decision and the Linux algorithm;
-  - the catalogue walk and the checker's dropped and swapped cases;
-  - the layout matrix and the catalogue-fed font test;
-  - the tray, the indicator, the block, the problem descriptions, the composed errors and the window report in both languages;
-  - the byte-exact English report fixtures and the unchanged default template (its existing byte test);
-  - the log captures per language;
-  - the prompt tests;
-  - the bundle gate in both modes, with the archive checks on a universal bundle.
-- [ ] Run the full test suite: `cargo test --workspace`.
-- [ ] Run the linters and checks:
+- [x] Walk the acceptance list and name each criterion's test:
+  - the pure decision and the Linux algorithm; (`lang::tests::{russian_tags_give_russian, every_other_tag_gives_english, the_first_preference_decides, english_is_the_default}`, `platform::tests::{the_posix_language_comes_from_the_locale_or_language, the_first_multi_string_entry_is_the_preferred_language}`)
+  - the catalogue walk and the checker's dropped and swapped cases; (`text::tests::{every_entry_has_both_renderings_with_every_value_in_order, the_checker_rejects_a_dropped_value, the_checker_rejects_two_swapped_values, the_checker_rejects_an_empty_or_untranslated_rendering}`)
+  - the layout matrix and the catalogue-fed font test; (`view::tests::the_layout_matrix_holds_in_{english,russian}_at_the_{default,minimum}_size`, `the_shipped_fonts_cover_every_fixed_ui_string`, `text::tests::the_shipped_fonts_cover_cyrillic`, `the_built_in_labels_fit_the_default_size`)
+  - the tray, the indicator, the block, the problem descriptions, the composed errors and the window report in both languages; (`tray::tests::{the_rows_read_in_russian, every_indicator_text_reads_in_russian}`, `device_block::tests::{every_install_state_and_note_reads_in_russian, the_russian_blocks_and_note, the_russian_not_confirmed_texts_never_claim_a_working_driver, the_russian_unknown_lines_say_the_copy_is_unknown}`, `model::tests` `describe(…, Lang::Ru)` cases, `config::tests::{a_load_error_renders_in_both_languages, every_update_step_renders_in_both_languages}`, `config_edit::tests::every_edit_error_renders_in_both_languages`, `controller::tests::every_refusal_renders_in_both_languages`, `install::fail::tests::every_reason_renders_in_both_languages`, the new `archive::tests::every_name_problem_and_pack_error_renders_in_both_languages` and `text::tests::every_build_error_renders_in_both_languages`, `report::tests::the_report_is_rendered_in_the_view_language`, the `mic_report` Russian cases)
+  - the byte-exact English report fixtures and the unchanged default template (its existing byte test); (`mic_report::tests` `assert_fixture` over the 18 files in `testdata/report/` through `cli::mic_check_report`; `paths::tests::ensure_default_config_creates_once_and_never_overwrites` and `config::tests::default_template_lists_the_builtin_set_with_rimshot_on_a_hotkey`; `DEFAULT_CONFIG` is byte-identical to the merge base)
+  - the log captures per language; (`tray::tests::the_status_log_keeps_english_in_every_language`, `app::tests::{failed_edits_and_reloads_log_the_same_english_in_both_languages, a_failed_install_step_logs_english_and_shows_the_window_s_language}`, `actions::tests::playing_an_unplayable_sound_logs_its_reason_as_today`)
+  - the prompt tests; (`macos_driver::tests::{the_wrapper_text_is_ascii, the_privileged_handler_elevates_the_system_profile_with_the_prompt, the_privileged_script_compiles, the_russian_prompt_arrives_through_osascript_unchanged}`)
+  - the bundle gate in both modes, with the archive checks on a universal bundle. (build mode: 7 passed, universal, archive checks run; existing-bundle mode on `target/release/Sound-Babound.app`: 7 passed)
+- [x] Run the full test suite: `cargo test --workspace`.
+- [x] Run the linters and checks:
   - `cargo fmt --all -- --check`;
   - `cargo clippy --workspace --all-targets`;
   - `cargo check --workspace --target x86_64-pc-windows-msvc`;
@@ -461,7 +461,7 @@ Five things carry the design:
   - the driver's loom and no-panic checks;
   - `bash -n` on the scripts;
   - `SOUND_BABOUND_BUNDLE_CHECK=1 cargo test -p sound-babound --test bundle_macos`.
-- [ ] Confirm 80 %+ coverage of the new pure code (`lang.rs`, `text/`, the new typed errors and their renderings).
+- [x] Confirm 80 %+ coverage of the new pure code (`lang.rs`, `text/`, the new typed errors and their renderings). (measured with `-C instrument-coverage` and Xcode's `llvm-cov` over the app's unit tests: `lang.rs` 100 %, `install/fail.rs` 100 %, `text/mod.rs` 97 % of regions, every entry of `text/entries.rs` rendered in both languages by the sample walk; the changed non-test lines of the branch 91 % in all; the uncovered pack, name and build error mappings got the two new tests above)
 
 ### Task 12: Update documentation
 
