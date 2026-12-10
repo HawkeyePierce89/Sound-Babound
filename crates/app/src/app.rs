@@ -58,6 +58,7 @@ use crate::presence::{
     MicToggle, Presence, PresenceRequest, PresenceResult, PresenceTracker, PresenceWorker,
     mic_toggle, refuse_edit,
 };
+use crate::text::Text;
 use crate::tray::{MicStatusLine, TrayHost, TrayModel, tray_mic_status};
 use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
 use crate::window::audition::{Auditions, ExitReport, ProcessAudition};
@@ -66,7 +67,7 @@ use crate::window::layout::{DEFAULT_SIZE, MIN_SIZE};
 use crate::window::model::Snapshot;
 use crate::window::painter::WindowPainter;
 use crate::window::view::{
-    self, PickerResult, TITLE, ViewPlatform, WindowHost, WindowView, setup_context,
+    self, PickerResult, ViewPlatform, WindowHost, WindowView, setup_context,
 };
 use crate::{icon, install, paths, platform};
 
@@ -512,9 +513,9 @@ fn request_attention_if_unfocused(window: &Window) {
 
 /// The window's attributes: the title, the default and minimum sizes and
 /// the icon, plus the activation token on Linux.
-fn window_attributes(token: Option<&str>) -> WindowAttributes {
+fn window_attributes(token: Option<&str>, lang: Lang) -> WindowAttributes {
     let mut attributes = Window::default_attributes()
-        .with_title(TITLE)
+        .with_title(Text::WindowTitle.render(lang))
         .with_inner_size(LogicalSize::new(DEFAULT_SIZE.width, DEFAULT_SIZE.height))
         .with_min_inner_size(LogicalSize::new(MIN_SIZE.width, MIN_SIZE.height));
     match icon::window_icon() {
@@ -1044,7 +1045,7 @@ impl WindowHost for Host<'_> {
     /// Creates the picker's future here, on the loop thread, with the window
     /// as parent, and blocks on it on a helper thread.
     fn open_picker(&mut self, tag: u64) {
-        let mut dialog = view::audio_file_dialog();
+        let mut dialog = view::audio_file_dialog(self.shell.lang);
         if let Some(window) = self.window {
             dialog = dialog.set_parent(window);
         }
@@ -1213,7 +1214,11 @@ impl App {
     /// Creates the window, shown after its first frame. A failure is
     /// logged; the app keeps running from the tray.
     fn create_window(&mut self, event_loop: &ActiveEventLoop, token: Option<&str>) {
-        match WindowPainter::create(event_loop, window_attributes(token), &self.ctx) {
+        match WindowPainter::create(
+            event_loop,
+            window_attributes(token, self.shell.lang),
+            &self.ctx,
+        ) {
             Ok(painter) => {
                 painter.window().request_redraw();
                 self.shell

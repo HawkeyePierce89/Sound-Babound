@@ -1519,4 +1519,167 @@ catalogue! {
         en: format!("cannot be read: {detail}"),
         ru: format!("не читается: {detail}"),
     }
+
+    // The main window.
+
+    /// The window's title, also its heading.
+    WindowTitle => Proportional { en: "Sound-Babound", ru: "Sound-Babound" }
+    /// The notice shown where global hotkeys cannot work.
+    WaylandNotice => Proportional {
+        en: "Global hotkeys are not available in this Wayland session. \
+             Play sounds from the tray menu or with the Play buttons.",
+        ru: "Глобальные горячие клавиши недоступны в этом сеансе Wayland. \
+             Запускайте звуки из меню в трее или кнопками воспроизведения.",
+    }
+    /// The header's "Mic to call" box, also the volume panel's caption.
+    MicBox => Proportional { en: "Mic to call", ru: "Микрофон в звонок" }
+    /// The "Mic to call" box's tooltip.
+    MicBoxTooltip => Proportional {
+        en: "Sends the sounds, and your microphone, into the call",
+        ru: "Передаёт в звонок звуки и ваш микрофон",
+    }
+    /// The settings page's heading, also the header's switch to it.
+    Settings => Proportional { en: "Settings", ru: "Настройки" }
+    /// The settings switch's tooltip.
+    SettingsTooltip => Proportional {
+        en: "Shows the settings; click again for the sound list",
+        ru: "Показывает настройки; щёлкните ещё раз, чтобы вернуться к списку звуков",
+    }
+    /// The report panel before its first result.
+    ReportChecking => Proportional { en: "Checking…", ru: "Проверка…" }
+
+    // The volume panel.
+
+    /// The "Sounds" row.
+    VolumeSounds => Proportional { en: "Sounds", ru: "Звуки" }
+    /// The "Sounds" row's tooltip.
+    VolumeSoundsTooltip => Proportional {
+        en: "The volume of every sound, on this computer and in the call, \
+             the Play buttons included; your microphone does not change.",
+        ru: "Громкость всех звуков на этом компьютере и в звонке, \
+             включая кнопки воспроизведения; ваш микрофон не меняется.",
+    }
+    /// The "Sounds in call" row.
+    VolumeCallSounds => Proportional { en: "Sounds in call", ru: "Звуки в звонке" }
+    /// The "Sounds in call" row's tooltip.
+    VolumeCallSoundsTooltip => Proportional {
+        en: "How loud the sounds are in the call, on top of Sounds; \
+             what you hear on this computer does not change.",
+        ru: "Громкость звуков в звонке, поверх общей громкости звуков; \
+             то, что вы слышите на этом компьютере, не меняется.",
+    }
+    /// The "My mic in call" row.
+    VolumeCallMic => Proportional { en: "My mic in call", ru: "Мой микрофон в звонке" }
+    /// The "My mic in call" row's tooltip.
+    VolumeCallMicTooltip => Proportional {
+        en: "How loud your microphone is in the call; \
+             the sounds and what you hear on this computer do not change.",
+        ru: "Громкость вашего микрофона в звонке; \
+             звуки и то, что вы слышите на этом компьютере, не меняются.",
+    }
+    /// After the "Mic to call" caption while the mic is off.
+    MicOffSuffix => Proportional { en: "off", ru: "выкл." }
+
+    // The notices.
+
+    /// The broken-config banner's text.
+    ConfigBroken => Proportional {
+        en: "The config file could not be loaded. Nothing can be changed until it loads.",
+        ru: "Не удалось загрузить файл конфигурации. Пока он не загрузится, \
+             ничего изменить нельзя.",
+    }
+    /// The banner's Reload button.
+    ConfigReload => Proportional { en: "Reload", ru: "Перезагрузить" }
+    /// The note's Dismiss button, also the message bar's dismiss cross.
+    Dismiss => Proportional { en: "Dismiss", ru: "Закрыть" }
+    /// The broken-config banner, as accessibility reads it (never drawn).
+    BannerName => NotPainted { en: "Config error", ru: "Ошибка конфигурации" }
+    /// The missing-device block, as accessibility reads it (never drawn).
+    BlockName => NotPainted { en: "Virtual audio cable", ru: "Виртуальный аудиокабель" }
+    /// The post-install note, as accessibility reads it (never drawn).
+    NoteName => NotPainted { en: "Installed", ru: "Установлено" }
+
+    // The sound list.
+
+    /// The list toolbar's caption (shown upper-cased, with the row count).
+    ListCaption => Caption { en: "Sounds", ru: "Звуки" }
+    /// The "Add sound…" button.
+    AddSound => Proportional { en: "Add sound…", ru: "Добавить звук…" }
+    /// The "Add sound…" button's tooltip.
+    AddSoundTooltip => Proportional {
+        en: "Adds an audio file (WAV, FLAC, OGG or MP3) as a new sound",
+        ru: "Добавляет аудиофайл (WAV, FLAC, OGG или MP3) как новый звук",
+    }
+    /// A row's Play button.
+    Play => Proportional { en: "Play", ru: "Играть" }
+    /// A row's Play button while it plays.
+    Stop => Proportional { en: "Stop", ru: "Стоп" }
+    /// The Play button's tooltip.
+    PlayTooltip => Proportional {
+        en: "Plays the sound on this computer's default output only, \
+             never into the call, at the Sounds volume.",
+        ru: "Воспроизводит звук только на выходе этого компьютера по умолчанию, \
+             никогда в звонок, с громкостью «Звуки».",
+    }
+    /// A row's remove button, as accessibility reads it (only a cross is
+    /// drawn).
+    Remove => NotPainted { en: "Remove", ru: "Удалить" }
+    /// The remove button's tooltip.
+    RemoveTooltip => Proportional {
+        en: "Removes this sound from the list",
+        ru: "Удаляет этот звук из списка",
+    }
+    /// A hotkey the OS refused: saved, but not registered.
+    HotkeyRefused => Proportional {
+        en: "Saved, but not available: another app may already use this hotkey.",
+        ru: "Сохранено, но недоступно: возможно, эту горячую клавишу \
+             уже использует другое приложение.",
+    }
+
+    // The hotkey field.
+
+    /// The hotkey field's tooltip.
+    HotkeyTooltip => Proportional {
+        en: "Click, then press the hotkey. Escape clears it; \
+             clicking the field again or elsewhere cancels.",
+        ru: "Щёлкните, затем нажмите горячую клавишу. Escape её очищает; \
+             повторный щелчок по полю или в другом месте отменяет ввод.",
+    }
+    /// A hotkey field until its capture is armed.
+    HotkeyWaiting => Proportional { en: "Waiting…", ru: "Ожидание…" }
+    /// A hotkey field while its capture is armed.
+    HotkeyPressAKey => Proportional { en: "Press a key…", ru: "Нажмите клавишу…" }
+    /// A hotkey field without a binding.
+    HotkeyNone => Proportional { en: "None", ru: "Нет" }
+
+    // The settings page.
+
+    /// The "Minimize to tray" box.
+    MinimizeToTray => Proportional { en: "Minimize to tray", ru: "Сворачивать в трей" }
+    /// The "Minimize to tray" box's tooltip, also its muted line.
+    MinimizeTooltip => Proportional {
+        en: "On: closing the window keeps the app running in the tray. \
+             Off: closing the window quits.",
+        ru: "Вкл.: после закрытия окна приложение продолжает работать в трее. \
+             Выкл.: закрытие окна завершает приложение.",
+    }
+    /// The label of the Stop all hotkey field.
+    StopAllHotkey => Proportional {
+        en: "Stop all hotkey",
+        ru: "Горячая клавиша «Остановить все»",
+    }
+    /// The muted line under the Stop all hotkey's label.
+    StopAllHelp => Proportional {
+        en: "Stops every sound that is playing. \
+             Click the field, then press the hotkey; Escape clears it.",
+        ru: "Останавливает все звучащие звуки. \
+             Щёлкните поле, затем нажмите горячую клавишу; Escape её очищает.",
+    }
+
+    // The file picker, the OS's own dialog.
+
+    /// The picker's title.
+    PickerTitle => NotPainted { en: "Add sound", ru: "Добавить звук" }
+    /// The picker's filter name.
+    PickerFilter => NotPainted { en: "Audio", ru: "Аудио" }
 }

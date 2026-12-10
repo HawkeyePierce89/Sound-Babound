@@ -349,9 +349,8 @@ pub fn button(kind: ButtonKind, icon: Option<Icon>, text: &str) -> PaintedButton
 }
 
 /// A row's Play button: Play with a triangle, or Stop with a square while
-/// its row plays.
-pub fn play_button(playing: bool) -> PaintedButton<'static> {
-    let text = if playing { super::STOP } else { super::PLAY };
+/// its row plays; `text` is the button's word for that state.
+pub fn play_button(playing: bool, text: &str) -> PaintedButton<'_> {
     button(ButtonKind::Play { playing }, None, text)
 }
 
@@ -1428,8 +1427,8 @@ mod tests {
             let (records, _) = run(&ctx, Vec::new(), |ui| {
                 ui.add(button(ButtonKind::Primary, None, "Install"));
                 ui.add(button(ButtonKind::Secondary, Some(Icon::Plus), "Add"));
-                ui.add(play_button(false));
-                ui.add(play_button(true));
+                ui.add(play_button(false, "Play"));
+                ui.add(play_button(true, "Stop"));
                 ui.add(cross_button("Remove"));
                 let mut on = true;
                 ui.add(checkbox(&mut on, "Box"));
@@ -1457,11 +1456,11 @@ mod tests {
                         &Look::Button(ButtonLook::of(ButtonKind::Secondary, idle))
                     ),
                     (
-                        super::super::PLAY,
+                        "Play",
                         &Look::Button(ButtonLook::of(ButtonKind::Play { playing: false }, idle))
                     ),
                     (
-                        super::super::STOP,
+                        "Stop",
                         &Look::Button(ButtonLook::of(ButtonKind::Play { playing: true }, idle))
                     ),
                     (
@@ -2021,7 +2020,7 @@ mod tests {
                     None,
                     "Settings",
                 ),
-                play_button(false).min_width(56.0),
+                play_button(false, "Play").min_width(56.0),
                 cross_button("Remove"),
                 cross_button("Remove").min_width(24.0),
             ]

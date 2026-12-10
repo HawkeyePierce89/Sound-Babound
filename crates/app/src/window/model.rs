@@ -49,10 +49,6 @@ use crate::text::Text;
 /// decodes.
 pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "ogg", "mp3"];
 
-/// The text beside a hotkey that is saved but that the OS refused to
-/// register.
-pub const REFUSED_TEXT: &str = "Saved, but not available: another app may already use this hotkey.";
-
 /// The right end of a volume slider, as a gain (200%). A committed gain
 /// above it (the file may set up to [`MAX_GAIN`]) shows at the right end
 /// with its own percentage.

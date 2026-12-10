@@ -291,7 +291,6 @@ pub enum Paint {
     /// In the proportional family, as written.
     Proportional,
     /// In the proportional family, upper-cased (the captions).
-    #[allow(dead_code)]
     Caption,
     /// In the monospace family.
     Monospace,
@@ -314,7 +313,7 @@ pub struct Sample {
 /// The entries whose Russian rendering may equal the English one: product
 /// names, symbols and numbers.
 #[cfg(test)]
-pub const SAME_IN_BOTH: &[&str] = &["BlockVbCableLink"];
+pub const SAME_IN_BOTH: &[&str] = &["BlockVbCableLink", "WindowTitle"];
 
 /// Checks one entry's pair of renderings, given each field's rendering in
 /// each language (`values_en`, `values_ru`). It fails on an empty Russian

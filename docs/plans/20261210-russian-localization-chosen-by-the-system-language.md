@@ -360,7 +360,7 @@ Five things carry the design:
 
 - Modify: `crates/app/src/window/view/{mod,widgets,tests}.rs`, `crates/app/src/window/model.rs` (`REFUSED_TEXT`), `crates/app/src/window/report.rs`, `crates/app/src/text/*`
 
-- [ ] Every remaining text in the view comes from the catalogue, rendered with `ViewPlatform.lang`:
+- [x] Every remaining text in the view comes from the catalogue, rendered with `ViewPlatform.lang`:
   - `WAYLAND_NOTICE`;
   - the volume labels and tooltips;
   - `HOTKEY_TOOLTIP`, `PLAY_TOOLTIP`, `MIC_BOX_LABEL`/`TOOLTIP`, `SETTINGS`/`TOOLTIP`;
@@ -374,13 +374,13 @@ Five things carry the design:
 
   `TITLE` ("Sound-Babound") is on `SAME_IN_BOTH`. The toolbar count stays a bare number.
 
-- [ ] `audio_file_dialog(lang)` sets the localized title and filter name.
-- [ ] Add a text-level test, like the colour-literal scan. It refuses string literals containing a letter in the non-test code of `window/view/`, `window/model.rs`, `window/device_block.rs`, `window/report.rs` and `tray.rs`, except a short explicit allowlist (egui style names, menu ids, the measuring `PLACEHOLDER`).
-- [ ] Tests:
+- [x] `audio_file_dialog(lang)` sets the localized title and filter name.
+- [x] Add a text-level test, like the colour-literal scan. It refuses string literals containing a letter in the non-test code of `window/view/`, `window/model.rs`, `window/device_block.rs`, `window/report.rs` and `tray.rs`, except a short explicit allowlist (egui style names, menu ids, the measuring `PLACEHOLDER`).
+- [x] Tests:
   - headless frames in both languages assert the header, the volume panel, the toolbar, Play/Stop, the hotkey field's states, the settings page, the banner and the message bar texts, and the accessibility labels of the notice cards, the remove cross and the message bar's dismiss;
   - the picker's title and filter in both languages;
   - the scan test.
-- [ ] Run the gates; they must pass before Task 8.
+- [x] Run the gates; they must pass before Task 8.
 
 ### Task 8: Language-dependent widths, the layout matrix and font coverage from the catalogue
 

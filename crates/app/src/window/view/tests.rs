@@ -1285,7 +1285,8 @@ fn the_volume_texts_fit_their_cells() {
     let font = ctx.global_style().text_styles[&TextStyle::Body].clone();
     let width = measure(&ctx, &font);
     for control in CONTROLS {
-        let (label, _) = volume_texts(control);
+        // The English labels; the Russian widths are the layout's.
+        let label = en(volume_texts(control).0);
         assert!(
             width(label) <= VOLUME_LABEL_WIDTH,
             "{label} is {} wide",
@@ -1623,40 +1624,7 @@ fn every_hotkey_label() -> Vec<String> {
 /// rendered in. Add each new fixed text here.
 fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
     let proportional = [
-        TITLE,
-        MIC_BOX_LABEL,
-        MIC_BOX_TOOLTIP,
-        SETTINGS_TOOLTIP,
-        SETTINGS,
-        CHECKING,
-        MIC_OFF_SUFFIX,
-        WAYLAND_NOTICE,
-        BROKEN_TEXT,
-        RELOAD,
-        DISMISS,
-        ADD_SOUND,
-        ADD_SOUND_TOOLTIP,
-        PLAY,
-        STOP,
-        PLAY_TOOLTIP,
-        REMOVE,
-        REMOVE_TOOLTIP,
-        REFUSED_TEXT,
-        MINIMIZE_LABEL,
-        MINIMIZE_TOOLTIP,
-        STOP_ALL_LABEL,
-        STOP_ALL_HELP,
-        SOUNDS_LABEL,
-        SOUNDS_TOOLTIP,
-        CALL_SOUNDS_LABEL,
-        CALL_SOUNDS_TOOLTIP,
-        CALL_MIC_LABEL,
-        CALL_MIC_TOOLTIP,
         "350%",
-        HOTKEY_TOOLTIP,
-        WAITING,
-        PRESS_A_KEY,
-        NO_HOTKEY,
         en(Text::BlockInstallVbCable),
         en(Text::BlockDownloadVbCable),
         en(Text::NoteVbCableInstalled),
@@ -1684,14 +1652,15 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         .map(|text| (text.to_string(), FontFamily::Proportional))
         .collect();
     // Captions are drawn upper-cased; the list's count is digits.
-    for text in [
-        LIST_CAPTION.to_uppercase(),
-        SETTINGS.to_uppercase(),
-        MIC_BOX_LABEL.to_uppercase(),
-        "0123456789".to_owned(),
-    ] {
-        strings.push((text, FontFamily::Proportional));
+    for lang in Lang::ALL {
+        for caption in [Text::ListCaption, Text::Settings, Text::MicBox] {
+            strings.push((
+                caption.render(lang).to_uppercase(),
+                FontFamily::Proportional,
+            ));
+        }
     }
+    strings.push(("0123456789".to_owned(), FontFamily::Proportional));
     // The monospace texts: the volume readouts, the mic report (with this
     // platform's missing-device hint), the banner's error and paths, whole
     // and elided.
@@ -2886,10 +2855,10 @@ fn space_on_a_focused_painted_button_produces_its_intent() {
         frame(&ctx, &mut view, &mut host, Vec::new());
         let space = || vec![key(egui::Key::Space, egui::Modifiers::NONE)];
 
-        let play = painted(PLAY);
+        let play = painted(en(Text::Play));
         ctx.memory_mut(|memory| memory.request_focus(play.id));
         frame(&ctx, &mut view, &mut host, Vec::new());
-        match painted(PLAY).look {
+        match painted(en(Text::Play)).look {
             widgets::Look::Button(look) => {
                 assert_eq!(look.focus, Some(crate::window::style::FOCUS_OUTLINE));
             }
@@ -2902,25 +2871,25 @@ fn space_on_a_focused_painted_button_produces_its_intent() {
         // The row now shows Stop, in the playing look.
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert!(matches!(
-            painted(STOP).look,
+            painted(en(Text::Stop)).look,
             widgets::Look::Button(look) if look.fill == Some(Token::Accent)
                 || look.fill == Some(Token::AccentHover)
         ));
 
-        let add = painted(ADD_SOUND);
+        let add = painted(en(Text::AddSound));
         ctx.memory_mut(|memory| memory.request_focus(add.id));
         frame(&ctx, &mut view, &mut host, Vec::new());
         frame(&ctx, &mut view, &mut host, space());
         assert_eq!(host.pickers.len(), 1, "{theme:?}");
 
-        let switch = painted(SETTINGS);
+        let switch = painted(en(Text::Settings));
         ctx.memory_mut(|memory| memory.request_focus(switch.id));
         frame(&ctx, &mut view, &mut host, Vec::new());
         frame(&ctx, &mut view, &mut host, space());
         assert_eq!(view.page, Page::Settings, "{theme:?}");
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert!(matches!(
-            painted(SETTINGS).look,
+            painted(en(Text::Settings)).look,
             widgets::Look::Button(look) if look.text == Token::AccentText
         ));
     }
@@ -2938,7 +2907,7 @@ fn painted_widgets_of_a_broken_config_take_no_click() {
     view.carry_out(Intent::Reload, &mut host);
     frame(&ctx, &mut view, &mut host, Vec::new());
     frame(&ctx, &mut view, &mut host, Vec::new());
-    let add = painted(ADD_SOUND);
+    let add = painted(en(Text::AddSound));
     assert!(!add.enabled);
     let fields: Vec<_> = widgets::records()
         .into_iter()
@@ -3104,7 +3073,7 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
                 .as_deref()
                 .is_some_and(|tip| tip.starts_with(&full) && tip.ends_with(&chip_hint()))
         );
-        let switch = painted(SETTINGS);
+        let switch = painted(en(Text::Settings));
         assert!(
             switch.rect.right() <= MIN_SIZE.width - MARGIN + 0.5,
             "{theme:?}: settings at {:?}",
@@ -3590,7 +3559,7 @@ fn the_volume_rows_are_dimmed_or_disabled_by_their_look() {
                 .expect("the caption");
             let mic_off = text == VOLUMES;
             assert_eq!(
-                caption.galley.text().ends_with(MIC_OFF_SUFFIX),
+                caption.galley.text().ends_with(en(Text::MicOffSuffix)),
                 mic_off,
                 "{theme:?}: {}",
                 caption.galley.text()
@@ -3614,7 +3583,7 @@ fn the_volume_rows_are_dimmed_or_disabled_by_their_look() {
                     (bounds.right() - cell.right()).abs() < 1.0,
                     "{control:?} right-aligned: {bounds:?} in {cell:?}"
                 );
-                let (label, _) = volume_texts(*control);
+                let label = en(volume_texts(*control).0);
                 let label = texts
                     .iter()
                     .find(|text| text.galley.text() == label)
@@ -3732,7 +3701,7 @@ fn the_toolbar_shows_the_count_and_add_sound_above_the_list() {
         assert_eq!(count, "13");
         let list = view.last_list_rect.expect("the list was drawn");
         assert!(toolbar.bottom() <= list.top(), "{toolbar:?} over {list:?}");
-        let add = painted(ADD_SOUND);
+        let add = painted(en(Text::AddSound));
         assert!(add.enabled);
         assert!(toolbar.contains_rect(add.rect), "{:?}", add.rect);
         // The button reaches the window margin; the rows stop at the
@@ -3755,7 +3724,7 @@ fn the_toolbar_shows_the_count_and_add_sound_above_the_list() {
         click_pos(&ctx, &mut view, &mut host, add.rect.center());
         assert_eq!(host.pickers.len(), 1, "{theme:?}");
         frame(&ctx, &mut view, &mut host, Vec::new());
-        let add = painted(ADD_SOUND);
+        let add = painted(en(Text::AddSound));
         assert!(!add.enabled);
         click_pos(&ctx, &mut view, &mut host, add.rect.center());
         assert_eq!(host.pickers.len(), 1);
@@ -3763,11 +3732,11 @@ fn the_toolbar_shows_the_count_and_add_sound_above_the_list() {
         // Nor while the config is broken.
         view.picked(PickerResult { tag: 0, path: None }, &mut host);
         frame(&ctx, &mut view, &mut host, Vec::new());
-        assert!(painted(ADD_SOUND).enabled);
+        assert!(painted(en(Text::AddSound)).enabled);
         host.next_reload = Some(Err("bad toml".to_owned()));
         view.carry_out(Intent::Reload, &mut host);
         frame(&ctx, &mut view, &mut host, Vec::new());
-        assert!(!painted(ADD_SOUND).enabled);
+        assert!(!painted(en(Text::AddSound)).enabled);
     }
 }
 
@@ -3835,7 +3804,7 @@ fn the_playing_row_shows_stop_on_an_accent_soft_background() {
             .into_iter()
             .find(|record| row.play.contains(record.rect.center()))
             .expect("Play was drawn");
-        assert_eq!(play.label, PLAY);
+        assert_eq!(play.label, en(Text::Play));
         let widgets::Look::Button(look) = play.look else {
             panic!("{:?}", play.look);
         };
@@ -3848,7 +3817,7 @@ fn the_playing_row_shows_stop_on_an_accent_soft_background() {
             let expected = (drawn.id == mine).then_some(Token::AccentSoft);
             assert_eq!(drawn.background, expected, "{:?}", drawn.id);
         }
-        let stop = painted(STOP);
+        let stop = painted(en(Text::Stop));
         let widgets::Look::Button(look) = stop.look else {
             panic!("{:?}", stop.look);
         };
@@ -3937,7 +3906,7 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
             (label.as_str(), HotkeyFieldLook::Problem)
         );
         let (text, look) = row_hotkey(&drawn_row(&view, free));
-        assert_eq!(text, NO_HOTKEY);
+        assert_eq!(text, en(Text::HotkeyNone));
         assert!(matches!(look, HotkeyFieldLook::Empty { faint: false }));
         // The clash's problem line is under its row, in danger.
         let under = drawn_row(&view, clash).under;
@@ -3950,7 +3919,10 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         view.carry_out(Intent::Capture(CaptureTarget::Sound(clash)), &mut host);
         frame(&ctx, &mut view, &mut host, Vec::new());
         let (text, look) = row_hotkey(&drawn_row(&view, clash));
-        assert_eq!((text.as_str(), look), (WAITING, HotkeyFieldLook::Requested));
+        assert_eq!(
+            (text.as_str(), look),
+            (en(Text::HotkeyWaiting), HotkeyFieldLook::Requested)
+        );
         let id = *host
             .suspended
             .last()
@@ -3958,7 +3930,10 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         assert!(view.capture_ack(id));
         frame(&ctx, &mut view, &mut host, Vec::new());
         let (text, look) = row_hotkey(&drawn_row(&view, clash));
-        assert_eq!((text.as_str(), look), (PRESS_A_KEY, HotkeyFieldLook::Armed));
+        assert_eq!(
+            (text.as_str(), look),
+            (en(Text::HotkeyPressAKey), HotkeyFieldLook::Armed)
+        );
         assert_eq!(
             row_hotkey(&drawn_row(&view, bound)).1,
             HotkeyFieldLook::Binding { faint: false }
@@ -3982,7 +3957,7 @@ fn the_hotkey_field_shows_its_five_states_in_a_row() {
         );
         assert_eq!(row.under.len(), 1);
         assert_eq!(row.under[0].0, Token::Warn);
-        assert_eq!(row.under[0].1, REFUSED_TEXT);
+        assert_eq!(row.under[0].1, en(Text::HotkeyRefused));
     }
 }
 
@@ -4040,8 +4015,16 @@ fn a_broken_config_draws_every_hotkey_field_faint() {
                 label.as_str(),
                 HotkeyFieldLook::Binding { faint: true },
             ),
-            (clash, NO_HOTKEY, HotkeyFieldLook::Empty { faint: true }),
-            (free, NO_HOTKEY, HotkeyFieldLook::Empty { faint: true }),
+            (
+                clash,
+                en(Text::HotkeyNone),
+                HotkeyFieldLook::Empty { faint: true },
+            ),
+            (
+                free,
+                en(Text::HotkeyNone),
+                HotkeyFieldLook::Empty { faint: true },
+            ),
         ];
         for (id, text, look) in expected {
             let record = field(id);
@@ -4240,7 +4223,7 @@ fn a_click_after_typing_a_name_saves_the_rename_first() {
     let mine = row_id(&view, "Mine");
     type_into_mine(&ctx, &mut view, &mut host, mine);
     host.next_edit = Some(Ok((renamed.clone(), ListChange::Metadata)));
-    let add = painted(ADD_SOUND).rect.center();
+    let add = painted(en(Text::AddSound)).rect.center();
     click_pos(&ctx, &mut view, &mut host, add);
     assert_eq!(host.edits, vec![rename(&original)]);
     assert_eq!(*host.log.borrow(), ["edit", "picker"]);
@@ -4390,7 +4373,7 @@ fn every_install_state_draws_its_card_tone_and_line_kinds() {
             frame(&ctx, &mut view, &mut host, Vec::new());
             let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
             let lines = device_block::install_lines(&install, Lang::En);
-            let (tone, rect) = card(BLOCK_LABEL);
+            let (tone, rect) = card(en(Text::BlockName));
             assert_eq!(tone, lines.tone(), "{state:?}");
             assert_eq!(Some(rect), view.last_block_rect);
             assert_card_painted(&shapes, theme, rect, tone);
@@ -4470,7 +4453,7 @@ fn the_banner_shows_its_monospace_error_and_its_elided_path() {
         frame(&ctx, &mut view, &mut host, Vec::new());
         let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
         let banner = view.last_banner.clone().expect("the banner was drawn");
-        let (tone, rect) = card(BANNER_LABEL);
+        let (tone, rect) = card(en(Text::BannerName));
         assert_eq!(tone, CardTone::Danger);
         assert_eq!(rect, banner.card);
         assert_card_painted(&shapes, theme, rect, tone);
@@ -4517,7 +4500,7 @@ fn the_banner_shows_its_monospace_error_and_its_elided_path() {
             banner.path_room
         );
 
-        let reload = painted(RELOAD);
+        let reload = painted(en(Text::ConfigReload));
         assert_eq!(reload.rect, banner.reload);
         assert!(matches!(
             reload.look,
@@ -4547,7 +4530,7 @@ fn the_note_is_a_success_card_with_dismiss_at_the_bottom_right() {
         let mut view = view(&host);
         frame(&ctx, &mut view, &mut host, Vec::new());
         let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
-        let (tone, rect) = card(NOTE_LABEL);
+        let (tone, rect) = card(en(Text::NoteName));
         assert_eq!(tone, CardTone::Success);
         assert_eq!(Some(rect), view.last_note_rect);
         assert_card_painted(&shapes, theme, rect, tone);
@@ -4565,7 +4548,7 @@ fn the_note_is_a_success_card_with_dismiss_at_the_bottom_right() {
             ]
         );
         let (_, dismiss) = view.last_note.clone().expect("the note was drawn");
-        let record = painted(DISMISS);
+        let record = painted(en(Text::Dismiss));
         assert_eq!(record.rect, dismiss);
         assert!(matches!(
             record.look,
@@ -4759,13 +4742,16 @@ fn the_settings_page_is_one_card_with_two_rows() {
         };
         let muted = theme::color(themed, Token::TextMuted);
         // The caption sits above the card.
-        assert_eq!(color_of(&SETTINGS.to_uppercase()), muted);
-        assert_eq!(color_of(MINIMIZE_TOOLTIP), muted);
-        assert_eq!(color_of(STOP_ALL_HELP), muted);
-        assert_eq!(color_of(STOP_ALL_LABEL), theme::color(themed, Token::Text));
+        assert_eq!(color_of(&en(Text::Settings).to_uppercase()), muted);
+        assert_eq!(color_of(en(Text::MinimizeTooltip)), muted);
+        assert_eq!(color_of(en(Text::StopAllHelp)), muted);
+        assert_eq!(
+            color_of(en(Text::StopAllHotkey)),
+            theme::color(themed, Token::Text)
+        );
 
         // The box, with its explanation under the label.
-        let minimize = painted(MINIMIZE_LABEL);
+        let minimize = painted(en(Text::MinimizeToTray));
         assert!(matches!(minimize.look, widgets::Look::Checkbox(_)));
         assert!(minimize.enabled);
         assert!(settings.card.contains_rect(minimize.rect));
@@ -4815,7 +4801,7 @@ fn the_settings_page_is_one_card_with_two_rows() {
 fn the_minimize_box_keeps_its_tooltip() {
     let (ctx, mut view, mut host) =
         settings_view(config::DEFAULT_CONFIG, egui::Theme::Light, DEFAULT_SIZE);
-    let minimize = painted(MINIMIZE_LABEL);
+    let minimize = painted(en(Text::MinimizeToTray));
     let hover = minimize.rect.center();
     // Hovered past the tooltip delay.
     let mut shapes = Vec::new();
@@ -4833,7 +4819,7 @@ fn the_minimize_box_keeps_its_tooltip() {
     assert_eq!(
         texts
             .iter()
-            .filter(|(text, _, _)| text == MINIMIZE_TOOLTIP)
+            .filter(|(text, _, _)| text == en(Text::MinimizeTooltip))
             .count(),
         2,
         "the muted line and the tooltip"
@@ -4845,7 +4831,7 @@ fn the_minimize_box_keeps_its_tooltip() {
 fn clicking_the_minimize_box_saves_it() {
     let (ctx, mut view, mut host) =
         settings_view(config::DEFAULT_CONFIG, egui::Theme::Dark, DEFAULT_SIZE);
-    let minimize = painted(MINIMIZE_LABEL);
+    let minimize = painted(en(Text::MinimizeToTray));
     click_pos(&ctx, &mut view, &mut host, minimize.rect.center());
     assert_eq!(host.edits, vec![ConfigEdit::SetMinimizeToTray(false)]);
 }
@@ -4867,7 +4853,7 @@ fn the_stop_all_field_shows_its_five_states() {
 
         let (_, view, _) = settings_view(NONE, theme, DEFAULT_SIZE);
         let (text, look) = stop_all_field(&view);
-        assert_eq!(text, NO_HOTKEY);
+        assert_eq!(text, en(Text::HotkeyNone));
         assert_eq!(look, HotkeyFieldLook::Empty { faint: false });
 
         let (ctx, mut view, mut host) = settings_view(INVALID, theme, DEFAULT_SIZE);
@@ -4883,14 +4869,17 @@ fn the_stop_all_field_shows_its_five_states() {
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert_eq!(
             stop_all_field(&view),
-            (WAITING.to_owned(), HotkeyFieldLook::Requested)
+            (
+                en(Text::HotkeyWaiting).to_owned(),
+                HotkeyFieldLook::Requested
+            )
         );
         let id = *host.suspended.last().expect("the capture suspended");
         assert!(view.capture_ack(id));
         frame(&ctx, &mut view, &mut host, Vec::new());
         assert_eq!(
             stop_all_field(&view),
-            (PRESS_A_KEY.to_owned(), HotkeyFieldLook::Armed)
+            (en(Text::HotkeyPressAKey).to_owned(), HotkeyFieldLook::Armed)
         );
     }
 }
@@ -4933,10 +4922,13 @@ fn a_refused_stop_all_shows_the_warn_note() {
         let settings = view.last_settings.clone().unwrap();
         assert_eq!(settings.under.len(), 1);
         let (tone, text, rect) = &settings.under[0];
-        assert_eq!((*tone, text.as_str()), (Token::Warn, REFUSED_TEXT));
+        assert_eq!(
+            (*tone, text.as_str()),
+            (Token::Warn, en(Text::HotkeyRefused))
+        );
         assert!(settings.card.contains_rect(*rect));
         assert_eq!(
-            painted(REFUSED_TEXT).look,
+            painted(en(Text::HotkeyRefused)).look,
             widgets::Look::DotLine(Token::Warn)
         );
     }
@@ -5672,4 +5664,524 @@ fn host_last_spawn(view: &WindowView<FakeSpawner>) -> u64 {
         .last()
         .expect("an audition was spawned")
         .0
+}
+
+/// The string literals of `source` outside comments and outside the
+/// arguments of `tracing` macros (the logs stay English), as written
+/// between their quotes (escapes kept). Handles raw strings, character
+/// literals and lifetimes.
+fn ui_string_literals(source: &str) -> Vec<String> {
+    let chars: Vec<char> = source.chars().collect();
+    let text_at = |at: usize, needle: &str| {
+        needle
+            .chars()
+            .enumerate()
+            .all(|(offset, c)| chars.get(at + offset) == Some(&c))
+    };
+    let mut found = Vec::new();
+    let mut log_pending = false;
+    let mut log_depth = 0usize;
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        let after_ident = at > 0 && (chars[at - 1].is_alphanumeric() || chars[at - 1] == '_');
+        if text_at(at, "//") {
+            while at < chars.len() && chars[at] != '\n' {
+                at += 1;
+            }
+        } else if text_at(at, "/*") {
+            at += 2;
+            while at < chars.len() && !text_at(at, "*/") {
+                at += 1;
+            }
+            at += 2;
+        } else if !after_ident && text_at(at, "tracing::") {
+            log_pending = true;
+            at += "tracing::".len();
+        } else if c == '(' {
+            if log_pending {
+                log_pending = false;
+                log_depth = 1;
+            } else if log_depth > 0 {
+                log_depth += 1;
+            }
+            at += 1;
+        } else if c == ')' {
+            log_depth = log_depth.saturating_sub(1);
+            at += 1;
+        } else if c == 'r' && !after_ident && matches!(chars.get(at + 1), Some('"' | '#')) {
+            let mut quote = at + 1;
+            while chars.get(quote) == Some(&'#') {
+                quote += 1;
+            }
+            let hashes = quote - at - 1;
+            if chars.get(quote) != Some(&'"') {
+                at += 1;
+                continue;
+            }
+            let close: String = std::iter::once('"')
+                .chain(std::iter::repeat_n('#', hashes))
+                .collect();
+            let mut end = quote + 1;
+            while end < chars.len() && !text_at(end, &close) {
+                end += 1;
+            }
+            if log_depth == 0 {
+                found.push(chars[quote + 1..end].iter().collect());
+            }
+            at = end + close.chars().count();
+        } else if c == '"' {
+            let mut end = at + 1;
+            while end < chars.len() && chars[end] != '"' {
+                end += if chars[end] == '\\' { 2 } else { 1 };
+            }
+            if log_depth == 0 {
+                found.push(chars[at + 1..end].iter().collect());
+            }
+            at = end + 1;
+        } else if c == '\'' {
+            if chars.get(at + 1) == Some(&'\\') {
+                at += 2;
+                while at < chars.len() && chars[at] != '\'' {
+                    at += 1;
+                }
+                at += 1;
+            } else if chars.get(at + 2) == Some(&'\'') {
+                at += 3;
+            } else {
+                // A lifetime.
+                at += 1;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// The literals of `source` that hold a letter: text a user could read.
+fn worded_literals(source: &str) -> Vec<String> {
+    ui_string_literals(source)
+        .into_iter()
+        .filter(|literal| literal.chars().any(char::is_alphabetic))
+        .collect()
+}
+
+/// The source of `path` (under `src/`) without its test module.
+fn shipped_code(path: &str) -> String {
+    let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(path);
+    let text = std::fs::read_to_string(&full).unwrap();
+    match text.find("#[cfg(test)]\nmod tests") {
+        Some(at) => text[..at].to_owned(),
+        None => text,
+    }
+}
+
+/// The files whose texts all come from the catalogue.
+const CATALOGUED_FILES: &[&str] = &[
+    "window/view/mod.rs",
+    "window/view/widgets.rs",
+    "window/view/theme.rs",
+    "window/model.rs",
+    "window/device_block.rs",
+    "window/report.rs",
+    "tray.rs",
+];
+
+/// The worded literals those files may keep, per file: egui ids and style
+/// names, a thread name, the picker's file extensions, a URL and the
+/// administrator prompt's text. None of them is shown as a sentence in
+/// the window.
+const WORDED_LITERALS_ALLOWED: &[(&str, &str)] = &[
+    // egui ids.
+    ("window/view/mod.rs", "header"),
+    ("window/view/mod.rs", "volume"),
+    ("window/view/mod.rs", "message"),
+    ("window/view/mod.rs", "notices"),
+    ("window/view/mod.rs", "report"),
+    ("window/view/mod.rs", "play"),
+    ("window/view/mod.rs", "sound-name"),
+    ("window/view/mod.rs", "name"),
+    ("window/view/mod.rs", "hotkey"),
+    ("window/view/mod.rs", "remove"),
+    ("window/view/mod.rs", "settings"),
+    ("window/view/mod.rs", "stop-all-text"),
+    ("window/view/mod.rs", "stop-all-field"),
+    // The picker's thread.
+    ("window/view/mod.rs", "file-picker"),
+    // egui style names.
+    ("window/view/theme.rs", "block"),
+    ("window/view/theme.rs", "caption"),
+    // The file extensions the picker offers.
+    ("window/model.rs", "wav"),
+    ("window/model.rs", "flac"),
+    ("window/model.rs", "ogg"),
+    ("window/model.rs", "mp3"),
+    ("window/device_block.rs", "https://www.vb-cable.com"),
+    // The macOS administrator prompt, the OS's own dialog.
+    (
+        "window/device_block.rs",
+        "Sound-Babound wants to install its audio driver, Sound-Babound \\\n                                 Mic, so that call apps can use it as a microphone.",
+    ),
+];
+
+#[test]
+fn the_literal_scan_finds_ui_texts_and_skips_the_rest() {
+    let source = r##"
+        // "a comment"
+        /* "a block comment" */
+        const A: &str = "Play";
+        let b = r#"raw "text""#;
+        let c = '"';
+        let d = '\'';
+        fn e<'a>(x: &'a str) -> &'a str { x }
+        tracing::warn!("{err:#}; keeping {}", format!("nested {x}"));
+        let f = format!("{} ok", "Stop");
+        let g = "with \"escaped\" quotes";
+        let h = "7 %";
+    "##;
+    assert_eq!(
+        worded_literals(source),
+        [
+            "Play",
+            "raw \"text\"",
+            "{} ok",
+            "Stop",
+            "with \\\"escaped\\\" quotes",
+        ]
+    );
+    assert_eq!(
+        ui_string_literals(source).last().map(String::as_str),
+        Some("7 %")
+    );
+}
+
+/// The window's and the tray's texts all come from the catalogue: no
+/// worded string literal is left in their non-test code but the short
+/// allowlist, and every allowlisted literal is still there.
+#[test]
+fn no_ui_text_is_written_outside_the_catalogue() {
+    let mut found = Vec::new();
+    let mut used = HashSet::new();
+    for file in CATALOGUED_FILES {
+        for literal in worded_literals(&shipped_code(file)) {
+            let entry = (*file, literal.as_str());
+            if WORDED_LITERALS_ALLOWED.contains(&entry) {
+                used.insert(entry.1.to_owned() + "@" + file);
+            } else {
+                found.push(format!("{file}: {literal:?}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    for (file, literal) in WORDED_LITERALS_ALLOWED {
+        assert!(
+            used.contains(&(literal.to_string() + "@" + file)),
+            "{file} no longer holds {literal:?}"
+        );
+    }
+}
+
+/// The words one language shows, written out independently of the
+/// catalogue.
+struct Words {
+    lang: Lang,
+    title: &'static str,
+    mic_box: &'static str,
+    settings: &'static str,
+    wayland: &'static str,
+    checking: &'static str,
+    volumes: [&'static str; 3],
+    mic_caption: &'static str,
+    off: &'static str,
+    list_caption: &'static str,
+    add_sound: &'static str,
+    play: &'static str,
+    stop: &'static str,
+    none: &'static str,
+    waiting: &'static str,
+    press: &'static str,
+    remove: &'static str,
+    settings_caption: &'static str,
+    minimize: &'static str,
+    minimize_help: &'static str,
+    stop_all: &'static str,
+    stop_all_help: &'static str,
+    broken: &'static str,
+    reload: &'static str,
+    dismiss: &'static str,
+    banner: &'static str,
+    block: &'static str,
+    note: &'static str,
+}
+
+const ENGLISH: Words = Words {
+    lang: Lang::En,
+    title: "Sound-Babound",
+    mic_box: "Mic to call",
+    settings: "Settings",
+    wayland: "Global hotkeys are not available in this Wayland session. \
+              Play sounds from the tray menu or with the Play buttons.",
+    checking: "Checking…",
+    volumes: ["Sounds", "Sounds in call", "My mic in call"],
+    mic_caption: "MIC TO CALL",
+    off: "off",
+    list_caption: "SOUNDS",
+    add_sound: "Add sound…",
+    play: "Play",
+    stop: "Stop",
+    none: "None",
+    waiting: "Waiting…",
+    press: "Press a key…",
+    remove: "Remove",
+    settings_caption: "SETTINGS",
+    minimize: "Minimize to tray",
+    minimize_help: "On: closing the window keeps the app running in the tray. \
+                    Off: closing the window quits.",
+    stop_all: "Stop all hotkey",
+    stop_all_help: "Stops every sound that is playing. \
+                    Click the field, then press the hotkey; Escape clears it.",
+    broken: "The config file could not be loaded. Nothing can be changed until it loads.",
+    reload: "Reload",
+    dismiss: "Dismiss",
+    banner: "Config error",
+    block: "Virtual audio cable",
+    note: "Installed",
+};
+
+const RUSSIAN: Words = Words {
+    lang: Lang::Ru,
+    title: "Sound-Babound",
+    mic_box: "Микрофон в звонок",
+    settings: "Настройки",
+    wayland: "Глобальные горячие клавиши недоступны в этом сеансе Wayland. \
+              Запускайте звуки из меню в трее или кнопками воспроизведения.",
+    checking: "Проверка…",
+    volumes: ["Звуки", "Звуки в звонке", "Мой микрофон в звонке"],
+    mic_caption: "МИКРОФОН В ЗВОНОК",
+    off: "выкл.",
+    list_caption: "ЗВУКИ",
+    add_sound: "Добавить звук…",
+    play: "Играть",
+    stop: "Стоп",
+    none: "Нет",
+    waiting: "Ожидание…",
+    press: "Нажмите клавишу…",
+    remove: "Удалить",
+    settings_caption: "НАСТРОЙКИ",
+    minimize: "Сворачивать в трей",
+    minimize_help: "Вкл.: после закрытия окна приложение продолжает работать в трее. \
+                    Выкл.: закрытие окна завершает приложение.",
+    stop_all: "Горячая клавиша «Остановить все»",
+    stop_all_help: "Останавливает все звучащие звуки. \
+                    Щёлкните поле, затем нажмите горячую клавишу; Escape её очищает.",
+    broken: "Не удалось загрузить файл конфигурации. Пока он не загрузится, \
+             ничего изменить нельзя.",
+    reload: "Перезагрузить",
+    dismiss: "Закрыть",
+    banner: "Ошибка конфигурации",
+    block: "Виртуальный аудиокабель",
+    note: "Установлено",
+};
+
+/// The texts the last frame painted.
+fn texts_of(shapes: &[(egui::Rect, egui::Shape)]) -> Vec<String> {
+    painted_texts(shapes)
+        .into_iter()
+        .map(|(text, _, _)| text)
+        .collect()
+}
+
+/// Whether the last frame recorded a widget labelled `label` with a look
+/// `look` accepts.
+fn recorded(label: &str, look: impl Fn(&widgets::Look) -> bool) -> bool {
+    widgets::records()
+        .iter()
+        .any(|record| record.label == label && look(&record.look))
+}
+
+fn is_button(look: &widgets::Look) -> bool {
+    matches!(look, widgets::Look::Button(_))
+}
+
+/// The label of the hotkey field the last frame drew in `look`.
+fn hotkey_in(look: HotkeyFieldLook) -> Option<String> {
+    widgets::records()
+        .into_iter()
+        .find_map(|record| match record.look {
+            widgets::Look::Hotkey(drawn) if drawn == look => Some(record.label),
+            _ => None,
+        })
+}
+
+/// The header, the volume panel, the toolbar, a row's Play and Stop, its
+/// hotkey field's states, the remove cross's name, the report's first
+/// line, the settings page with the Stop all field's states, the banner,
+/// the message bar's dismiss, the block and the note, with the notice
+/// cards' accessibility names: each in the view's language.
+#[test]
+fn the_window_speaks_the_views_language() {
+    for words in [ENGLISH, RUSSIAN] {
+        let lang = words.lang;
+        let platform = ViewPlatform {
+            lang,
+            hotkeys_supported: false,
+            ..PLATFORM
+        };
+        let ctx = themed(egui::Theme::Light);
+        let mut host = FakeHost::of(WITH_MINE);
+        let mut view = view_on(&host, platform);
+        let mine = view
+            .model
+            .rows()
+            .into_iter()
+            .find(|row| row.removable)
+            .expect("Mine's row")
+            .id;
+
+        // The list page: the header, the volume panel, the toolbar, the
+        // rows.
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let texts = texts_of(&painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE));
+        let has = |text: &str| texts.iter().any(|painted| painted == text);
+        assert!(has(words.title), "{lang:?}: {texts:?}");
+        assert!(has(words.wayland), "{lang:?}: {texts:?}");
+        for label in words.volumes {
+            assert!(has(label), "{lang:?}: {label}: {texts:?}");
+        }
+        let caption = format!("{} {}", words.mic_caption, words.off);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with(words.mic_caption) && text.ends_with(words.off)),
+            "{lang:?}: {caption}: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with(words.list_caption)),
+            "{lang:?}: {texts:?}"
+        );
+        assert!(recorded(words.mic_box, |look| matches!(
+            look,
+            widgets::Look::Checkbox(_)
+        )));
+        assert!(recorded(words.settings, is_button), "{lang:?}");
+        assert!(recorded(words.add_sound, is_button), "{lang:?}");
+        assert!(recorded(words.play, is_button), "{lang:?}");
+        assert!(recorded(words.remove, is_button), "{lang:?}");
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Empty { faint: false }).as_deref(),
+            Some(words.none),
+            "{lang:?}"
+        );
+
+        // A row's audition and its hotkey capture.
+        view.carry_out(Intent::Audition(mine), &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(recorded(words.stop, is_button), "{lang:?}");
+        view.carry_out(Intent::Capture(CaptureTarget::Sound(mine)), &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Requested).as_deref(),
+            Some(words.waiting),
+            "{lang:?}"
+        );
+        let id = *host.suspended.last().expect("the capture suspended");
+        assert!(view.capture_ack(id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Armed).as_deref(),
+            Some(words.press),
+            "{lang:?}"
+        );
+        view.carry_out(Intent::Capture(CaptureTarget::Sound(mine)), &mut host);
+
+        // The report before its first result.
+        view.carry_out(Intent::ToggleReport, &mut host);
+        // (A new scroll area's first frame only measures.)
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let texts = texts_of(&painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE));
+        assert!(
+            texts.iter().any(|text| text == words.checking),
+            "{lang:?}: {texts:?}"
+        );
+        view.carry_out(Intent::ToggleReport, &mut host);
+
+        // The settings page, with the Stop all field's states.
+        view.carry_out(Intent::SwitchPage, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let texts = texts_of(&painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE));
+        for text in [
+            words.settings_caption,
+            words.minimize_help,
+            words.stop_all,
+            words.stop_all_help,
+        ] {
+            assert!(
+                texts.iter().any(|t| t == text),
+                "{lang:?}: {text}: {texts:?}"
+            );
+        }
+        assert!(recorded(words.minimize, |look| matches!(
+            look,
+            widgets::Look::Checkbox(_)
+        )));
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Requested).as_deref(),
+            Some(words.waiting),
+            "{lang:?}"
+        );
+        let id = *host.suspended.last().expect("the capture suspended");
+        assert!(view.capture_ack(id));
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(
+            hotkey_in(HotkeyFieldLook::Armed).as_deref(),
+            Some(words.press),
+            "{lang:?}"
+        );
+        view.carry_out(Intent::Capture(CaptureTarget::StopAll), &mut host);
+        view.carry_out(Intent::SwitchPage, &mut host);
+
+        // The block and the note, by their accessibility names.
+        host.presence = Presence::Absent;
+        host.note = Some(PostInstallNote::default());
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert_eq!(card(words.block).0, CardTone::Accent, "{lang:?}");
+        assert_eq!(card(words.note).0, CardTone::Success, "{lang:?}");
+        assert!(recorded(words.dismiss, is_button), "{lang:?}");
+        host.presence = Presence::Present;
+        host.note = None;
+
+        // A failed reload: the banner, its Reload, and the message bar's
+        // dismiss cross.
+        host.next_reload = Some(Err("bad toml".to_owned()));
+        view.carry_out(Intent::Reload, &mut host);
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let texts = texts_of(&painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE));
+        assert!(texts.iter().any(|text| text == words.broken), "{lang:?}");
+        assert_eq!(card(words.banner).0, CardTone::Danger, "{lang:?}");
+        assert!(recorded(words.reload, is_button), "{lang:?}");
+        assert!(view.message.is_some(), "{lang:?}");
+        assert!(
+            widgets::records().iter().any(|record| record.label == words.dismiss
+                && matches!(record.look, widgets::Look::Button(look) if look == ButtonLook::of(ButtonKind::Bare, ControlState::idle()))),
+            "{lang:?}: the message bar's cross"
+        );
+    }
+}
+
+/// The picker's title and filter name in each language.
+#[test]
+fn the_picker_speaks_the_views_language() {
+    assert_eq!(
+        picker_texts(Lang::En),
+        ("Add sound".to_owned(), "Audio".to_owned())
+    );
+    assert_eq!(
+        picker_texts(Lang::Ru),
+        ("Добавить звук".to_owned(), "Аудио".to_owned())
+    );
 }
