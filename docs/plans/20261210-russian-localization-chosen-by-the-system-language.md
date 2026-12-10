@@ -407,16 +407,16 @@ Five things carry the design:
 
 - Modify: `crates/app/src/platform/macos_driver.rs`, `crates/app/src/platform/mod.rs` (`driver_backend` and its fallback), `crates/app/src/app.rs`, `crates/app/src/window/view/mod.rs` (`ViewPlatform::current`), `crates/app/src/window/device_block.rs`, `crates/app/src/text/*`
 
-- [ ] `DRIVER_PROMPT` becomes a catalogue entry (`NotPainted`). It is a fixed text per language, never built from input.
-- [ ] `privileged_script(lang)` substitutes it through the existing `applescript_string`.
-- [ ] `MacDriverBackend { lang }`, and `platform::driver_backend(lang)` (the shell passes its language). The script still goes as UTF-8 on `osascript`'s stdin with a cleared environment.
-- [ ] Tests (macOS, nothing elevated):
+- [x] `DRIVER_PROMPT` becomes a catalogue entry (`NotPainted`). It is a fixed text per language, never built from input.
+- [x] `privileged_script(lang)` substitutes it through the existing `applescript_string`.
+- [x] `MacDriverBackend { lang }`, and `platform::driver_backend(lang)` (the shell passes its language). The script still goes as UTF-8 on `osascript`'s stdin with a cleared environment.
+- [x] Tests (macOS, nothing elevated):
   - `the_wrapper_text_is_ascii` keeps its assertions for `WRAPPER_HANDLERS`, `WRAPPER_RUN` and the English prompt; the Russian prompt is asserted non-ASCII;
   - `the_privileged_handler_elevates_the_system_profile_with_the_prompt` checks both languages;
   - `the_privileged_script_compiles` compiles both complete scripts with `osacompile`, and runs neither;
   - a round trip: a harmless non-privileged run handler, `on run argv` returning `"@DRIVER_PROMPT@"` with the placeholder substituted by the same production substitution, goes through `run_osascript`, and its stdout equals the exact Russian prompt, «» included;
   - the existing device-block prompt test in both languages.
-- [ ] Run the gates; they must pass before Task 10.
+- [x] Run the gates; they must pass before Task 10.
 
 ### Task 10: macOS bundle: the Russian microphone permission text
 

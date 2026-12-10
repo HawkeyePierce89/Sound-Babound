@@ -675,7 +675,7 @@ impl Shell {
         tracing::info!(attempt, "installing the Sound-Babound Mic driver");
         let proxy = self.proxy.clone();
         let started = start_driver_runner(
-            platform::driver_backend(),
+            platform::driver_backend(self.lang),
             self.driver_payload.clone(),
             |backend, payload| {
                 driver_runner::run_attempt(backend, payload, verify_tree, attempt, move |event| {

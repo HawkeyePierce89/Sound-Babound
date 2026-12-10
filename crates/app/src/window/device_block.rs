@@ -22,12 +22,6 @@ use crate::window::style::CardTone;
 /// The vendor page.
 pub const VB_CABLE_URL: &str = "https://www.vb-cable.com";
 
-/// The text of the administrator authorization dialog.
-// Only the macOS elevation wrapper shows it (and the tests check it).
-#[allow(dead_code)]
-pub const DRIVER_PROMPT: &str = "Sound-Babound wants to install its audio driver, Sound-Babound \
-                                 Mic, so that call apps can use it as a microphone.";
-
 /// The line for a driver transaction that stopped before its commit, at
 /// `step`.
 pub fn driver_failed_text(step: TxStep) -> Text {
@@ -1370,8 +1364,18 @@ mod tests {
                 .contains("choose \"Sound-Babound Mic\" as the microphone")
         );
         assert_eq!(en(Text::BlockInstallDriver), "Install Sound-Babound Mic");
-        assert!(DRIVER_PROMPT.contains("Sound-Babound"));
-        assert!(DRIVER_PROMPT.contains("driver"));
+        // The authorization dialog's text, in both languages: it names the
+        // app and the driver.
+        let prompt = |lang| Text::DriverPrompt.render(lang);
+        assert_eq!(
+            prompt(Lang::En),
+            "Sound-Babound wants to install its audio driver, Sound-Babound Mic, so that call \
+             apps can use it as a microphone."
+        );
+        assert!(prompt(Lang::En).contains("driver"));
+        assert!(prompt(Lang::Ru).contains("Sound-Babound"));
+        assert!(prompt(Lang::Ru).contains("«Sound-Babound Mic»"));
+        assert!(prompt(Lang::Ru).contains("драйвер"));
         assert!(!PostInstallNote::default().capture_denied);
     }
 

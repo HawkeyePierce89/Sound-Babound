@@ -6012,9 +6012,8 @@ const CATALOGUED_FILES: &[&str] = &[
 ];
 
 /// The worded literals those files may keep, per file: egui ids and style
-/// names, a thread name, the picker's file extensions, a URL and the
-/// administrator prompt's text. None of them is shown as a sentence in
-/// the window.
+/// names, a thread name, the picker's file extensions and a URL. None of
+/// them is shown as a sentence in the window.
 const WORDED_LITERALS_ALLOWED: &[(&str, &str)] = &[
     // egui ids.
     ("window/view/mod.rs", "header"),
@@ -6041,11 +6040,6 @@ const WORDED_LITERALS_ALLOWED: &[(&str, &str)] = &[
     ("window/model.rs", "ogg"),
     ("window/model.rs", "mp3"),
     ("window/device_block.rs", "https://www.vb-cable.com"),
-    // The macOS administrator prompt, the OS's own dialog.
-    (
-        "window/device_block.rs",
-        "Sound-Babound wants to install its audio driver, Sound-Babound \\\n                                 Mic, so that call apps can use it as a microphone.",
-    ),
 ];
 
 #[test]

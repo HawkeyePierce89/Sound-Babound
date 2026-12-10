@@ -160,7 +160,7 @@ impl ViewPlatform {
                     pack_embedded: install::embedded_pack().is_some(),
                     one_click_supported: platform::one_click_install_supported(),
                     driver_payload,
-                    driver_backend: platform::driver_backend().is_some(),
+                    driver_backend: platform::driver_backend(lang).is_some(),
                 },
             ),
             setup,

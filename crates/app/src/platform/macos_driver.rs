@@ -18,7 +18,8 @@ use std::process::{ChildStderr, Command, Stdio};
 use std::sync::mpsc;
 
 use crate::install::driver::{DriverBackend, RawOutcome, diagnostic};
-use crate::window::device_block::DRIVER_PROMPT;
+use crate::lang::Lang;
+use crate::text::Text;
 
 /// The root transaction's text.
 pub const TRANSACTION: &str = include_str!("../../macos/driver-install.sh");
@@ -54,21 +55,36 @@ fn applescript_string(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The whole wrapper the backend runs: the shared handlers, then the
-/// privileged run handler with [`DRIVER_PROMPT`].
-pub fn privileged_script() -> String {
-    format!(
-        "{WRAPPER_HANDLERS}\n{}",
-        WRAPPER_RUN.replace(PROMPT_PLACEHOLDER, &applescript_string(DRIVER_PROMPT))
+/// `script` with [`PROMPT_PLACEHOLDER`] replaced by the authorization
+/// prompt in `lang` ([`Text::DriverPrompt`], a fixed text per language), as
+/// the inside of an AppleScript string literal.
+fn with_prompt(script: &str, lang: Lang) -> String {
+    script.replace(
+        PROMPT_PLACEHOLDER,
+        &applescript_string(&Text::DriverPrompt.render(lang)),
     )
 }
 
-/// The driver install's OS side on macOS.
-pub struct MacDriverBackend;
+/// The whole wrapper the backend runs: the shared handlers, then the
+/// privileged run handler with the authorization prompt in `lang`.
+pub fn privileged_script(lang: Lang) -> String {
+    format!("{WRAPPER_HANDLERS}\n{}", with_prompt(WRAPPER_RUN, lang))
+}
+
+/// The driver install's OS side on macOS. `lang` is the authorization
+/// prompt's language, the UI language the shell chose at startup.
+pub struct MacDriverBackend {
+    pub lang: Lang,
+}
 
 impl DriverBackend for MacDriverBackend {
     fn run_elevated(&self, source: &str, manifest: &str) -> io::Result<RawOutcome> {
-        run_osascript(&privileged_script(), &[TRANSACTION, source, manifest])
+        // The script, the Russian prompt included, goes to osascript's
+        // stdin as UTF-8.
+        run_osascript(
+            &privileged_script(self.lang),
+            &[TRANSACTION, source, manifest],
+        )
     }
 
     fn audio_server_pids(&self) -> io::Result<Vec<u32>> {
@@ -141,9 +157,10 @@ fn process_gone(pid: u32) -> bool {
     result != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// The driver install's backend: [`MacDriverBackend`].
-pub fn driver_backend() -> Option<Box<dyn DriverBackend>> {
-    Some(Box::new(MacDriverBackend))
+/// The driver install's backend: [`MacDriverBackend`], whose authorization
+/// prompt is in `lang`.
+pub fn driver_backend(lang: Lang) -> Option<Box<dyn DriverBackend>> {
+    Some(Box::new(MacDriverBackend { lang }))
 }
 
 /// Runs `/usr/bin/osascript - <args…>` with a cleared environment and
@@ -1573,8 +1590,6 @@ mod wrapper_tests {
 
     #[test]
     fn the_privileged_handler_elevates_the_system_profile_with_the_prompt() {
-        let full = privileged_script();
-        assert!(full.starts_with(WRAPPER_HANDLERS));
         assert!(!WRAPPER_HANDLERS.contains("administrator"));
         assert!(!WRAPPER_HANDLERS.contains("on run"));
         assert!(
@@ -1583,32 +1598,61 @@ mod wrapper_tests {
         assert!(WRAPPER_HANDLERS.contains("quoted form of (item i of argv)"));
         assert!(WRAPPER_RUN.contains("\"system\""));
         assert!(WRAPPER_RUN.contains("without altering line endings"));
-        assert!(full.contains(&format!(
-            "with administrator privileges with prompt \"{DRIVER_PROMPT}\" without altering line endings"
-        )));
-        assert!(!full.contains(PROMPT_PLACEHOLDER));
+        for lang in [Lang::En, Lang::Ru] {
+            let full = privileged_script(lang);
+            assert!(full.starts_with(WRAPPER_HANDLERS), "{lang:?}");
+            let prompt = Text::DriverPrompt.render(lang);
+            assert!(!prompt.contains(['"', '\\']), "{lang:?}: {prompt}");
+            assert!(
+                full.contains(&format!(
+                    "with administrator privileges with prompt \"{prompt}\" without altering line endings"
+                )),
+                "{lang:?}"
+            );
+            assert!(!full.contains(PROMPT_PLACEHOLDER), "{lang:?}");
+        }
+        assert_ne!(privileged_script(Lang::En), privileged_script(Lang::Ru));
     }
 
     #[test]
     fn the_privileged_script_compiles() {
         // osacompile only compiles: nothing runs and nothing is elevated.
-        let tmp = TempDir::new("wrapper-compile");
-        let source = tmp.path().join("wrapper.applescript");
-        std::fs::write(&source, privileged_script()).unwrap();
-        let output = Command::new("/usr/bin/osacompile")
-            .arg("-o")
-            .arg(tmp.path().join("wrapper.scpt"))
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        for lang in [Lang::En, Lang::Ru] {
+            let tmp = TempDir::new("wrapper-compile");
+            let source = tmp.path().join("wrapper.applescript");
+            std::fs::write(&source, privileged_script(lang)).unwrap();
+            let output = Command::new("/usr/bin/osacompile")
+                .arg("-o")
+                .arg(tmp.path().join("wrapper.scpt"))
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{lang:?}: {output:?}");
+        }
     }
 
     #[test]
     fn the_wrapper_text_is_ascii() {
         assert!(WRAPPER_HANDLERS.is_ascii());
         assert!(WRAPPER_RUN.is_ascii());
-        assert!(DRIVER_PROMPT.is_ascii());
+        assert!(Text::DriverPrompt.render(Lang::En).is_ascii());
+        assert!(!Text::DriverPrompt.render(Lang::Ru).is_ascii());
+    }
+
+    #[test]
+    fn the_russian_prompt_arrives_through_osascript_unchanged() {
+        // A harmless non-privileged run handler returns the prompt, put in
+        // by the production substitution; the script goes to osascript's
+        // stdin as UTF-8, as the backend sends it.
+        let run = with_prompt(
+            "on run argv\n\treturn \"@DRIVER_PROMPT@\"\nend run\n",
+            Lang::Ru,
+        );
+        let raw = run_osascript(&script(&run), &[]).unwrap();
+        assert_eq!(raw.exit_code, Some(0), "{raw:?}");
+        let prompt = Text::DriverPrompt.render(Lang::Ru);
+        assert!(prompt.contains('«') && prompt.contains('»'), "{prompt}");
+        assert_eq!(raw.stdout.trim_end_matches('\n'), prompt, "{raw:?}");
     }
 
     #[test]

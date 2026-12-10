@@ -1019,6 +1019,17 @@ catalogue! {
         en: "Install Sound-Babound Mic",
         ru: "Установить Sound-Babound Mic",
     }
+    /// The text of the administrator authorization dialog the driver
+    /// install's elevation wrapper shows (macOS's own dialog). A fixed text
+    /// per language, never built from input. Only the macOS backend
+    /// constructs it.
+    #[allow(dead_code)]
+    DriverPrompt => NotPainted {
+        en: "Sound-Babound wants to install its audio driver, Sound-Babound Mic, so that call \
+             apps can use it as a microphone.",
+        ru: "Sound-Babound хочет установить свой аудиодрайвер «Sound-Babound Mic», чтобы \
+             приложения для звонков могли использовать его как микрофон.",
+    }
 
     // The install's status lines.
 

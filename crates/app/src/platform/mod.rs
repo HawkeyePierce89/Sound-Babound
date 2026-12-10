@@ -69,7 +69,9 @@ pub fn driver_payload() -> Option<Result<DriverPayload, Unavailable>> {
 /// fails a driver install attempt just as a missing [`installer_os`] fails a
 /// VB-CABLE one.
 #[cfg(not(target_os = "macos"))]
-pub fn driver_backend() -> Option<Box<dyn crate::install::driver::DriverBackend>> {
+pub fn driver_backend(
+    _lang: crate::lang::Lang,
+) -> Option<Box<dyn crate::install::driver::DriverBackend>> {
     None
 }
 
