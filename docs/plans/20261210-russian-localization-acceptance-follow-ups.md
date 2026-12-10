@@ -386,36 +386,36 @@ translated stay as they are. There are six areas:
   `crates/app/src/window/view/widgets.rs`,
   `crates/app/src/window/view/tests.rs`
 
-- [ ] Make `widgets::chip` record what it actually paints: the painted text
+- [x] Make `widgets::chip` record what it actually paints: the painted text
   (or none), the dot or ring rect and the chevron rect, as new `Record`
   fields. Keep `label` as the full accessible text and keep `Look::Chip`
   unchanged.
-- [ ] Make `assert_fixed_controls` check the chip on what it paints, with no
+- [x] Make `assert_fixed_controls` check the chip on what it paints, with no
   skip for an elided chip:
   - the dot or ring and the chevron lie whole inside the chip;
   - the painted text lies inside the chip, holds at least one character of
     the status, and when cut is a prefix of the full text followed by `…`.
-- [ ] Add a chip test over every input of `every_indicator()`, in both
+- [x] Add a chip test over every input of `every_indicator()`, in both
   languages and both themes, at `MIN_SIZE`, `DEFAULT_SIZE` and a sweep of
   widths from `MIN_SIZE` up. It checks:
   - those painted-content checks;
   - a click on the chip opens the report and a second click closes it;
   - the Settings switch and the checkbox lie inside the window and are not
     elided.
-- [ ] Run the new test and see it fail for Russian at `MIN_SIZE` on the
+- [x] Run the new test and see it fail for Russian at `MIN_SIZE` on the
   current header.
-- [ ] Add `Widths::chip_room` to `layout.rs`:
+- [x] Add `Widths::chip_room` to `layout.rs`:
   - English is the fixed parts plus one character and the ellipsis;
   - Russian is the fixed parts plus the widest Russian chip label except
     `IndicatorDenied` and `IndicatorUnavailable`;
   - both are measured in the shipped fonts and documented like the other
     widths.
-- [ ] Add a pure `header_rows(room, chip_room) -> HeaderRows::{One, Two}`.
-- [ ] Make `header` compute the first row's room as today and, on `Two`,
+- [x] Add a pure `header_rows(room, chip_room) -> HeaderRows::{One, Two}`.
+- [x] Make `header` compute the first row's room as today and, on `Two`,
   draw the chip on its own row under the first (left-aligned, the panel's
   width as its room). Record the choice for the tests.
-- [ ] Leave the chip's tooltip rule, look and sizes unchanged.
-- [ ] Add tests:
+- [x] Leave the chip's tooltip rule, look and sizes unchanged.
+- [x] Add tests:
   - English stays on one row at `MIN_SIZE`, at `DEFAULT_SIZE` and across the
     sweep, with its chip rect and its labels unchanged.
   - Russian uses two rows at `MIN_SIZE` and `DEFAULT_SIZE`, and one row just
@@ -423,7 +423,7 @@ translated stay as they are. There are six areas:
   - At `DEFAULT_SIZE`, every input whose English label is painted whole is
     painted whole in Russian too.
   - `chip_room` holds each of its labels whole, in each language.
-- [ ] Re-run the two minimum-size outcomes in Russian, each in its own
+- [x] Re-run the two minimum-size outcomes in Russian, each in its own
   fixture:
   - with the block and the note (no report, no Wayland notice, no message),
     the list keeps two row pitches;
@@ -432,9 +432,14 @@ translated stay as they are. There are six areas:
 
   If the list's room falls short, fix it without changing any English height
   or any English test expectation.
-- [ ] Run the layout matrix in both languages at both sizes with the
+  (Done: the block-and-note list keeps two row pitches in Russian. In the
+  overloaded Russian fixture the chip row leaves the notices and the list
+  about 2 pt each, both positive; the matrix now scrolls the notices by at
+  most half their viewport (still 5 pt in English), so the install button
+  and Dismiss are reached.)
+- [x] Run the layout matrix in both languages at both sizes with the
   painted-content checks.
-- [ ] Run `cargo test --workspace`. It must pass.
+- [x] Run `cargo test --workspace`. It must pass.
 
 ### Task 8: Two more layout cases
 

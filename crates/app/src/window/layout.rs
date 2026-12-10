@@ -77,26 +77,44 @@ pub struct Widths {
     pub volume_label: f32,
     /// The volume panel's percent readout column ("400%").
     pub percent: f32,
+    /// The least room the header's first row must leave the mic chip
+    /// (after the title, the checkbox and the Settings switch) for the
+    /// chip to stay on that row; with less, it goes alone onto a second
+    /// row (see [`header_rows`]). It depends only on the language, never
+    /// on the status, so the header does not jump when the status changes.
+    pub chip_room: f32,
 }
 
-/// The design's widths, for English.
+/// The design's widths, for English. The chip's room is its fixed parts
+/// (the 8 pt padding on each side, the 9 pt dot, the two 6 pt gaps and
+/// the 10 pt chevron: 47 pt) plus one character and the ellipsis ("M…",
+/// 26 pt in the button font), measured in the shipped fonts: less than
+/// the first row leaves at the minimum size (110 pt), so English never
+/// stacks.
 const ENGLISH: Widths = Widths {
     play: 56.0,
     hotkey: 140.0,
     volume_label: 112.0,
     percent: 44.0,
+    chip_room: 74.0,
 };
 
 /// The Russian widths, measured in the shipped fonts: «Играть» (44 pt at
 /// 14 pt) after the 10 pt icon and its 6 pt gap, with 6 pt on each side;
 /// «Нажмите клавишу…» (133 pt) after the 6 pt armed dot and its gap,
 /// inside the field's 8 pt padding on each side; «Мой микрофон в звонке»
-/// (160 pt); and the same monospace "400%".
+/// (160 pt); and the same monospace "400%". The chip's room is its 47 pt
+/// of fixed parts plus «Ошибка виртуального микрофона, см. журнал» (303
+/// pt in the button font), the widest Russian chip label whose English
+/// label shows whole at the default size (every one but the denied and
+/// the unavailable microphone), so those labels show whole wherever the
+/// chip stays on the first row.
 const RUSSIAN: Widths = Widths {
     play: 72.0,
     hotkey: 164.0,
     volume_label: 164.0,
     percent: 44.0,
+    chip_room: 350.0,
 };
 
 impl Widths {
@@ -106,6 +124,26 @@ impl Widths {
             Lang::En => ENGLISH,
             Lang::Ru => RUSSIAN,
         }
+    }
+}
+
+/// How the header lays out the mic chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderRows {
+    /// On the first row, between the checkbox and the Settings switch.
+    One,
+    /// Alone on a second row, under the first, with the panel's width.
+    Two,
+}
+
+/// Where the chip goes, given the `room` the first row leaves it and the
+/// language's [`Widths::chip_room`]: on the first row when the room holds
+/// `chip_room`, otherwise on a second row. A NaN room counts as none.
+pub fn header_rows(room: f32, chip_room: f32) -> HeaderRows {
+    if room >= chip_room {
+        HeaderRows::One
+    } else {
+        HeaderRows::Two
     }
 }
 
@@ -424,12 +462,31 @@ mod tests {
                 hotkey: 164.0,
                 volume_label: 164.0,
                 percent: 44.0,
+                chip_room: 350.0,
             }
         );
         assert!(russian.play >= english.play);
+        assert!(russian.chip_room >= english.chip_room);
         assert!(russian.hotkey >= english.hotkey);
         assert!(russian.volume_label >= english.volume_label);
         assert!(russian.percent >= english.percent);
+    }
+
+    /// The chip stays on the first row exactly when the room holds the
+    /// language's chip room; a NaN room stacks it.
+    #[test]
+    fn the_chip_stacks_only_without_its_room() {
+        assert_eq!(Widths::of(Lang::En).chip_room, 74.0);
+        for lang in [Lang::En, Lang::Ru] {
+            let need = Widths::of(lang).chip_room;
+            assert_eq!(header_rows(need, need), HeaderRows::One, "{lang:?}");
+            assert_eq!(header_rows(need + 0.5, need), HeaderRows::One);
+            assert_eq!(header_rows(1e6, need), HeaderRows::One);
+            assert_eq!(header_rows(need - 0.01, need), HeaderRows::Two);
+            assert_eq!(header_rows(0.0, need), HeaderRows::Two);
+            assert_eq!(header_rows(-20.0, need), HeaderRows::Two);
+            assert_eq!(header_rows(f32::NAN, need), HeaderRows::Two);
+        }
     }
 
     #[test]

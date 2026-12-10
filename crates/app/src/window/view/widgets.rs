@@ -69,6 +69,12 @@ const PADDING: f32 = 8.0;
 /// The gap between an icon and its text.
 const ICON_GAP: f32 = 6.0;
 
+/// The chip's fixed parts: the padding on each side, the dot, the two
+/// gaps and the chevron (47 pt; [`Widths::chip_room`] counts them).
+///
+/// [`Widths::chip_room`]: crate::window::layout::Widths::chip_room
+pub const CHIP_FIXED: f32 = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+
 /// How far the focus outline sits outside a control's rect.
 const FOCUS_GAP: f32 = 2.0;
 
@@ -631,7 +637,7 @@ impl Widget for HotkeyField<'_> {
 pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Response, bool) {
     let theme = theme_of(ui);
     let font = TextStyle::Button.resolve(ui.style());
-    let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+    let fixed = CHIP_FIXED;
     let max_width = max_width.max(0.0);
     let room = (max_width - fixed).max(0.0);
     let elided = elide_end(text, room, measure(ui, &font));
@@ -652,6 +658,26 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
     let focus = (enabled && response.has_focus()).then_some(FOCUS_OUTLINE);
     let rect = response.rect;
+    let dot = Rect::from_min_size(
+        Pos2::new(rect.left() + PADDING, rect.center().y - DOT_SIZE / 2.0),
+        Vec2::splat(DOT_SIZE),
+    );
+    let x = dot.right() + ICON_GAP;
+    let text_at = shown.as_ref().map(|shown| {
+        Rect::from_min_size(
+            Pos2::new(x, rect.center().y - shown.size().y / 2.0),
+            shown.size(),
+        )
+    });
+    let chevron_at = Rect::from_min_size(
+        Pos2::new(x + text_width + ICON_GAP, rect.center().y - ICON_SIZE / 2.0),
+        Vec2::splat(ICON_SIZE),
+    );
+    #[cfg(test)]
+    let painted_text = shown
+        .as_ref()
+        .zip(text_at)
+        .map(|(shown, at)| (shown.text().to_owned(), at));
     if ui.is_rect_visible(rect) {
         let outer = painter_of(ui);
         let painter = outer.with_clip_rect(rect);
@@ -664,47 +690,44 @@ pub fn chip(ui: &mut Ui, look: ChipLook, text: &str, max_width: f32) -> (Respons
             None,
         );
         let ink = color(theme, look.text);
-        let dot = Rect::from_min_size(
-            Pos2::new(rect.left() + PADDING, rect.center().y - DOT_SIZE / 2.0),
-            Vec2::splat(DOT_SIZE),
-        );
         let (icon, dot_color) = match look.dot {
             ChipDot::Solid(token) => (Icon::Dot, color(theme, token)),
             ChipDot::HalfRing => (Icon::HalfRing, ink),
             ChipDot::EmptyRing => (Icon::EmptyRing, ink),
         };
         paint_icon(&painter, icon, dot, dot_color);
-        let x = dot.right() + ICON_GAP;
-        if let Some(shown) = shown {
-            let y = rect.center().y - shown.size().y / 2.0;
-            painter.galley(Pos2::new(x, y), shown, ink);
+        if let (Some(shown), Some(at)) = (shown, text_at) {
+            painter.galley(at.min, shown, ink);
         }
         let chevron = match look.chevron {
             Chevron::Up => Icon::ChevronUp,
             Chevron::Down => Icon::ChevronDown,
         };
-        let at = Rect::from_min_size(
-            Pos2::new(x + text_width + ICON_GAP, rect.center().y - ICON_SIZE / 2.0),
-            Vec2::splat(ICON_SIZE),
-        );
-        paint_icon(&painter, chevron, at, ink);
+        paint_icon(&painter, chevron, chevron_at, ink);
         paint_focus(&outer, theme, rect, tokens::CHIP_RADIUS, focus);
     }
     #[cfg(test)]
-    record_drawn(
-        text,
-        &response,
-        Look::Chip {
-            look,
-            elided: was_elided,
-        },
-        // The dot, the text and the chevron, before the clip.
-        Some(Rect::from_min_size(
-            Pos2::new(rect.left() + PADDING, rect.center().y - ICON_SIZE / 2.0),
-            Vec2::new(fixed - 2.0 * PADDING + text_width, ICON_SIZE),
-        )),
-        was_elided,
-    );
+    {
+        record_drawn(
+            text,
+            &response,
+            Look::Chip {
+                look,
+                elided: was_elided,
+            },
+            // The dot, the text and the chevron, before the clip.
+            Some(Rect::from_min_size(
+                Pos2::new(rect.left() + PADDING, rect.center().y - ICON_SIZE / 2.0),
+                Vec2::new(fixed - 2.0 * PADDING + text_width, ICON_SIZE),
+            )),
+            was_elided,
+        );
+        record_chip_paint(ChipPaint {
+            text: painted_text,
+            dot,
+            chevron: chevron_at,
+        });
+    }
     (response, was_elided)
 }
 
@@ -1164,6 +1187,20 @@ pub struct Record {
     pub content: Option<Rect>,
     /// Whether the drawn text is cut short of the widget's text.
     pub elided: bool,
+    /// What a chip painted inside its rect (before the clip); `None` for
+    /// every other widget.
+    pub chip: Option<ChipPaint>,
+}
+
+/// What the chip painted: its text as painted (`None` when it left the
+/// text out) with the text's rect, the dot's or ring's rect and the
+/// chevron's rect.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChipPaint {
+    pub text: Option<(String, Rect)>,
+    pub dot: Rect,
+    pub chevron: Rect,
 }
 
 #[cfg(test)]
@@ -1189,7 +1226,18 @@ fn record_drawn(label: &str, response: &Response, look: Look, content: Option<Re
             look,
             content,
             elided,
+            chip: None,
         });
+    });
+}
+
+/// Adds what the chip painted to its record, the last one.
+#[cfg(test)]
+fn record_chip_paint(paint: ChipPaint) {
+    RECORDS.with(|records| {
+        if let Some(record) = records.borrow_mut().last_mut() {
+            record.chip = Some(paint);
+        }
     });
 }
 
@@ -1832,7 +1880,7 @@ mod tests {
     #[test]
     fn a_chip_with_too_little_room_stays_inside_it() {
         let text = "Mic on: Sound-Babound Mic, microphone MacBook Pro Microphone";
-        let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+        let fixed = CHIP_FIXED;
         for theme in THEMES {
             let ctx = context(theme);
             let (_, background) = run(&ctx, Vec::new(), |_| {});
@@ -1899,7 +1947,7 @@ mod tests {
     #[test]
     fn a_chip_with_room_for_the_ellipsis_shows_it() {
         let text = "Mic on: Sound-Babound Mic, microphone MacBook Pro Microphone";
-        let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+        let fixed = CHIP_FIXED;
         for theme in THEMES {
             let ctx = context(theme);
             let mut ellipsis = 0.0;
@@ -1950,7 +1998,7 @@ mod tests {
     #[test]
     fn a_focused_chip_shows_the_focus_outline() {
         let text = "Mic on: Sound-Babound Mic, microphone MacBook Pro Microphone";
-        let fixed = 2.0 * PADDING + DOT_SIZE + 2.0 * ICON_GAP + ICON_SIZE;
+        let fixed = CHIP_FIXED;
         for theme in THEMES {
             let accent = color(theme_of_egui(theme), Token::Accent);
             for room in [160.0, fixed / 2.0] {
