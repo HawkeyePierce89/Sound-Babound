@@ -465,7 +465,7 @@ Five things carry the design:
 
 ### Task 12: Update documentation
 
-- [ ] `CLAUDE.md`, in the file's existing style:
+- [x] `CLAUDE.md`, in the file's existing style:
   - `lang.rs` and the per-OS `system_language`, with its rules;
   - `text/` (the catalogue macro, `Text`, the painting kinds, `SAME_IN_BOTH`, the checker, `ru_plural`);
   - that the language is read once at startup and passed explicitly;
@@ -477,4 +477,4 @@ Five things carry the design:
   - the prompt per language and `MacDriverBackend { lang }`;
   - the bundle's `ru.lproj` and the gate's new checks;
   - the rule for adding a new text: one catalogue entry with both renderings and a sample, never a literal in the view, model, block, tray or report; Russian follows the glossary, «вы», «…», «ё», no exclamation marks.
-- [ ] `README.md`: one note in the features list that the app is available in English and Russian and follows the system language (the CLI, logs and config stay English).
+- [x] `README.md`: one note in the features list that the app is available in English and Russian and follows the system language (the CLI, logs and config stay English).

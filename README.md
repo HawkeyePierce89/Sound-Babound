@@ -17,6 +17,7 @@ Features:
 - a headless `play` command for one-off playback from a terminal
 - an optional virtual microphone ("Mic to call"): the sounds, mixed with your real microphone, go into a voice or video call through a virtual audio device: on macOS the app's own "Sound-Babound Mic" driver, on Windows VB-CABLE, on Linux devices the app creates itself (see [Virtual microphone](#virtual-microphone))
 - a `mic-check` command that reports whether the virtual microphone can work
+- the window, the tray, the virtual-microphone texts and, on macOS, the driver install's password prompt and the microphone permission text in English or Russian, following the system's preferred language (Russian when it comes first, English otherwise; there is no setting); the command line, the logs and the config file stay in English
 
 Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). Windows x64, Linux x64 and macOS are built and tested in CI on every pull request (see [CI builds](#ci-builds)), and so far only macOS has been run on real hardware. Still outstanding are the checks on real machines:
 
