@@ -332,13 +332,11 @@ fn parse_detail(text: &str) -> Result<RawConfig, String> {
 
 /// Reads and parses the config file at `path`.
 pub fn load(path: &Path) -> Result<RawConfig, ConfigLoadError> {
-    let failed = |kind| ConfigLoadError {
+    let text = fs::read_to_string(path).map_err(|err| ConfigLoadError {
         path: path.to_owned(),
-        kind,
-    };
-    let text =
-        fs::read_to_string(path).map_err(|err| failed(ConfigLoadKind::Read(err.to_string())))?;
-    parse_detail(&text).map_err(|detail| failed(ConfigLoadKind::Parse(detail)))
+        kind: ConfigLoadKind::Read(err.to_string()),
+    })?;
+    parse_at(path, &text)
 }
 
 /// Why the config file at `path` did not load. Its `Display` is the

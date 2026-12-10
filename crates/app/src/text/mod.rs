@@ -483,14 +483,22 @@ mod tests {
             (0, "many"),
             (1, "one"),
             (2, "few"),
+            (3, "few"),
+            (4, "few"),
             (5, "many"),
             (11, "many"),
             (12, "many"),
+            (13, "many"),
+            (14, "many"),
+            (15, "many"),
             (21, "one"),
             (22, "few"),
+            (24, "few"),
             (25, "many"),
+            (101, "one"),
             (111, "many"),
             (112, "many"),
+            (1014, "many"),
         ] {
             assert_eq!(form(n), expected, "{n}");
         }

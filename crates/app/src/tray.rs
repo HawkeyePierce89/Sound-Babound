@@ -185,20 +185,25 @@ impl MicStatusLine {
 
     /// Takes the current `status`. When its English line changed, logs it
     /// at info (and `hint`, how to use the device, in English, for an
-    /// active mic sink), updates the tray's line and returns true.
+    /// active mic sink). Updates the tray's line, also when only its
+    /// rendering in the shell's language changed (a device really named
+    /// `<unknown device>` after an unnamed one), and returns whether either
+    /// line changed.
     pub fn update(&mut self, status: &MicStatus, not_found: Text, hint: &Text) -> bool {
         let text = actions::mic_status_label(status, not_found);
         let english = text.render(Lang::En);
-        if english == self.english {
-            return false;
+        let label = text.render(self.lang);
+        let english_changed = english != self.english;
+        if english_changed {
+            tracing::info!("{english}");
+            if matches!(status, MicStatus::Active { .. }) {
+                tracing::info!("{}", hint.render(Lang::En));
+            }
+            self.english = english;
         }
-        tracing::info!("{english}");
-        if matches!(status, MicStatus::Active { .. }) {
-            tracing::info!("{}", hint.render(Lang::En));
-        }
-        self.english = english;
-        self.label = text.render(self.lang);
-        true
+        let label_changed = label != self.label;
+        self.label = label;
+        english_changed || label_changed
     }
 }
 
@@ -281,7 +286,7 @@ pub fn mic_indicator(enabled: bool, status: &MicStatus) -> Indicator {
 mod tests {
     use std::path::Path;
 
-    use babound_engine::BuildErrorKind;
+    use babound_engine::{BuildErrorKind, DeviceName};
 
     use super::*;
     use crate::actions::{Action, Soundboard};
@@ -946,5 +951,34 @@ mod tests {
             english.label(),
             "Virtual mic: BlackHole 2ch (active, microphone access denied)"
         );
+    }
+
+    #[test]
+    fn a_change_only_the_shells_language_shows_updates_the_label_without_a_log() {
+        let unknown = MicStatus::Active {
+            device: DeviceName::Unknown,
+            capture: CaptureStatus::Running(DeviceName::Named("Built-in".into())),
+        };
+        let named = MicStatus::Active {
+            device: DeviceName::Named("<unknown device>".into()),
+            capture: CaptureStatus::Running(DeviceName::Named("Built-in".into())),
+        };
+        let mut line = MicStatusLine::new(&unknown, Text::MicNotFoundMacos, Lang::Ru);
+        let before = line.label().to_owned();
+        let logs = crate::test_support::capture_logs(|| {
+            assert!(line.update(&named, Text::MicNotFoundMacos, &HINT_TEXT));
+        });
+        // The English line is the same, so nothing is logged.
+        assert!(logs.is_empty(), "{logs:?}");
+        assert_ne!(line.label(), before);
+        assert_eq!(
+            line.label(),
+            Text::MicStatusActive {
+                device: DeviceName::Named("<unknown device>".into())
+            }
+            .render(Lang::Ru)
+        );
+        // The same status again changes nothing.
+        assert!(!line.update(&named, Text::MicNotFoundMacos, &HINT_TEXT));
     }
 }

@@ -17,7 +17,7 @@ Features:
 - a headless `play` command for one-off playback from a terminal
 - an optional virtual microphone ("Mic to call"): the sounds, mixed with your real microphone, go into a voice or video call through a virtual audio device: on macOS the app's own "Sound-Babound Mic" driver, on Windows VB-CABLE, on Linux devices the app creates itself (see [Virtual microphone](#virtual-microphone))
 - a `mic-check` command that reports whether the virtual microphone can work
-- the window, the tray, the virtual-microphone texts and, on macOS, the driver install's password prompt and the microphone permission text in English or Russian, following the system's preferred language (Russian when it comes first, English otherwise; there is no setting); the command line, the logs and the config file stay in English
+- the window, the tray, the virtual-microphone texts and, on macOS, the driver install's password prompt and the microphone permission text in English or Russian, following the system's preferred language (Russian when it comes first, English otherwise; there is no setting). The language is read once at startup: on macOS the first language under Language & Region, on Windows the first Windows display language, on Linux the first entry of `LANGUAGE`, else the locale from `LC_ALL`, `LC_MESSAGES` or `LANG` (a `C` or `POSIX` locale gives English, and `LANGUAGE` is then ignored); restart the app after changing it. The command line, the logs and the config file stay in English
 
 Supported platforms: macOS, Windows 10/11 (x64 and arm64), and Linux (X11, and Wayland with the limits below). Windows x64, Linux x64 and macOS are built and tested in CI on every pull request (see [CI builds](#ci-builds)), and so far only macOS has been run on real hardware. Still outstanding are the checks on real machines:
 
@@ -101,7 +101,7 @@ The window lists the sounds in the same order as the tray menu: the twelve built
 - the hotkey field. Click it, then press the hotkey; Escape clears it, and clicking the field again or anywhere else cancels. While the field waits for a key, the global hotkeys are paused, so pressing a hotkey that is already in use does not play its sound. A hotkey needs a modifier other than Shift unless it is a function key (F1–F24), so typing is never taken as one. An invalid hotkey, or one another sound or "Stop all" already uses, is shown in red under the row and is not saved. A hotkey that is saved but that the OS refused (another application holds it) is marked under the row;
 - a cross at the right end, which removes the sound (not shown for the built-in sounds).
 
-"Add sound…", at the right of the toolbar above the list, picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone)) and "Settings", which switches to the settings: "Minimize to tray" and the "Stop all" hotkey. The window follows the system's light or dark appearance.
+"Add sound…", at the right of the toolbar above the list, picks an audio file (WAV, FLAC, OGG or MP3) and adds it as a new sound named after the file. The header has "Mic to call", the virtual mic indicator (click it for the full report, the same as [`mic-check`](#checking-the-virtual-microphone), in the app's language; `mic-check` always prints English) and "Settings", which switches to the settings: "Minimize to tray" and the "Stop all" hotkey. The window follows the system's light or dark appearance.
 
 Just under the header, above the list, three volume sliders stay in view while the list scrolls (the settings page does not show them):
 
@@ -373,7 +373,7 @@ In the call app, choose "Sound-Babound Mic" as the microphone. `mic-check` does 
 
 ### Tray status
 
-The greyed-out status line in the tray menu shows the state of the virtual microphone. It updates about once a second while "Mic to call" is on. The window's header shows the same state as a short colored indicator ("Mic off", "Mic starting…", "Mic on", or the problem); click it for the full report.
+The greyed-out status line in the tray menu shows the state of the virtual microphone. It updates about once a second while "Mic to call" is on. The window's header shows the same state as a short colored indicator ("Mic off", "Mic starting…", "Mic on", or the problem); click it for the full report. The texts below are the English ones; in the Russian interface the tray and the window show the same states in Russian.
 
 | Status | Meaning |
 |--------|---------|
@@ -422,8 +422,8 @@ The window's hotkey field writes these names for you. A hotkey written in the fi
 ## Project layout
 
 - `crates/engine` (`babound-engine`): decoding, the realtime mixers, the cpal output and capture streams, the microphone passthrough, the device supervisors and the platform device watchers. It has no UI dependencies.
-- `crates/app` (`sound-babound`): the binary, with the main window (winit, egui and OpenGL), the tray, global hotkeys, the single-instance election, the TOML config and its editor, the `play` and `mic-check` CLI, and the per-OS glue (the Linux virtual device and GTK tray thread, the macOS activation policy and microphone permission).
-- `crates/app/macos/Info.plist` and `scripts/bundle-macos.sh`: the macOS app bundle, which carries the driver; `crates/app/macos/driver-install.sh` and `driver-install*.applescript`: the in-app driver install's root transaction and its elevation wrapper.
+- `crates/app` (`sound-babound`): the binary, with the main window (winit, egui and OpenGL), the tray, global hotkeys, the single-instance election, the TOML config and its editor, the `play` and `mic-check` CLI, the UI texts in English and Russian (`src/text/`, with the language choice in `src/lang.rs`), and the per-OS glue (the Linux virtual device and GTK tray thread, the macOS activation policy and microphone permission).
+- `crates/app/macos/Info.plist`, `crates/app/macos/ru.lproj/InfoPlist.strings` (the Russian microphone permission text) and `scripts/bundle-macos.sh`: the macOS app bundle, which carries the driver; `crates/app/macos/driver-install.sh` and `driver-install*.applescript`: the in-app driver install's root transaction and its elevation wrapper.
 - `crates/app/vbcable-release.toml`, `crates/app/build.rs`, `scripts/fetch-vbcable.sh`, `scripts/fetch-vbcable.ps1` and `scripts/build-windows.ps1`: the pinned VB-CABLE driver pack and the Windows build that embeds it.
 - `crates/mic-driver` (`sound-babound-mic`): the macOS "Sound-Babound Mic" driver, a CoreAudio AudioServerPlugIn written in Rust, and the `sound-babound-mic-list` tool; `scripts/build-driver-macos.sh`, `install-driver-macos.sh`, `uninstall-driver-macos.sh` and `notarize-driver-macos.sh` (with the shared `driver-common.sh`) build, install, remove and notarize it.
 - `.github/workflows/ci.yml` and `scripts/ci-toolchain.sh`, `ci-artifact-name.sh`, `package-macos.sh`, `check-macos-archive.sh` and `package-linux.sh`: the CI checks and builds (see [CI builds](#ci-builds)); the scripts run the same way locally.

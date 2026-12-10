@@ -1992,6 +1992,8 @@ mod tests {
                 DriverStep::NotCommitted(TxStep::Copy),
                 OfferNote::NotCommitted(TxStep::Copy),
                 "INFO Sound-Babound Mic driver install attempt=1 step=NotCommitted(\"copy\")",
+                "The installation stopped at the copy step. Nothing was changed: an installed \
+                 driver was left as it was.",
                 "Установка остановилась на шаге «копирование». Ничего не изменено: \
                  установленный драйвер оставлен как был.",
             ),
@@ -2000,6 +2002,7 @@ mod tests {
                 OfferNote::Failed(FailReason::CannotStart("no osascript".to_owned())),
                 "ERROR the Sound-Babound Mic driver install failed: cannot start the installer: \
                  no osascript",
+                "The installation failed: cannot start the installer: no osascript",
                 "Установка не удалась: не удалось запустить установщик: no osascript",
             ),
             (
@@ -2013,42 +2016,39 @@ mod tests {
                 }),
                 "WARN the Sound-Babound Mic driver install's result is unknown: the installer \
                  exited with code 1: execution error",
+                "The installer's result is unknown, so it is not known whether the driver files \
+                 were copied: the installer exited with code 1: execution error",
                 "Результат установщика неизвестен, поэтому неизвестно, были ли скопированы \
                  файлы драйвера: установщик завершился с кодом 1: execution error",
             ),
         ];
-        for (step, note, log, russian) in cases {
-            for lang in [Lang::En, Lang::Ru] {
-                let event = DriverEvent {
-                    attempt: 1,
-                    step: step.clone(),
-                };
-                assert_eq!(capture_logs(|| log_driver_step(&event)), [log], "{lang:?}");
-                let view = InstallView {
-                    state: InstallState::Offer { note: note.clone() },
-                    running: false,
-                };
+        for (step, note, log, english, russian) in cases {
+            // The log line takes no language: it is English whatever the
+            // window shows.
+            let event = DriverEvent {
+                attempt: 1,
+                step: step.clone(),
+            };
+            assert_eq!(capture_logs(|| log_driver_step(&event)), [log]);
+            let view = InstallView {
+                state: InstallState::Offer { note: note.clone() },
+                running: false,
+            };
+            for (lang, expected) in [(Lang::En, english), (Lang::Ru, russian)] {
                 let lines = device_block::install_lines(&view, lang);
-                let english = device_block::install_lines(&view, Lang::En);
-                assert_eq!(lines.lines.len(), 1);
-                let expected = match lang {
-                    Lang::En => english.lines[0].text.clone(),
-                    Lang::Ru => russian.to_owned(),
-                };
+                assert_eq!(lines.lines.len(), 1, "{lang:?}");
                 assert_eq!(lines.lines[0].text, expected, "{lang:?}");
             }
         }
-        // The VB-CABLE step handler's log, the same in both languages.
-        for _lang in [Lang::En, Lang::Ru] {
-            let event = InstallEvent {
-                attempt: 2,
-                step: Step::Failed(FailReason::NoFolder("denied".to_owned())),
-            };
-            assert_eq!(
-                capture_logs(|| log_install_step(&event)),
-                ["ERROR the VB-CABLE install failed: no install folder: denied"]
-            );
-        }
+        // The VB-CABLE step handler's log, in English.
+        let event = InstallEvent {
+            attempt: 2,
+            step: Step::Failed(FailReason::NoFolder("denied".to_owned())),
+        };
+        assert_eq!(
+            capture_logs(|| log_install_step(&event)),
+            ["ERROR the VB-CABLE install failed: no install folder: denied"]
+        );
     }
 
     #[test]
@@ -2064,6 +2064,49 @@ mod tests {
             FailReason::DriverUnavailable.to_string(),
             "the driver install is not available on this system"
         );
+
+        struct NoBackend;
+        impl DriverBackend for NoBackend {
+            fn run_elevated(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> std::io::Result<crate::install::driver::RawOutcome> {
+                Err(std::io::Error::other("not run"))
+            }
+            fn audio_server_pids(&self) -> std::io::Result<Vec<u32>> {
+                Ok(Vec::new())
+            }
+            fn process_gone(&self, _: u32) -> bool {
+                true
+            }
+        }
+        let payload = || DriverPayload {
+            source: PathBuf::from("/Sound-Babound.app/Contents/PlugIns/SoundBaboundMic.driver"),
+            manifest: "sound-babound-mic-manifest 1\n",
+        };
+        // A backend but no payload.
+        assert_eq!(
+            start_driver_runner(Some(Box::new(NoBackend)), None, never),
+            Err(FailReason::NoPayload)
+        );
+        // The runner's thread could not be spawned: its io error is the detail.
+        assert_eq!(
+            start_driver_runner(Some(Box::new(NoBackend)), Some(payload()), |_, _| {
+                Err(std::io::Error::other("no threads left"))
+            }),
+            Err(FailReason::NoThread("no threads left".to_owned()))
+        );
+        // Both present and the runner started: the payload is handed over.
+        let mut handed = None;
+        assert_eq!(
+            start_driver_runner(Some(Box::new(NoBackend)), Some(payload()), |_, p| {
+                handed = Some(p.source);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(handed, Some(payload().source));
     }
 
     #[test]

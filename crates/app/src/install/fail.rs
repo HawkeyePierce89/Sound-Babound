@@ -61,32 +61,31 @@ pub enum FailReason {
 impl FailReason {
     /// The reason as a UI text.
     pub fn text(&self) -> Text {
-        let detail = |detail: &String| detail.clone();
         match self {
-            FailReason::Lock(d) => Text::InstallLockFailed { detail: detail(d) },
-            FailReason::Cleanup(d) => Text::InstallCleanupFailed { detail: detail(d) },
-            FailReason::NoFolder(d) => Text::InstallNoFolder { detail: detail(d) },
-            FailReason::CreateFolder(d) => Text::InstallCreateFolder { detail: detail(d) },
+            FailReason::Lock(d) => Text::InstallLockFailed { detail: d.clone() },
+            FailReason::Cleanup(d) => Text::InstallCleanupFailed { detail: d.clone() },
+            FailReason::NoFolder(d) => Text::InstallNoFolder { detail: d.clone() },
+            FailReason::CreateFolder(d) => Text::InstallCreateFolder { detail: d.clone() },
             FailReason::Pack(error) => Text::InstallPack {
                 error: Box::new(error.text()),
             },
-            FailReason::Extract(d) => Text::InstallExtract { detail: detail(d) },
-            FailReason::Launch(d) => Text::InstallLaunch { detail: detail(d) },
-            FailReason::LostTrack(d) => Text::InstallLostTrack { detail: detail(d) },
-            FailReason::BrokenManifest(d) => Text::InstallManifestBroken { detail: detail(d) },
+            FailReason::Extract(d) => Text::InstallExtract { detail: d.clone() },
+            FailReason::Launch(d) => Text::InstallLaunch { detail: d.clone() },
+            FailReason::LostTrack(d) => Text::InstallLostTrack { detail: d.clone() },
+            FailReason::BrokenManifest(d) => Text::InstallManifestBroken { detail: d.clone() },
             FailReason::NoLongerMatches(mismatch) => Text::InstallNoLongerMatches {
                 mismatch: Box::new(mismatch_text(mismatch)),
             },
             FailReason::NotUtf8Path(path) => Text::InstallPathNotUtf8 {
                 path: path.display().to_string(),
             },
-            FailReason::CannotStart(d) => Text::InstallCannotStart { detail: detail(d) },
+            FailReason::CannotStart(d) => Text::InstallCannotStart { detail: d.clone() },
             FailReason::OneClickUnavailable => Text::InstallOneClickUnavailable,
             FailReason::NoPack => Text::InstallNoPack,
-            FailReason::BadPin(d) => Text::InstallBadPin { detail: detail(d) },
+            FailReason::BadPin(d) => Text::InstallBadPin { detail: d.clone() },
             FailReason::DriverUnavailable => Text::InstallDriverUnavailable,
             FailReason::NoPayload => Text::InstallNoDriver,
-            FailReason::NoThread(d) => Text::InstallNoThread { detail: detail(d) },
+            FailReason::NoThread(d) => Text::InstallNoThread { detail: d.clone() },
         }
     }
 }

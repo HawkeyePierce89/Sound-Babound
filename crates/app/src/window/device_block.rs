@@ -176,7 +176,7 @@ impl InstallLines {
 }
 
 /// The install's lines for `view`, each a catalogue text with its kind.
-pub fn install_line_texts(view: &InstallView) -> Vec<(Text, LineKind)> {
+fn install_line_texts(view: &InstallView) -> Vec<(Text, LineKind)> {
     let progress = |text| (text, LineKind::Progress);
     let warning = |text| (text, LineKind::Warning);
     let problem = |text| (text, LineKind::Problem);
