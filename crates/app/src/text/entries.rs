@@ -24,6 +24,7 @@
 //! - on, off (a state): вкл., выкл.
 
 use crate::install::driver::{Excerpt, TxStep, compose_diagnostic, excerpt as trimmed};
+use crate::install::os_error::OsError;
 use crate::text::{TextValue, ru_plural};
 use babound_engine::{BackendDetail, BuildErrorKind, DeviceName};
 
@@ -1303,28 +1304,107 @@ catalogue! {
         ru: "нет вывода",
     }
 
+    // What the VB-CABLE install's OS layer was doing when an OS call
+    // failed. Paths and the OS's own text are shown as they are.
+
+    /// The app's words for the step, then the OS's text.
+    OsFailure { context: Box<Text> = Box::new(Text::OsWait), os: String = "‹o›".to_owned() } => Proportional {
+        en: format!("{}: {os}", context.value(Lang::En)),
+        ru: format!("{}: {os}", context.value(Lang::Ru)),
+    }
+    /// A bare OS error: the OS's own text, as it is in both languages.
+    OsMessage { os: String = "‹o›".to_owned() } => Proportional {
+        en: os.clone(),
+        ru: os.clone(),
+    }
+    /// Creating the machine-wide install mutex failed.
+    OsCreateMutex => Proportional {
+        en: "cannot create the install mutex",
+        ru: "не удалось создать мьютекс установки",
+    }
+    /// The install mutex's name holds a NUL.
+    OsMutexNameNul => Proportional {
+        en: "the install mutex's name contains a NUL",
+        ru: "имя мьютекса установки содержит символ NUL",
+    }
+    /// There is no local app data directory.
+    OsNoLocalAppData => Proportional {
+        en: "found no local app data directory",
+        ru: "не найдена локальная папка данных приложений",
+    }
+    /// Creating `path` failed.
+    OsCreate { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("cannot create {path}"),
+        ru: format!("не удалось создать {path}"),
+    }
+    /// Writing `path` failed.
+    OsWrite { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("cannot write {path}"),
+        ru: format!("не удалось записать {path}"),
+    }
+    /// Opening `path` failed.
+    OsOpen { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("cannot open {path}"),
+        ru: format!("не удалось открыть {path}"),
+    }
+    /// Reading `path` failed.
+    OsRead { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("cannot read {path}"),
+        ru: format!("не удалось прочитать {path}"),
+    }
+    /// `path` is not a plain directory.
+    OsNotPlainDir { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("{path} is not a plain directory"),
+        ru: format!("{path} не является обычной папкой"),
+    }
+    /// `path` holds a NUL.
+    OsPathHasNul { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("{path} contains a NUL"),
+        ru: format!("{path} содержит символ NUL"),
+    }
+    /// The setup's arguments hold a NUL.
+    OsArgsHaveNul => Proportional {
+        en: "the setup arguments contain a NUL",
+        ru: "аргументы установщика содержат символ NUL",
+    }
+    /// The elevated launch started no process.
+    OsNoProcess => Proportional {
+        en: "the VB-CABLE setup started no process",
+        ru: "установщик VB-CABLE не запустил процесс",
+    }
+    /// Waiting for the VB-CABLE setup failed.
+    OsWait => Proportional {
+        en: "waiting for the VB-CABLE setup failed",
+        ru: "не удалось дождаться завершения установщика VB-CABLE",
+    }
+    /// The VB-CABLE setup's exit code could not be read.
+    OsExitCode => Proportional {
+        en: "cannot read the VB-CABLE setup's exit code",
+        ru: "не удалось прочитать код завершения установщика VB-CABLE",
+    }
+
     // Why an install failed before or around its setup. The io or OS
     // detail is shown as it is.
 
     /// The VB-CABLE install's machine lock could not be taken.
-    InstallLockFailed { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("cannot take the install lock: {detail}"),
-        ru: format!("не удалось занять блокировку установки: {detail}"),
+    InstallLockFailed { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("cannot take the install lock: {}", detail.value(Lang::En)),
+        ru: format!("не удалось занять блокировку установки: {}", detail.value(Lang::Ru)),
     }
     /// An earlier attempt's folder could not be removed.
-    InstallCleanupFailed { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("cannot clean up an earlier attempt: {detail}"),
-        ru: format!("не удалось убрать следы прошлой попытки: {detail}"),
+    InstallCleanupFailed { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("cannot clean up an earlier attempt: {}", detail.value(Lang::En)),
+        ru: format!("не удалось убрать следы прошлой попытки: {}", detail.value(Lang::Ru)),
     }
     /// There is no folder to install from.
-    InstallNoFolder { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("no install folder: {detail}"),
-        ru: format!("нет папки для установки: {detail}"),
+    InstallNoFolder { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("no install folder: {}", detail.value(Lang::En)),
+        ru: format!("нет папки для установки: {}", detail.value(Lang::Ru)),
     }
     /// The attempt's folder could not be created.
-    InstallCreateFolder { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("cannot create the install folder: {detail}"),
-        ru: format!("не удалось создать папку для установки: {detail}"),
+    InstallCreateFolder { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("cannot create the install folder: {}", detail.value(Lang::En)),
+        ru: format!("не удалось создать папку для установки: {}", detail.value(Lang::Ru)),
     }
     /// The pack was refused, for `error`.
     InstallPack { error: Box<Text> = Box::new(Text::PackLink { name: "‹n›".to_owned() }) } => Proportional {
@@ -1332,19 +1412,19 @@ catalogue! {
         ru: error.value(Lang::Ru),
     }
     /// Writing or checking the extracted pack failed in the OS.
-    InstallExtract { detail: String = "‹d›".to_owned() } => Proportional {
-        en: detail.clone(),
-        ru: format!("не удалось распаковать пакет VB-CABLE: {detail}"),
+    InstallExtract { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: detail.value(Lang::En),
+        ru: format!("не удалось распаковать пакет VB-CABLE: {}", detail.value(Lang::Ru)),
     }
     /// The VB-CABLE setup could not be started.
-    InstallLaunch { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("cannot start the VB-CABLE setup: {detail}"),
-        ru: format!("не удалось запустить установщик VB-CABLE: {detail}"),
+    InstallLaunch { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("cannot start the VB-CABLE setup: {}", detail.value(Lang::En)),
+        ru: format!("не удалось запустить установщик VB-CABLE: {}", detail.value(Lang::Ru)),
     }
     /// Waiting for the VB-CABLE setup failed.
-    InstallLostTrack { detail: String = "‹d›".to_owned() } => Proportional {
-        en: format!("lost track of the VB-CABLE setup: {detail}"),
-        ru: format!("связь с установщиком VB-CABLE потеряна: {detail}"),
+    InstallLostTrack { detail: OsError = OsError::os("‹d›") } => Proportional {
+        en: format!("lost track of the VB-CABLE setup: {}", detail.value(Lang::En)),
+        ru: format!("связь с установщиком VB-CABLE потеряна: {}", detail.value(Lang::Ru)),
     }
     /// The build's driver manifest does not parse.
     InstallManifestBroken { detail: String = "‹d›".to_owned() } => Proportional {

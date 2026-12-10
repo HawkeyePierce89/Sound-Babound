@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
+use super::os_error::OsError;
 use super::{InstallerOs, LockedFile};
 use crate::lang::Lang;
 use crate::text::Text;
@@ -106,8 +107,7 @@ impl fmt::Display for NameProblem {
     }
 }
 
-/// Why a pack was refused. Wrapped in an `anyhow::Error`; tests find it with
-/// `downcast_ref`.
+/// Why a pack was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackError {
     NotAnArchive(String),
@@ -177,6 +177,37 @@ impl fmt::Display for PackError {
 
 impl std::error::Error for PackError {}
 
+/// Why [`extract`] or [`lock_and_verify`] failed: the pack was refused, or
+/// an OS call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractError {
+    Pack(PackError),
+    Os(OsError),
+}
+
+impl From<PackError> for ExtractError {
+    fn from(error: PackError) -> ExtractError {
+        ExtractError::Pack(error)
+    }
+}
+
+impl From<OsError> for ExtractError {
+    fn from(error: OsError) -> ExtractError {
+        ExtractError::Os(error)
+    }
+}
+
+impl fmt::Display for ExtractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExtractError::Pack(error) => error.fmt(f),
+            ExtractError::Os(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ExtractError {}
+
 /// The verified extraction: holds the directory locks and every file's
 /// locked handle until it drops.
 pub struct Verified {
@@ -205,7 +236,7 @@ pub fn extract(
     pack: &[u8],
     dir: &Path,
     limits: Limits,
-) -> anyhow::Result<Vec<Entry>> {
+) -> Result<Vec<Entry>, ExtractError> {
     let mut archive = open(pack)?;
     if archive.len() > limits.max_entries {
         return Err(PackError::TooManyEntries {
@@ -286,7 +317,7 @@ pub fn lock_and_verify(
     dir: &Path,
     entries: &[Entry],
     setup_name: &str,
-) -> anyhow::Result<Verified> {
+) -> Result<Verified, ExtractError> {
     let setup = entries
         .iter()
         .find(|e| matches!(e.kind, EntryKind::File { .. }) && e.name == setup_name)
@@ -567,10 +598,10 @@ mod tests {
         Setup { _tmp: tmp, os, dir }
     }
 
-    fn pack_error(error: anyhow::Error) -> PackError {
-        match error.downcast_ref::<PackError>() {
-            Some(e) => e.clone(),
-            None => panic!("not a PackError: {error:#}"),
+    fn pack_error(error: ExtractError) -> PackError {
+        match error {
+            ExtractError::Pack(e) => e,
+            ExtractError::Os(e) => panic!("not a PackError: {e}"),
         }
     }
 
@@ -929,11 +960,32 @@ mod tests {
 
     #[test]
     fn errors_read_as_sentences() {
-        let error = anyhow::Error::from(PackError::Modified("a.sys".to_owned()));
+        let error = ExtractError::from(PackError::Modified("a.sys".to_owned()));
         assert_eq!(
             error.to_string(),
             "the extracted file \"a.sys\" differs from the driver pack"
         );
+        let error = ExtractError::from(OsError::new(
+            crate::install::os_error::OsStep::Write(PathBuf::from("a.sys")),
+            "disk full",
+        ));
+        assert_eq!(error.to_string(), "cannot write a.sys: disk full");
+    }
+
+    #[test]
+    fn an_os_failure_is_not_a_pack_error() {
+        let s = setup("archive-os");
+        let failure = OsError::os(crate::install::fake::FAKE_OS_TEXT);
+        s.os.fail(crate::install::fake::Call::WriteNew, 1, failure.clone());
+        let error = extract(&s.os, &clean_pack(), &s.dir, Limits::PACK).unwrap_err();
+        assert_eq!(error, ExtractError::Os(failure.clone()));
+
+        let s = setup("archive-os-lock");
+        let bytes = clean_pack();
+        let entries = extract(&s.os, &bytes, &s.dir, Limits::PACK).unwrap();
+        s.os.fail(crate::install::fake::Call::OpenLocked, 0, failure.clone());
+        let error = lock_and_verify(&s.os, &bytes, &s.dir, &entries, SETUP).unwrap_err();
+        assert_eq!(error, ExtractError::Os(failure));
     }
 
     /// Every refused name and every pack error: the English is today's

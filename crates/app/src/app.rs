@@ -1654,6 +1654,7 @@ fn open_config_folder() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::OsError;
     use crate::text::Text;
 
     #[test]
@@ -2043,12 +2044,309 @@ mod tests {
         // The VB-CABLE step handler's log, in English.
         let event = InstallEvent {
             attempt: 2,
-            step: Step::Failed(FailReason::NoFolder("denied".to_owned())),
+            step: Step::Failed(FailReason::NoFolder(OsError::os("denied"))),
         };
         assert_eq!(
             capture_logs(|| log_install_step(&event)),
             ["ERROR the VB-CABLE install failed: no install folder: denied"]
         );
+    }
+
+    /// Every app-written context of the VB-CABLE runner's OS failures, run
+    /// through an attempt over the fake OS: the reason's English (today's
+    /// text), the English log line, the English block line and an
+    /// independently written Russian block line that holds no app-written
+    /// English, only the fake OS text and the paths.
+    #[test]
+    fn every_os_failure_of_the_vbcable_runner_logs_english_and_shows_the_window_s_language() {
+        use std::sync::Mutex;
+
+        use crate::install::ElevationOwner;
+        use crate::install::fake::{Call, FAKE_OS_TEXT, FakeOs, clean_pack, test_pin};
+        use crate::install::flow::{InstallState, InstallView, OfferNote};
+        use crate::install::os_error::OsStep;
+        use crate::test_support::{TempDir, capture_logs};
+        use crate::window::device_block;
+
+        const ROOT: &str = r"C:\Users\Тест\AppData\Local\sound-babound\vbcable-install";
+        const DIR: &str = r"C:\Users\Тест\AppData\Local\sound-babound\vbcable-install\attempt-1";
+        const SETUP: &str = r"C:\Users\Тест\AppData\Local\sound-babound\vbcable-install\attempt-1\VBCABLE_Setup_x64.exe";
+        let path = |text: &str| std::path::PathBuf::from(text);
+        let os = |what: OsStep| OsError::new(what, FAKE_OS_TEXT);
+        let bare = || OsError::os(FAKE_OS_TEXT);
+
+        // The call that fails (and its number), the error it gives, the
+        // reason the attempt fails with, its English and the Russian line.
+        type Case = (
+            Call,
+            usize,
+            OsError,
+            fn(OsError) -> FailReason,
+            String,
+            String,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                Call::LockMachine,
+                0,
+                bare(),
+                FailReason::Lock,
+                "cannot take the install lock: Access is denied. (os error 5)".to_owned(),
+                "Установка не удалась: не удалось занять блокировку установки: \
+                 Access is denied. (os error 5)"
+                    .to_owned(),
+            ),
+            (
+                Call::LockMachine,
+                0,
+                os(OsStep::CreateMutex),
+                FailReason::Lock,
+                "cannot take the install lock: cannot create the install mutex: \
+                 Access is denied. (os error 5)"
+                    .to_owned(),
+                "Установка не удалась: не удалось занять блокировку установки: \
+                 не удалось создать мьютекс установки: Access is denied. (os error 5)"
+                    .to_owned(),
+            ),
+            (
+                Call::LockMachine,
+                0,
+                OsError::app(OsStep::MutexNameNul),
+                FailReason::Lock,
+                "cannot take the install lock: the install mutex's name contains a NUL".to_owned(),
+                "Установка не удалась: не удалось занять блокировку установки: \
+                 имя мьютекса установки содержит символ NUL"
+                    .to_owned(),
+            ),
+            (
+                Call::WorkRoot,
+                0,
+                OsError::app(OsStep::NoLocalAppData),
+                FailReason::Cleanup,
+                "cannot clean up an earlier attempt: found no local app data directory".to_owned(),
+                "Установка не удалась: не удалось убрать следы прошлой попытки: \
+                 не найдена локальная папка данных приложений"
+                    .to_owned(),
+            ),
+            (
+                Call::WorkRoot,
+                1,
+                OsError::app(OsStep::NoLocalAppData),
+                FailReason::NoFolder,
+                "no install folder: found no local app data directory".to_owned(),
+                "Установка не удалась: нет папки для установки: \
+                 не найдена локальная папка данных приложений"
+                    .to_owned(),
+            ),
+            (
+                Call::WorkRoot,
+                1,
+                os(OsStep::Create(path(ROOT))),
+                FailReason::NoFolder,
+                format!("no install folder: cannot create {ROOT}: Access is denied. (os error 5)"),
+                format!(
+                    "Установка не удалась: нет папки для установки: не удалось создать {ROOT}: \
+                     Access is denied. (os error 5)"
+                ),
+            ),
+            (
+                Call::CreatePrivateDir,
+                0,
+                os(OsStep::Create(path(DIR))),
+                FailReason::CreateFolder,
+                format!(
+                    "cannot create the install folder: cannot create {DIR}: \
+                     Access is denied. (os error 5)"
+                ),
+                format!(
+                    "Установка не удалась: не удалось создать папку для установки: \
+                     не удалось создать {DIR}: Access is denied. (os error 5)"
+                ),
+            ),
+            (
+                Call::CreatePrivateDir,
+                1,
+                bare(),
+                FailReason::Extract,
+                "Access is denied. (os error 5)".to_owned(),
+                "Установка не удалась: не удалось распаковать пакет VB-CABLE: \
+                 Access is denied. (os error 5)"
+                    .to_owned(),
+            ),
+            (
+                Call::WriteNew,
+                0,
+                os(OsStep::Write(path(SETUP))),
+                FailReason::Extract,
+                format!("cannot write {SETUP}: Access is denied. (os error 5)"),
+                format!(
+                    "Установка не удалась: не удалось распаковать пакет VB-CABLE: \
+                     не удалось записать {SETUP}: Access is denied. (os error 5)"
+                ),
+            ),
+            (
+                Call::WriteNew,
+                0,
+                os(OsStep::Create(path(SETUP))),
+                FailReason::Extract,
+                format!("cannot create {SETUP}: Access is denied. (os error 5)"),
+                format!(
+                    "Установка не удалась: не удалось распаковать пакет VB-CABLE: \
+                     не удалось создать {SETUP}: Access is denied. (os error 5)"
+                ),
+            ),
+            (
+                Call::OpenLocked,
+                0,
+                os(OsStep::Open(path(SETUP))),
+                FailReason::Extract,
+                format!("cannot open {SETUP}: Access is denied. (os error 5)"),
+                format!(
+                    "Установка не удалась: не удалось распаковать пакет VB-CABLE: \
+                     не удалось открыть {SETUP}: Access is denied. (os error 5)"
+                ),
+            ),
+            (
+                Call::LockDir,
+                0,
+                os(OsStep::Read(path(DIR))),
+                FailReason::Extract,
+                format!("cannot read {DIR}: Access is denied. (os error 5)"),
+                format!(
+                    "Установка не удалась: не удалось распаковать пакет VB-CABLE: \
+                     не удалось прочитать {DIR}: Access is denied. (os error 5)"
+                ),
+            ),
+            (
+                Call::LockDir,
+                0,
+                OsError::app(OsStep::NotPlainDir(path(DIR))),
+                FailReason::Extract,
+                format!("{DIR} is not a plain directory"),
+                format!(
+                    "Установка не удалась: не удалось распаковать пакет VB-CABLE: \
+                     {DIR} не является обычной папкой"
+                ),
+            ),
+            (
+                Call::LaunchElevated,
+                0,
+                bare(),
+                FailReason::Launch,
+                "cannot start the VB-CABLE setup: Access is denied. (os error 5)".to_owned(),
+                "Установка не удалась: не удалось запустить установщик VB-CABLE: \
+                 Access is denied. (os error 5)"
+                    .to_owned(),
+            ),
+            (
+                Call::LaunchElevated,
+                0,
+                OsError::app(OsStep::PathHasNul(path(SETUP))),
+                FailReason::Launch,
+                format!("cannot start the VB-CABLE setup: {SETUP} contains a NUL"),
+                format!(
+                    "Установка не удалась: не удалось запустить установщик VB-CABLE: \
+                     {SETUP} содержит символ NUL"
+                ),
+            ),
+            (
+                Call::LaunchElevated,
+                0,
+                OsError::app(OsStep::ArgsHaveNul),
+                FailReason::Launch,
+                "cannot start the VB-CABLE setup: the setup arguments contain a NUL".to_owned(),
+                "Установка не удалась: не удалось запустить установщик VB-CABLE: \
+                 аргументы установщика содержат символ NUL"
+                    .to_owned(),
+            ),
+            (
+                Call::LaunchElevated,
+                0,
+                OsError::app(OsStep::NoProcess),
+                FailReason::Launch,
+                "cannot start the VB-CABLE setup: the VB-CABLE setup started no process".to_owned(),
+                "Установка не удалась: не удалось запустить установщик VB-CABLE: \
+                 установщик VB-CABLE не запустил процесс"
+                    .to_owned(),
+            ),
+            (
+                Call::Wait,
+                0,
+                os(OsStep::Wait),
+                FailReason::LostTrack,
+                "lost track of the VB-CABLE setup: waiting for the VB-CABLE setup failed: \
+                 Access is denied. (os error 5)"
+                    .to_owned(),
+                "Установка не удалась: связь с установщиком VB-CABLE потеряна: \
+                 не удалось дождаться завершения установщика VB-CABLE: \
+                 Access is denied. (os error 5)"
+                    .to_owned(),
+            ),
+            (
+                Call::Wait,
+                0,
+                os(OsStep::ExitCode),
+                FailReason::LostTrack,
+                "lost track of the VB-CABLE setup: cannot read the VB-CABLE setup's exit code: \
+                 Access is denied. (os error 5)"
+                    .to_owned(),
+                "Установка не удалась: связь с установщиком VB-CABLE потеряна: \
+                 не удалось прочитать код завершения установщика VB-CABLE: \
+                 Access is denied. (os error 5)"
+                    .to_owned(),
+            ),
+        ];
+        for (call, nth, error, reason, english, russian) in cases {
+            let tmp = TempDir::new("app-os-failure");
+            let fake = FakeOs::new(tmp.path());
+            fake.fail(call, nth, error.clone());
+            let steps = Mutex::new(Vec::new());
+            runner::attempt(
+                &fake,
+                &clean_pack(),
+                &test_pin(),
+                &ElevationOwner::new(),
+                1,
+                &|e: InstallEvent| steps.lock().unwrap().push(e.step),
+            );
+            let steps = steps.into_inner().unwrap();
+            let failure = steps.last().cloned().unwrap();
+            assert_eq!(
+                failure,
+                Step::Failed(reason(error.clone())),
+                "{call:?} {error}"
+            );
+            assert!(fake.launches().len() <= 1, "{call:?}");
+            assert!(!fake.machine_locked(), "{call:?}");
+            let Step::Failed(failure) = failure else {
+                unreachable!()
+            };
+            assert_eq!(failure.to_string(), english, "{call:?}");
+
+            let event = InstallEvent {
+                attempt: 1,
+                step: Step::Failed(failure.clone()),
+            };
+            assert_eq!(
+                capture_logs(|| log_install_step(&event)),
+                [format!("ERROR the VB-CABLE install failed: {english}")],
+                "{call:?}"
+            );
+            let view = InstallView {
+                state: InstallState::Offer {
+                    note: OfferNote::Failed(failure),
+                },
+                running: false,
+            };
+            for (lang, expected) in [
+                (Lang::En, format!("The installation failed: {english}")),
+                (Lang::Ru, russian.clone()),
+            ] {
+                let lines = device_block::install_lines(&view, lang);
+                assert_eq!(lines.lines.len(), 1, "{call:?} {lang:?}");
+                assert_eq!(lines.lines[0].text, expected, "{call:?} {lang:?}");
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! `TempDir`): files and directories are real, the locks and the elevated
 //! launch are recorded.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::os_error::{OsError, OsStep};
 use super::pin::Pin;
 use super::{InstallerOs, LaunchError, LockedFile, RemoveOutcome, RunningInstaller};
 
 /// The setup program's name in [`test_pin`] and [`clean_pack`].
 pub const SETUP: &str = "VBCABLE_Setup_x64.exe";
+
+/// An OS error's text for the tests' injected failures, as Windows words
+/// one.
+pub const FAKE_OS_TEXT: &str = "Access is denied. (os error 5)";
+
+/// The OS text of creating a directory that is already there, as Windows
+/// words it.
+pub const ALREADY_EXISTS_TEXT: &str =
+    "Cannot create a file when that file already exists. (os error 183)";
+
+/// A call of the fake an injected failure can hit ([`FakeOs::fail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Call {
+    LockMachine,
+    WorkRoot,
+    CreatePrivateDir,
+    WriteNew,
+    OpenLocked,
+    LockDir,
+    LaunchElevated,
+    /// [`RunningInstaller::wait`] of a launched setup.
+    Wait,
+}
 
 /// A pin naming [`SETUP`] and `-i -h` (the runner never checks the length
 /// and hash: the pack was checked when it was embedded).
@@ -74,7 +98,7 @@ pub enum Launch {
     /// The user dismisses the UAC prompt.
     Cancelled,
     /// The launch fails.
-    Fails(String),
+    Fails(OsError),
 }
 
 type Hook = Box<dyn FnMut(&Path) + Send>;
@@ -95,6 +119,10 @@ struct State {
     /// The attempt directory exists already (someone else's): creating it
     /// fails, and the directory is left there.
     dir_taken: bool,
+    /// How many times each call ran.
+    calls: HashMap<Call, usize>,
+    /// The failures to give: the call and its number (from 0).
+    failures: HashMap<(Call, usize), OsError>,
 }
 
 /// The fake. Clones share their state, so a test keeps one to inspect what
@@ -125,6 +153,8 @@ impl FakeOs {
                 removed: Vec::new(),
                 held: Vec::new(),
                 dir_taken: false,
+                calls: HashMap::new(),
+                failures: HashMap::new(),
             })),
             machine_locked: Arc::new(AtomicBool::new(false)),
         }
@@ -140,6 +170,25 @@ impl FakeOs {
         Hold {
             state: self.state.clone(),
             path: path.to_path_buf(),
+        }
+    }
+
+    /// Makes call number `nth` (from 0, counted over the fake's whole life
+    /// and its clones) of `call` fail with `error`, as the Windows
+    /// implementation's would, before it does anything.
+    pub fn fail(&self, call: Call, nth: usize, error: OsError) {
+        self.state().failures.insert((call, nth), error);
+    }
+
+    /// Counts a call of `call` and gives its injected failure, if any.
+    fn injected(&self, call: Call) -> Result<(), OsError> {
+        let mut state = self.state();
+        let count = state.calls.entry(call).or_insert(0);
+        let nth = *count;
+        *count += 1;
+        match state.failures.remove(&(call, nth)) {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -253,46 +302,62 @@ impl Drop for MachineLock {
     }
 }
 
-struct Running(Option<Receiver<u32>>, u32);
+struct Running {
+    os: FakeOs,
+    exit: Option<Receiver<u32>>,
+    code: u32,
+}
 
 impl RunningInstaller for Running {
-    fn wait(self: Box<Self>) -> anyhow::Result<u32> {
-        match self.0 {
-            Some(exit) => Ok(exit.recv()?),
-            None => Ok(self.1),
+    fn wait(self: Box<Self>) -> Result<u32, OsError> {
+        self.os.injected(Call::Wait)?;
+        match self.exit {
+            Some(exit) => exit.recv().map_err(|e| OsError::new(OsStep::Wait, e)),
+            None => Ok(self.code),
         }
     }
 }
 
 impl InstallerOs for FakeOs {
-    fn lock_machine(&self) -> anyhow::Result<Option<Box<dyn Send>>> {
+    fn lock_machine(&self) -> Result<Option<Box<dyn Send>>, OsError> {
+        self.injected(Call::LockMachine)?;
         if self.state().machine_busy || self.machine_locked.swap(true, Ordering::SeqCst) {
             return Ok(None);
         }
         Ok(Some(Box::new(MachineLock(self.machine_locked.clone()))))
     }
 
-    fn work_root(&self) -> anyhow::Result<PathBuf> {
+    fn work_root(&self) -> Result<PathBuf, OsError> {
+        self.injected(Call::WorkRoot)?;
         Ok(self.root.clone())
     }
 
-    fn create_private_dir(&self, path: &Path) -> anyhow::Result<()> {
+    fn create_private_dir(&self, path: &Path) -> Result<(), OsError> {
+        self.injected(Call::CreatePrivateDir)?;
+        let create = |e| OsError::new(OsStep::Create(path.to_path_buf()), e);
         if self.state().dir_taken {
-            std::fs::create_dir(path)?;
-            std::fs::write(path.join("theirs"), b"not ours")?;
-            anyhow::bail!("{} already exists", path.display());
+            std::fs::create_dir(path).map_err(create)?;
+            std::fs::write(path.join("theirs"), b"not ours").map_err(create)?;
+            return Err(create(std::io::Error::other(ALREADY_EXISTS_TEXT)));
         }
-        Ok(std::fs::create_dir(path)?)
+        std::fs::create_dir(path).map_err(create)
     }
 
-    fn write_new(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        file.write_all(bytes)?;
-        Ok(())
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> Result<(), OsError> {
+        self.injected(Call::WriteNew)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| OsError::new(OsStep::Create(path.to_path_buf()), e))?;
+        file.write_all(bytes)
+            .map_err(|e| OsError::new(OsStep::Write(path.to_path_buf()), e))
     }
 
-    fn open_locked(&self, path: &Path) -> anyhow::Result<Box<dyn LockedFile>> {
-        let file = File::open(path)?;
+    fn open_locked(&self, path: &Path) -> Result<Box<dyn LockedFile>, OsError> {
+        self.injected(Call::OpenLocked)?;
+        let file =
+            File::open(path).map_err(|e| OsError::new(OsStep::Open(path.to_path_buf()), e))?;
         self.state().opened.push(path.to_path_buf());
         Ok(Box::new(HeldFile {
             file,
@@ -300,15 +365,18 @@ impl InstallerOs for FakeOs {
         }))
     }
 
-    fn lock_dir(&self, path: &Path) -> anyhow::Result<Box<dyn Send>> {
+    fn lock_dir(&self, path: &Path) -> Result<Box<dyn Send>, OsError> {
+        self.injected(Call::LockDir)?;
         // The hook runs without the state's lock, so it may use the fake.
         let hook = self.state().before_lock.take();
         if let Some(mut hook) = hook {
             hook(path);
             self.state().before_lock = Some(hook);
         }
-        if !path.is_dir() {
-            anyhow::bail!("{} is not a directory", path.display());
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|e| OsError::new(OsStep::Open(path.to_path_buf()), e))?;
+        if !metadata.is_dir() {
+            return Err(OsError::app(OsStep::NotPlainDir(path.to_path_buf())));
         }
         self.state().locked_dirs.push(path.to_path_buf());
         Ok(Box::new(self.hold(path)))
@@ -321,16 +389,26 @@ impl InstallerOs for FakeOs {
         dir: &Path,
         owner: Option<isize>,
     ) -> Result<Box<dyn RunningInstaller>, LaunchError> {
+        self.injected(Call::LaunchElevated)
+            .map_err(LaunchError::Other)?;
         let mut state = self.state();
         state
             .launches
             .push((exe.to_path_buf(), args.to_owned(), dir.to_path_buf()));
         state.owners.push(owner);
         match std::mem::replace(&mut state.launch, Launch::Exits(0)) {
-            Launch::Exits(code) => Ok(Box::new(Running(None, code))),
-            Launch::WaitsFor(exit) => Ok(Box::new(Running(Some(exit), 0))),
+            Launch::Exits(code) => Ok(Box::new(Running {
+                os: self.clone(),
+                exit: None,
+                code,
+            })),
+            Launch::WaitsFor(exit) => Ok(Box::new(Running {
+                os: self.clone(),
+                exit: Some(exit),
+                code: 0,
+            })),
             Launch::Cancelled => Err(LaunchError::Cancelled),
-            Launch::Fails(reason) => Err(LaunchError::Other(reason)),
+            Launch::Fails(error) => Err(LaunchError::Other(error)),
         }
     }
 
@@ -378,10 +456,10 @@ mod tests {
             os.launch_elevated(exe, "-i", dir, None),
             Err(LaunchError::Cancelled)
         ));
-        os.set_launch(Launch::Fails("no".to_owned()));
+        os.set_launch(Launch::Fails(OsError::os("no")));
         assert!(matches!(
             os.launch_elevated(exe, "-i", dir, None),
-            Err(LaunchError::Other(reason)) if reason == "no"
+            Err(LaunchError::Other(reason)) if reason == OsError::os("no")
         ));
         os.set_launch(Launch::Exits(3));
         assert_eq!(
@@ -435,5 +513,68 @@ mod tests {
         drop(handle);
         assert_eq!(os.remove_dir(&dir), RemoveOutcome::Removed);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn errors_have_the_production_types() {
+        let tmp = TempDir::new("fake-os-errors");
+        let os = FakeOs::new(tmp.path());
+        let dir = os.work_root().unwrap().join("attempt");
+        os.create_private_dir(&dir).unwrap();
+        let err = os.create_private_dir(&dir).unwrap_err();
+        assert_eq!(err.what, OsStep::Create(dir.clone()));
+        assert!(err.os.is_some());
+        os.write_new(&dir.join("a"), b"1").unwrap();
+        let err = os.write_new(&dir.join("a"), b"2").unwrap_err();
+        assert_eq!(err.what, OsStep::Create(dir.join("a")));
+        let err = os.open_locked(&dir.join("missing")).err().unwrap();
+        assert_eq!(err.what, OsStep::Open(dir.join("missing")));
+        let err = os.lock_dir(&dir.join("a")).err().unwrap();
+        assert_eq!(err, OsError::app(OsStep::NotPlainDir(dir.join("a"))));
+        let err = os.lock_dir(&dir.join("missing")).err().unwrap();
+        assert_eq!(err.what, OsStep::Open(dir.join("missing")));
+
+        os.set_dir_taken(true);
+        let taken = dir.join("taken");
+        assert_eq!(
+            os.create_private_dir(&taken).unwrap_err(),
+            OsError::new(OsStep::Create(taken), ALREADY_EXISTS_TEXT)
+        );
+
+        let (exit, recv) = std::sync::mpsc::channel::<u32>();
+        drop(exit);
+        os.set_launch(Launch::WaitsFor(recv));
+        let running = os
+            .launch_elevated(Path::new("s.exe"), "", &dir, None)
+            .ok()
+            .unwrap();
+        assert_eq!(running.wait().unwrap_err().what, OsStep::Wait);
+    }
+
+    #[test]
+    fn an_injected_failure_hits_only_its_call_number() {
+        let tmp = TempDir::new("fake-os-inject");
+        let os = FakeOs::new(tmp.path());
+        let failure = OsError::os(FAKE_OS_TEXT);
+        os.fail(Call::WorkRoot, 1, failure.clone());
+        assert!(os.work_root().is_ok());
+        assert_eq!(os.work_root(), Err(failure.clone()));
+        assert!(os.work_root().is_ok());
+
+        os.fail(Call::LockMachine, 0, failure.clone());
+        assert_eq!(os.lock_machine().err(), Some(failure.clone()));
+        assert!(!os.machine_locked());
+
+        os.fail(Call::LaunchElevated, 0, failure.clone());
+        let (exe, dir) = (Path::new("setup.exe"), tmp.path());
+        assert!(matches!(
+            os.launch_elevated(exe, "-i", dir, None),
+            Err(LaunchError::Other(e)) if e == failure
+        ));
+        assert!(os.launches().is_empty());
+
+        os.fail(Call::Wait, 0, failure.clone());
+        let running = os.launch_elevated(exe, "-i", dir, None).ok().unwrap();
+        assert_eq!(running.wait(), Err(failure));
     }
 }

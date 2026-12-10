@@ -438,6 +438,7 @@ fn capitalized(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::OsError;
     use crate::install::driver::{Excerpt, TxStep, UnknownCause};
     use crate::install::fail::FailReason;
     use crate::test_support::en;
@@ -731,9 +732,9 @@ mod tests {
     fn a_failure_shows_its_reason_as_a_problem() {
         let lines = install_lines(&view_of(
             InstallState::Offer {
-                note: OfferNote::Failed(FailReason::Extract(
-                    "VB-CABLE setup exited with code 3".to_owned(),
-                )),
+                note: OfferNote::Failed(FailReason::Extract(OsError::os(
+                    "VB-CABLE setup exited with code 3",
+                ))),
             },
             false,
         ));
@@ -881,7 +882,7 @@ mod tests {
                 note: OfferNote::None,
             },
             InstallState::Offer {
-                note: OfferNote::Failed(FailReason::Extract("x".to_owned())),
+                note: OfferNote::Failed(FailReason::Extract(OsError::os("x"))),
             },
             InstallState::Offer {
                 note: OfferNote::Exited(1),
@@ -1105,9 +1106,9 @@ mod tests {
             ),
             (InstallState::RestartNeeded, vec![Warning], CardTone::Warn),
             (
-                offer(OfferNote::Failed(FailReason::Extract(
-                    "disk full".to_owned(),
-                ))),
+                offer(OfferNote::Failed(FailReason::Extract(OsError::os(
+                    "disk full",
+                )))),
                 vec![Problem],
                 CardTone::Danger,
             ),
@@ -1405,9 +1406,9 @@ mod tests {
         let cases = [
             (offer(OfferNote::None), Vec::new()),
             (
-                offer(OfferNote::Failed(FailReason::Extract(
-                    "no install folder: denied".to_owned(),
-                ))),
+                offer(OfferNote::Failed(FailReason::Extract(OsError::os(
+                    "no install folder: denied",
+                )))),
                 one(
                     "The installation failed: no install folder: denied",
                     LineKind::Problem,
@@ -1552,7 +1553,9 @@ mod tests {
             (offer(OfferNote::None), Vec::new()),
             (InstallState::Installed { enable: None }, Vec::new()),
             (
-                offer(OfferNote::Failed(FailReason::NoFolder("denied".to_owned()))),
+                offer(OfferNote::Failed(FailReason::NoFolder(OsError::os(
+                    "denied",
+                )))),
                 one(
                     "Установка не удалась: нет папки для установки: denied",
                     LineKind::Problem,

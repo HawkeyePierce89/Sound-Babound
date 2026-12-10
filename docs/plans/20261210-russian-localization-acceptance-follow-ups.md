@@ -314,7 +314,7 @@ translated stay as they are. There are six areas:
   `crates/app/src/window/device_block.rs` (tests),
   `crates/app/src/app.rs` (tests)
 
-- [ ] Add the typed `OsError { what: OsStep, os: Option<String> }` (`Clone`,
+- [x] Add the typed `OsError { what: OsStep, os: Option<String> }` (`Clone`,
   `Eq`) in `install/`. Each `OsStep` is one app-written context, with its
   path where it has one:
   - `CreateMutex`: "cannot create the install mutex";
@@ -328,31 +328,31 @@ translated stay as they are. There are six areas:
   - `Wait`: "waiting for the VB-CABLE setup failed";
   - `ExitCode`: "cannot read the VB-CABLE setup's exit code";
   - `Os`: a bare OS error with no app layer.
-- [ ] Make its `Display` exactly today's `{:#}` text (`<context>: <os text>`,
+- [x] Make its `Display` exactly today's `{:#}` text (`<context>: <os text>`,
   the context alone, or the OS text alone), and give it a `text()` and a
   `TextValue` and `Probe` impl. Each step is a new catalogue entry, with the
   path and the OS text as they are.
-- [ ] Switch the `InstallerOs` methods, `RunningInstaller::wait` and
+- [x] Switch the `InstallerOs` methods, `RunningInstaller::wait` and
   `LaunchError::Other` from `anyhow`/`String` to `OsError`.
   - `platform::launch_error` wraps the shell's error text as a bare `Os`
     error.
   - `windows_installer.rs` builds every error it returns today as the
     matching `OsError`.
-- [ ] Have `archive::extract` and `lock_and_verify` return a typed
+- [x] Have `archive::extract` and `lock_and_verify` return a typed
   `enum ExtractError { Pack(PackError), Os(OsError) }` in place of `anyhow`
   and `downcast_ref`.
-- [ ] Have `runner.rs`'s `remove_leftovers` and `attempt_dirs` give
+- [x] Have `runner.rs`'s `remove_leftovers` and `attempt_dirs` give
   `OsError`. `read_dir` and the entry errors are bare `Os`.
-- [ ] Change `FailReason::{Lock, Cleanup, NoFolder, CreateFolder, Extract,
+- [x] Change `FailReason::{Lock, Cleanup, NoFolder, CreateFolder, Extract,
   Launch, LostTrack}` to hold `OsError`. Their entries render the detail in
   the UI language.
   - `Extract`'s English keeps showing the detail with no outer prefix; its
     Russian keeps its prefix.
   - The cleanup's warnings keep their English through `Display`.
-- [ ] Make `FakeOs` return the same `OsError` types as production. Add
+- [x] Make `FakeOs` return the same `OsError` types as production. Add
   injection: a failure for a given call (each `InstallerOs` method and
   `wait`) with a given `OsError`, and a fake OS text.
-- [ ] Add runner tests over `FakeOs`. For each distinct app-written context,
+- [x] Add runner tests over `FakeOs`. For each distinct app-written context,
   at least:
   - a bare OS error;
   - a path with an OS error (create, write, open, read);
@@ -373,8 +373,8 @@ translated stay as they are. There are six areas:
   - the exact English block line, through `device_block::install_lines`;
   - an independently written Russian block line that holds no app-written
     English, only the fake OS text and paths.
-- [ ] Update the `fail.rs` cases to the typed details, with the same English.
-- [ ] Run `cargo test --workspace`, and
+- [x] Update the `fail.rs` cases to the typed details, with the same English.
+- [x] Run `cargo test --workspace`, and
   `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`.
   Both must be clean.
 

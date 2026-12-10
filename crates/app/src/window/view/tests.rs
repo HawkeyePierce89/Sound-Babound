@@ -16,6 +16,7 @@ use crate::config_edit::EntryTarget;
 use crate::controller::{ConfigState, Refusal, Revision};
 use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
 use crate::hotkeys;
+use crate::install::OsError;
 use crate::install::driver::{TxStep, UnknownCause};
 use crate::install::driver_flow::{Cleanup, DriverEvent, DriverFlow, DriverStep, RestartRequest};
 use crate::install::fail::FailReason;
@@ -1817,9 +1818,9 @@ fn every_install_state() -> Vec<InstallState> {
             note: OfferNote::None,
         },
         InstallState::Offer {
-            note: OfferNote::Failed(FailReason::Extract(
-                "VB-CABLE setup exited with code 1".to_owned(),
-            )),
+            note: OfferNote::Failed(FailReason::Extract(OsError::os(
+                "VB-CABLE setup exited with code 1",
+            ))),
         },
         InstallState::Offer {
             note: OfferNote::Exited(1),

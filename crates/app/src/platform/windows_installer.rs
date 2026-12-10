@@ -22,7 +22,6 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, anyhow};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -40,7 +39,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
-use crate::install::{InstallerOs, LaunchError, LockedFile, RemoveOutcome, RunningInstaller};
+use crate::install::os_error::OsStep;
+use crate::install::{
+    InstallerOs, LaunchError, LockedFile, OsError, RemoveOutcome, RunningInstaller,
+};
 
 /// The install's OS calls on this machine.
 pub fn installer_os() -> Option<Box<dyn InstallerOs>> {
@@ -54,9 +56,9 @@ impl InstallerOs for WindowsInstaller {
     /// A named mutex in the global namespace, held by existence: whoever
     /// created it holds the lock until its handle closes (the guard drops,
     /// or the process ends). Nobody ever waits on it.
-    fn lock_machine(&self) -> anyhow::Result<Option<Box<dyn Send>>> {
+    fn lock_machine(&self) -> Result<Option<Box<dyn Send>>, OsError> {
         let name = super::nul_terminated(super::INSTALL_MUTEX.encode_utf16())
-            .context("the install mutex's name contains a NUL")?;
+            .ok_or_else(|| OsError::app(OsStep::MutexNameNul))?;
         // SAFETY: the name is NUL-terminated and outlives the call; no
         // security attributes means the default ones.
         let created = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
@@ -70,67 +72,67 @@ impl InstallerOs for WindowsInstaller {
                 Ok((!existed).then(|| Box::new(handle) as Box<dyn Send>))
             }
             Err(err) if super::install_lock_busy(super::win32_code_of(err.code().0)) => Ok(None),
-            Err(err) => Err(anyhow!(err).context("cannot create the install mutex")),
+            Err(err) => Err(OsError::new(OsStep::CreateMutex, err)),
         }
     }
 
     /// `%LOCALAPPDATA%\sound-babound\vbcable-install`; not created here, so
     /// the startup cleanup creates nothing.
-    fn work_root(&self) -> anyhow::Result<PathBuf> {
-        let local = dirs::data_local_dir().context("found no local app data directory")?;
+    fn work_root(&self) -> Result<PathBuf, OsError> {
+        let local = dirs::data_local_dir().ok_or_else(|| OsError::app(OsStep::NoLocalAppData))?;
         Ok(super::install_work_root(&local))
     }
 
     /// `CreateDirectoryW`, which fails if the directory exists; its parents
     /// (the work root) are created first if missing.
-    fn create_private_dir(&self, path: &Path) -> anyhow::Result<()> {
+    fn create_private_dir(&self, path: &Path) -> Result<(), OsError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
+                .map_err(|e| OsError::new(OsStep::Create(parent.to_path_buf()), e))?;
         }
-        std::fs::create_dir(path).with_context(|| format!("cannot create {}", path.display()))
+        std::fs::create_dir(path).map_err(|e| OsError::new(OsStep::Create(path.to_path_buf()), e))
     }
 
     /// `CREATE_NEW`, which fails if the file exists.
-    fn write_new(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> Result<(), OsError> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
-            .with_context(|| format!("cannot create {}", path.display()))?;
+            .map_err(|e| OsError::new(OsStep::Create(path.to_path_buf()), e))?;
         file.write_all(bytes)
-            .with_context(|| format!("cannot write {}", path.display()))
+            .map_err(|e| OsError::new(OsStep::Write(path.to_path_buf()), e))
     }
 
     /// `CreateFileW(GENERIC_READ, FILE_SHARE_READ)`: others can read the
     /// file, but neither write it nor delete or rename it. A reparse point
     /// is opened as itself, so a link in place of a file reads as no data
     /// and fails the byte comparison.
-    fn open_locked(&self, path: &Path) -> anyhow::Result<Box<dyn LockedFile>> {
+    fn open_locked(&self, path: &Path) -> Result<Box<dyn LockedFile>, OsError> {
         let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)
-            .with_context(|| format!("cannot open {}", path.display()))?;
+            .map_err(|e| OsError::new(OsStep::Open(path.to_path_buf()), e))?;
         Ok(Box::new(file))
     }
 
     /// The directory opened (`FILE_FLAG_BACKUP_SEMANTICS`) with read access
     /// and without `FILE_SHARE_DELETE`, so nobody can delete or rename it
     /// while the handle lives. It must be a plain directory, not a link.
-    fn lock_dir(&self, path: &Path) -> anyhow::Result<Box<dyn Send>> {
+    fn lock_dir(&self, path: &Path) -> Result<Box<dyn Send>, OsError> {
         let dir = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)
-            .with_context(|| format!("cannot open {}", path.display()))?;
+            .map_err(|e| OsError::new(OsStep::Open(path.to_path_buf()), e))?;
         let metadata = dir
             .metadata()
-            .with_context(|| format!("cannot read {}", path.display()))?;
+            .map_err(|e| OsError::new(OsStep::Read(path.to_path_buf()), e))?;
         if !metadata.is_dir() {
-            anyhow::bail!("{} is not a plain directory", path.display());
+            return Err(OsError::app(OsStep::NotPlainDir(path.to_path_buf())));
         }
         Ok(Box::new(dir))
     }
@@ -145,11 +147,10 @@ impl InstallerOs for WindowsInstaller {
         dir: &Path,
         owner: Option<isize>,
     ) -> Result<Box<dyn RunningInstaller>, LaunchError> {
-        let other = |err: anyhow::Error| LaunchError::Other(format!("{err:#}"));
-        let file = wide_path(exe).map_err(other)?;
-        let directory = wide_path(dir).map_err(other)?;
+        let file = wide_path(exe).map_err(LaunchError::Other)?;
+        let directory = wide_path(dir).map_err(LaunchError::Other)?;
         let parameters = super::nul_terminated(args.encode_utf16())
-            .ok_or_else(|| LaunchError::Other("the setup arguments contain a NUL".to_owned()))?;
+            .ok_or_else(|| LaunchError::Other(OsError::app(OsStep::ArgsHaveNul)))?;
         // The shell may hand the verb to a COM extension, so the thread
         // needs an apartment (the runner's thread has none of its own).
         let _apartment = Apartment::enter();
@@ -175,9 +176,7 @@ impl InstallerOs for WindowsInstaller {
             ));
         }
         if info.hProcess.is_invalid() {
-            return Err(LaunchError::Other(
-                "the VB-CABLE setup started no process".to_owned(),
-            ));
+            return Err(LaunchError::Other(OsError::app(OsStep::NoProcess)));
         }
         Ok(Box::new(ElevatedSetup(owned(info.hProcess))))
     }
@@ -275,20 +274,17 @@ struct ElevatedSetup(OwnedHandle);
 
 impl RunningInstaller for ElevatedSetup {
     /// `WaitForSingleObject`, then `GetExitCodeProcess`.
-    fn wait(self: Box<Self>) -> anyhow::Result<u32> {
+    fn wait(self: Box<Self>) -> Result<u32, OsError> {
         let process = HANDLE(self.0.as_raw_handle());
         // SAFETY: the process handle is open until `self` drops.
         let waited = unsafe { WaitForSingleObject(process, INFINITE) };
         if waited != WAIT_OBJECT_0 {
-            anyhow::bail!(
-                "waiting for the VB-CABLE setup failed: {}",
-                io::Error::last_os_error()
-            );
+            return Err(OsError::new(OsStep::Wait, io::Error::last_os_error()));
         }
         let mut code = 0;
         // SAFETY: the handle is open, and the out pointer is a live local.
         unsafe { GetExitCodeProcess(process, &mut code) }
-            .context("cannot read the VB-CABLE setup's exit code")?;
+            .map_err(|e| OsError::new(OsStep::ExitCode, e))?;
         Ok(code)
     }
 }
@@ -321,9 +317,9 @@ impl Drop for Apartment {
 }
 
 /// `path` as a NUL-terminated UTF-16 string; an error for a path with a NUL.
-fn wide_path(path: &Path) -> anyhow::Result<Vec<u16>> {
+fn wide_path(path: &Path) -> Result<Vec<u16>, OsError> {
     super::nul_terminated(path.as_os_str().encode_wide())
-        .with_context(|| format!("{} contains a NUL", path.display()))
+        .ok_or_else(|| OsError::app(OsStep::PathHasNul(path.to_path_buf())))
 }
 
 /// Takes ownership of a handle a Win32 call returned.

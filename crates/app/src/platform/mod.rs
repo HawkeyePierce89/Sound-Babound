@@ -428,13 +428,14 @@ fn install_lock_busy(code: Option<i32>) -> bool {
     matches!(code, Some(win32::ALREADY_EXISTS | win32::ACCESS_DENIED))
 }
 
-/// A failed elevated launch: `ERROR_CANCELLED` is the dismissed UAC prompt.
+/// A failed elevated launch: `ERROR_CANCELLED` is the dismissed UAC prompt;
+/// any other failure is the shell's error text, a bare OS error.
 #[cfg(any(target_os = "windows", test))]
 fn launch_error(code: Option<i32>, text: &str) -> crate::install::LaunchError {
-    use crate::install::LaunchError;
+    use crate::install::{LaunchError, OsError};
     match code {
         Some(win32::CANCELLED) => LaunchError::Cancelled,
-        _ => LaunchError::Other(text.to_owned()),
+        _ => LaunchError::Other(OsError::os(text)),
     }
 }
 
@@ -1144,19 +1145,23 @@ mod tests {
 
     #[test]
     fn only_a_cancelled_launch_is_a_dismissed_prompt() {
-        use crate::install::LaunchError;
+        use crate::install::os_error::OsStep;
+        use crate::install::{LaunchError, OsError};
         assert_eq!(
             launch_error(Some(win32::CANCELLED), "cancelled"),
             LaunchError::Cancelled
         );
         assert_eq!(
             launch_error(Some(win32::ACCESS_DENIED), "denied"),
-            LaunchError::Other("denied".to_owned())
+            LaunchError::Other(OsError::os("denied"))
         );
-        assert_eq!(
-            launch_error(None, "odd"),
-            LaunchError::Other("odd".to_owned())
-        );
+        let odd = launch_error(None, "odd");
+        assert_eq!(odd, LaunchError::Other(OsError::os("odd")));
+        let LaunchError::Other(error) = odd else {
+            panic!("not a failure");
+        };
+        assert_eq!(error.what, OsStep::Os);
+        assert_eq!(error.to_string(), "odd");
     }
 
     #[test]

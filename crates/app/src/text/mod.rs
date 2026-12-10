@@ -14,6 +14,7 @@ use babound_engine::{BackendDetail, BuildError, BuildErrorKind, DeviceName};
 
 use crate::install::driver::{Excerpt, TxStep};
 use crate::install::manifest::{Mismatch, MismatchKind};
+use crate::install::os_error::OsError;
 use crate::lang::Lang;
 
 /// Declares the catalogue: one `Text` enum, its `render`, and the test-only
@@ -203,6 +204,14 @@ impl TextValue for Box<Text> {
     }
 }
 
+/// An OS failure of the install: the app's words in the language, the
+/// path and the OS's text as they are.
+impl TextValue for OsError {
+    fn value(&self, lang: Lang) -> String {
+        self.text().render(lang)
+    }
+}
+
 /// A device's name as the backend gives it, shown as it is; a device
 /// without one in the language's words.
 impl TextValue for DeviceName {
@@ -343,9 +352,9 @@ pub struct Sample {
 }
 
 /// The entries whose Russian rendering may equal the English one: product
-/// names, symbols and numbers.
+/// names, symbols and numbers, and an OS error's own text.
 #[cfg(test)]
-pub const SAME_IN_BOTH: &[&str] = &["BlockVbCableLink", "WindowTitle"];
+pub const SAME_IN_BOTH: &[&str] = &["BlockVbCableLink", "OsMessage", "WindowTitle"];
 
 /// A different value of a field's type whose rendering differs in both
 /// languages, for the catalogue check: an entry drops a field when probing
@@ -444,6 +453,20 @@ impl Probe for Box<Text> {
                 .find(|other| differs(other))
                 .unwrap_or(Text::OwnerOtherSound),
         )
+    }
+}
+
+/// The same step with another OS text, marked in front.
+#[cfg(test)]
+impl Probe for OsError {
+    fn probe(&self) -> Self {
+        OsError {
+            what: self.what.clone(),
+            os: Some(match &self.os {
+                Some(os) => os.probe(),
+                None => PROBE_MARK.to_string(),
+            }),
+        }
     }
 }
 
