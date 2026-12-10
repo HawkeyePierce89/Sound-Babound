@@ -1,0 +1,3 @@
+/* The Russian microphone permission text (UTF-8): the catalogue's
+   MicUsageDescription, which a test in platform/mod.rs compares. */
+"NSMicrophoneUsageDescription" = "Sound-Babound передаёт ваш микрофон в виртуальный микрофон вместе со звуками, которые вы проигрываете, чтобы приложения для звонков слышали и то и другое.";

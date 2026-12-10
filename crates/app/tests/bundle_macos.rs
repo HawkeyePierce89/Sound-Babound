@@ -8,7 +8,11 @@
 //! must refuse a copy thinned to one slice (and `package-macos.sh` must
 //! remove that archive), an archive with a second top-level entry, one whose
 //! only entry has another name and a copy whose signature no longer
-//! verifies. A host-only app skips the archive checks with a note.
+//! verifies. A host-only app skips the archive checks with a note. Its
+//! `Contents/Resources` must hold exactly the Russian microphone text
+//! (`ru.lproj/InfoPlist.strings`, which parses and equals the source's), and
+//! its plist must declare English and Russian and keep the template's
+//! English microphone text.
 //!
 //! It has two modes, and does nothing (but print a one-line note) unless one
 //! is selected, so a plain `cargo test --workspace` runs no packaging build:
@@ -464,6 +468,80 @@ fn build_bundle(repo: &Path) -> (PathBuf, PathBuf) {
     )
 }
 
+/// The value at `key` of the property list (or strings) `file`, read with
+/// `plutil -extract` in `format` (`raw` or `json`).
+fn plist_extract(file: &Path, key: &str, format: &str) -> String {
+    let output = Command::new("plutil")
+        .args(["-extract", key, format, "-o", "-"])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "plutil cannot read {key} from {}:\n{}",
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end_matches('\n')
+        .to_owned()
+}
+
+/// Every entry below `dir`, as sorted relative paths, never following a
+/// link.
+fn entries_below(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_owned()];
+    while let Some(current) = pending.pop() {
+        for item in fs::read_dir(&current).unwrap() {
+            let path = item.unwrap().path();
+            let relative = path.strip_prefix(dir).unwrap().to_str().unwrap().to_owned();
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                pending.push(path);
+            }
+            found.push(relative);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The bundle's languages: `Contents/Resources` holds exactly the Russian
+/// strings file, the plist declares English and Russian, its English
+/// microphone text is the template's, and the Russian one parses and is the
+/// source strings file's (which a unit test ties to the catalogue).
+fn check_localization(repo: &Path, app: &Path) {
+    let resources = app.join("Contents/Resources");
+    assert_eq!(
+        entries_below(&resources),
+        ["ru.lproj", "ru.lproj/InfoPlist.strings"]
+    );
+    let strings = resources.join("ru.lproj/InfoPlist.strings");
+    assert!(fs::symlink_metadata(&strings).unwrap().is_file());
+
+    let plist = app.join("Contents/Info.plist");
+    let template = repo.join("crates/app/macos/Info.plist");
+    let languages = plist_extract(&plist, "CFBundleLocalizations", "json");
+    assert_eq!(languages, r#"["en","ru"]"#);
+    assert_eq!(
+        plist_extract(&plist, "CFBundleDevelopmentRegion", "raw"),
+        "en"
+    );
+    let key = "NSMicrophoneUsageDescription";
+    let english = plist_extract(&plist, key, "raw");
+    assert_eq!(english, plist_extract(&template, key, "raw"));
+    assert!(english.is_ascii() && english.len() > 20, "{english}");
+
+    let russian = plist_extract(&strings, key, "raw");
+    let source = repo.join("crates/app/macos/ru.lproj/InfoPlist.strings");
+    assert_eq!(russian, plist_extract(&source, key, "raw"));
+    assert!(
+        russian.contains("микрофон") && russian != english,
+        "{russian}"
+    );
+}
+
 /// Every check of the gate on a built `app` and its bound `manifest`. It
 /// only reads them: the archive cases work on copies under Cargo's test
 /// temp dir.
@@ -480,10 +558,8 @@ fn check_bundle(repo: &Path, app: &Path, manifest: &Path) {
         .collect();
     names.sort();
     assert_eq!(names, ["SoundBaboundMic.driver"]);
-    assert!(
-        !app.join("Contents/MacOS/sound-babound-mic-list").exists()
-            && !app.join("Contents/Resources").exists()
-    );
+    assert!(!app.join("Contents/MacOS/sound-babound-mic-list").exists());
+    check_localization(repo, app);
 
     let verified = Command::new("codesign")
         .args(["--verify", "--strict", "--deep"])

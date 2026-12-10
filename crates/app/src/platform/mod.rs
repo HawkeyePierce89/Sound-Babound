@@ -898,6 +898,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::lang::Lang;
+    use crate::text::Text;
 
     /// A runtime and a cache directory that are absolute on the running OS
     /// (a Unix literal such as `/run/user/1000` is not absolute on Windows).
@@ -1033,14 +1035,61 @@ mod tests {
         );
         assert_eq!(plist_value("LSUIElement"), "<true/>");
         let usage = plist_value("NSMicrophoneUsageDescription");
-        assert!(usage.starts_with("<string>") && usage.ends_with("</string>"));
-        assert!(usage.len() > "<string></string>".len() + 20, "{usage}");
+        assert_eq!(
+            usage,
+            format!(
+                "<string>{}</string>",
+                Text::MicUsageDescription.render(Lang::En)
+            ),
+            "the plist's prompt text is the catalogue's English"
+        );
         assert!(plist_value("CFBundleIdentifier").starts_with("<string>"));
         assert_eq!(
             plist_value("CFBundleShortVersionString"),
             "<string>@VERSION@</string>",
             "the bundle script substitutes the version"
         );
+    }
+
+    #[test]
+    fn info_plist_declares_english_and_russian() {
+        assert_eq!(
+            plist_value("CFBundleDevelopmentRegion"),
+            "<string>en</string>"
+        );
+        let tag = "<key>CFBundleLocalizations</key>";
+        let start = INFO_PLIST.find(tag).expect("no CFBundleLocalizations") + tag.len();
+        let rest = INFO_PLIST[start..].trim_start();
+        let end = rest.find("</array>").expect("not an array") + "</array>".len();
+        let languages: Vec<&str> = rest[..end]
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("<string>"))
+            .collect();
+        assert!(rest.starts_with("<array>"), "{rest}");
+        assert_eq!(languages, ["<string>en</string>", "<string>ru</string>"]);
+    }
+
+    /// The Russian strings file the bundle script copies to
+    /// `Contents/Resources/ru.lproj`.
+    const RU_INFO_PLIST_STRINGS: &str = include_str!("../../macos/ru.lproj/InfoPlist.strings");
+
+    #[test]
+    fn the_russian_strings_file_holds_the_catalogue_prompt_text() {
+        // Its one key-value line; the rest is a comment.
+        let lines: Vec<&str> = RU_INFO_PLIST_STRINGS
+            .lines()
+            .filter(|line| line.starts_with('"'))
+            .collect();
+        assert_eq!(
+            lines,
+            [format!(
+                "\"NSMicrophoneUsageDescription\" = \"{}\";",
+                Text::MicUsageDescription.render(Lang::Ru)
+            )]
+        );
+        let ru = Text::MicUsageDescription.render(Lang::Ru);
+        assert!(!ru.contains(['"', '\\']), "nothing to escape: {ru}");
     }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {

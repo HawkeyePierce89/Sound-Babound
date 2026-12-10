@@ -425,10 +425,10 @@ Five things carry the design:
 - Create: `crates/app/macos/ru.lproj/InfoPlist.strings`
 - Modify: `crates/app/macos/Info.plist`, `scripts/bundle-macos.sh`, `crates/app/tests/bundle_macos.rs`, `crates/app/src/platform/mod.rs` (plist test), `crates/app/src/text/*`
 
-- [ ] `Info.plist` keeps `CFBundleDevelopmentRegion` `en` and the English `NSMicrophoneUsageDescription`, and adds `CFBundleLocalizations` (`en`, `ru`).
-- [ ] `ru.lproj/InfoPlist.strings` (UTF-8) holds the Russian `NSMicrophoneUsageDescription`. The text is a catalogue entry (`NotPainted`) whose English rendering is the plist's value.
-- [ ] `bundle-macos.sh` creates `Contents/Resources/ru.lproj`, copies the strings file with `ditto --norsrc --noextattr --noacl --noqtn` and lints it with `plutil -lint`. This happens after the plist lint and before signing. Update the header comment. The signing rules are unchanged: no `--deep` signing, the driver not re-signed, `--strict --deep` verification.
-- [ ] The gate replaces only the `!Contents/Resources` assertion with checks, shared by both modes in `check_bundle`, that:
+- [x] `Info.plist` keeps `CFBundleDevelopmentRegion` `en` and the English `NSMicrophoneUsageDescription`, and adds `CFBundleLocalizations` (`en`, `ru`).
+- [x] `ru.lproj/InfoPlist.strings` (UTF-8) holds the Russian `NSMicrophoneUsageDescription`. The text is a catalogue entry (`NotPainted`) whose English rendering is the plist's value.
+- [x] `bundle-macos.sh` creates `Contents/Resources/ru.lproj`, copies the strings file with `ditto --norsrc --noextattr --noacl --noqtn` and lints it with `plutil -lint`. This happens after the plist lint and before signing. Update the header comment. The signing rules are unchanged: no `--deep` signing, the driver not re-signed, `--strict --deep` verification.
+- [x] The gate replaces only the `!Contents/Resources` assertion with checks, shared by both modes in `check_bundle`, that:
   - `Resources` holds exactly `ru.lproj/InfoPlist.strings`;
   - the plist declares `en` and `ru`;
   - the English value is the plist's;
@@ -436,9 +436,9 @@ Five things carry the design:
 
   Every other check stays: `PlugIns` holds only the driver, the listing tool is not packaged, the deep signature, the manifest, the slices, the archive checks.
 
-- [ ] The plist unit test checks `CFBundleLocalizations`, and that the plist value and the strings file value equal the catalogue entry's English and Russian renderings.
-- [ ] Run `bash -n scripts/bundle-macos.sh`. Run the bundle gate in its build mode (universal: both Darwin targets are installed, so the archive checks run and must pass). Run its existing-bundle mode on a bundle from `bash scripts/bundle-macos.sh`. Nothing is launched and the microphone is never opened.
-- [ ] Run the gates; they must pass before Task 11.
+- [x] The plist unit test checks `CFBundleLocalizations`, and that the plist value and the strings file value equal the catalogue entry's English and Russian renderings.
+- [x] Run `bash -n scripts/bundle-macos.sh`. Run the bundle gate in its build mode (universal: both Darwin targets are installed, so the archive checks run and must pass). Run its existing-bundle mode on a bundle from `bash scripts/bundle-macos.sh`. Nothing is launched and the microphone is never opened.
+- [x] Run the gates; they must pass before Task 11.
 
 ### Task 11: Verify acceptance criteria
 

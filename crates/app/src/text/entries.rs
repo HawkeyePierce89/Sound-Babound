@@ -1030,6 +1030,17 @@ catalogue! {
         ru: "Sound-Babound хочет установить свой аудиодрайвер «Sound-Babound Mic», чтобы \
              приложения для звонков могли использовать его как микрофон.",
     }
+    /// The microphone permission text macOS shows in its own prompt: the
+    /// bundle's `NSMicrophoneUsageDescription` (`macos/Info.plist`) in
+    /// English and `macos/ru.lproj/InfoPlist.strings` in Russian. Only the
+    /// plist test reads it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    MicUsageDescription => NotPainted {
+        en: "Sound-Babound passes your microphone through to the virtual mic, mixed with the \
+             sounds you play, so call apps hear both.",
+        ru: "Sound-Babound передаёт ваш микрофон в виртуальный микрофон вместе со звуками, \
+             которые вы проигрываете, чтобы приложения для звонков слышали и то и другое.",
+    }
 
     // The install's status lines.
 
