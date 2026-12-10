@@ -34,7 +34,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{UserAttentionType, Window, WindowAttributes, WindowId};
 
 use crate::actions::{Action, AudioControl, MENU_OPEN};
-use crate::config_edit::ConfigEdit;
+use crate::config_edit::{ConfigEdit, EditFailure};
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
 use crate::install::ElevationOwner;
@@ -561,7 +561,7 @@ impl Shell {
             return;
         }
         if let Err(err) = self.controller.toggle_mic() {
-            tracing::error!("{err:#}; the mic setting is unchanged");
+            log_toggle_failure(&err);
         }
         self.sync_committed_mic();
         self.refresh_mic_status();
@@ -730,7 +730,7 @@ impl Shell {
         };
         match &result {
             Ok(()) => tracing::info!("{device} is installed; Mic to call is on"),
-            Err(err) => tracing::error!("{err:#}; Mic to call stays off"),
+            Err(err) => log_enable_failure(err),
         }
         let result = result.map_err(|err| format!("{err:#}"));
         match kind {
@@ -830,7 +830,7 @@ impl Shell {
 
     /// Re-reads the config and swaps hotkeys, menu and sounds. On any error
     /// the previous board stays in effect. Playing voices continue.
-    fn reload(&mut self) -> Result<Invalidated> {
+    fn reload(&mut self) -> Result<Invalidated, EditFailure> {
         let result = self.controller.reload();
         match &result {
             Ok(Invalidated) => {
@@ -843,7 +843,7 @@ impl Shell {
                     "config reloaded"
                 );
             }
-            Err(err) => tracing::error!("{err:#}; keeping the previous config"),
+            Err(err) => log_reload_failure(err),
         }
         // Also after a failure: a file that no longer loads disables the
         // mic toggle.
@@ -977,7 +977,7 @@ impl WindowHost for Host<'_> {
 
     /// Refuses turning the mic on while the virtual device is absent (the
     /// view shows the error); everything else goes to the controller.
-    fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+    fn edit(&mut self, edit: ConfigEdit) -> Result<(), EditFailure> {
         if let Some(reason) = refuse_edit(&edit, self.shell.presence.state()) {
             return Err(reason.into());
         }
@@ -989,7 +989,7 @@ impl WindowHost for Host<'_> {
         result
     }
 
-    fn reload(&mut self) -> Result<Invalidated> {
+    fn reload(&mut self) -> Result<Invalidated, EditFailure> {
         self.shell.reload()
     }
 
@@ -1596,6 +1596,22 @@ impl ShutdownSteps for AppShutdown<'_> {
     }
 }
 
+/// Logs a reload that failed (the previous board stays). Logs are English
+/// whatever the UI language: they use the error's `Display`.
+fn log_reload_failure(err: &EditFailure) {
+    tracing::error!("{err:#}; keeping the previous config");
+}
+
+/// Logs a tray mic toggle that failed to save.
+fn log_toggle_failure(err: &EditFailure) {
+    tracing::error!("{err:#}; the mic setting is unchanged");
+}
+
+/// Logs a failed turn-on of the mic after an install found its device.
+fn log_enable_failure(err: &EditFailure) {
+    tracing::error!("{err:#}; Mic to call stays off");
+}
+
 /// Opens the config folder in the system file manager.
 fn open_config_folder() {
     match paths::config_dir() {
@@ -1611,6 +1627,50 @@ fn open_config_folder() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_edits_and_reloads_log_the_same_english_in_both_languages() {
+        use crate::config::{ConfigLoadError, ConfigLoadKind, UpdateStep};
+        use crate::config_edit::EditError;
+        use crate::lang::Lang;
+
+        let path = PathBuf::from("/cfg/config.toml");
+        let load = EditFailure::Load(ConfigLoadError {
+            path: path.clone(),
+            kind: ConfigLoadKind::Parse("expected `=`".to_owned()),
+        });
+        let write = EditFailure::Update {
+            path: path.clone(),
+            step: UpdateStep::Write("disk full".to_owned()),
+        };
+        let edit = EditFailure::Edit {
+            path: path.clone(),
+            error: EditError::GainNotANumber(f32::NAN),
+        };
+        for lang in [Lang::En, Lang::Ru] {
+            let logs = crate::test_support::capture_logs(|| {
+                // The window shows each in its language; the logs never do.
+                for failure in [&load, &write, &edit] {
+                    assert!(!failure.text().render(lang).is_empty());
+                }
+                log_reload_failure(&load);
+                log_toggle_failure(&write);
+                log_enable_failure(&edit);
+            });
+            assert_eq!(
+                logs,
+                [
+                    "ERROR failed to parse config /cfg/config.toml: invalid config: \
+                     expected `=`; keeping the previous config",
+                    "ERROR failed to write config /cfg/config.toml: disk full; the mic \
+                     setting is unchanged",
+                    "ERROR failed to update config /cfg/config.toml: the gain NaN is not a \
+                     number; Mic to call stays off",
+                ],
+                "{lang:?}"
+            );
+        }
+    }
 
     #[test]
     fn mic_poll_waits_with_the_mic_off() {

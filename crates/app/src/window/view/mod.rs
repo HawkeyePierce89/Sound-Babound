@@ -27,7 +27,6 @@ use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
-use anyhow::Result;
 use babound_engine::MicStatus;
 use egui::{
     Align, CentralPanel, Color32, Event, FontSelection, Frame, Label, Layout, Margin, Panel, Rect,
@@ -35,7 +34,7 @@ use egui::{
     UiBuilder, Vec2, WidgetText,
 };
 
-use crate::config_edit::ConfigEdit;
+use crate::config_edit::{ConfigEdit, EditFailure};
 use crate::controller::Invalidated;
 use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
@@ -206,9 +205,9 @@ pub trait WindowHost {
     fn snapshot(&self) -> Snapshot<'_>;
     /// Saves and applies an edit (`Controller::edit`, plus whatever the
     /// shell refreshes after it, such as the tray menu).
-    fn edit(&mut self, edit: ConfigEdit) -> Result<()>;
+    fn edit(&mut self, edit: ConfigEdit) -> Result<(), EditFailure>;
     /// Re-reads the config file (`Controller::reload`).
-    fn reload(&mut self) -> Result<Invalidated>;
+    fn reload(&mut self) -> Result<Invalidated, EditFailure>;
     /// Suspends the hotkeys (`Controller::suspend`), then posts the
     /// capture's ack through the loop, which comes back as
     /// [`WindowView::capture_ack`].
@@ -489,6 +488,8 @@ struct SettingsRecord {
 #[derive(Debug, Clone, PartialEq)]
 struct BannerRecord {
     card: egui::Rect,
+    /// The error as the inset shows it.
+    error: String,
     /// The error's danger-soft inset.
     inset: egui::Rect,
     /// The path as shown, its tooltip (the full path when the view or
@@ -975,7 +976,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                         true
                     }
                     Err(err) => {
-                        self.message = Some(format!("{err:#}"));
+                        self.message = Some(err.text().render(self.platform.lang));
                         false
                     }
                 };
@@ -1010,7 +1011,7 @@ impl<S: AuditionSpawner> WindowView<S> {
     fn apply(&mut self, edit: ConfigEdit, host: &mut impl WindowHost) {
         match host.edit(edit) {
             Ok(()) => self.message = None,
-            Err(err) => self.message = Some(format!("{err:#}")),
+            Err(err) => self.message = Some(err.text().render(self.platform.lang)),
         }
         self.report.invalidate();
         self.refresh(host);
@@ -1262,7 +1263,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             return;
         };
         let text = token_color(ui, Token::Text);
-        let error = banner.error.to_owned();
+        let error = banner.error.text().render(self.platform.lang);
         let path = banner.path.display().to_string();
         let _card = widgets::notice_card(ui, BANNER_LABEL, CardTone::Danger, |ui| {
             ui.label(RichText::new(BROKEN_TEXT).color(text));
@@ -1306,6 +1307,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             let (inset, (shown, cut, path_rect, room, reload)) = _card.inner;
             self.last_banner = Some(BannerRecord {
                 card: _card.response.rect,
+                error,
                 inset,
                 path: shown,
                 path_tooltip: cut.then(|| path.clone()),

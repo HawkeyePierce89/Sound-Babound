@@ -233,4 +233,140 @@ catalogue! {
         en: "Shows the full virtual mic report",
         ru: "Показывает полный отчёт о виртуальном микрофоне",
     }
+
+    // Why the config file did not load: the banner's error inset (and the
+    // message bar after a failed reload). The path and the io or TOML
+    // detail are shown as they are.
+
+    /// The file could not be read.
+    ConfigReadFailed {
+        path: String = "‹p›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Monospace {
+        en: format!("failed to read config {path}: {detail}"),
+        ru: format!("не удалось прочитать конфигурацию {path}: {detail}"),
+    }
+    /// The file is not a valid config.
+    ConfigParseFailed {
+        path: String = "‹p›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Monospace {
+        en: format!("failed to parse config {path}: invalid config: {detail}"),
+        ru: format!("не удалось разобрать конфигурацию {path}: ошибка в конфигурации: {detail}"),
+    }
+
+    // Why an edit failed to save: the message bar.
+
+    /// Another editor held the config's edit lock past the timeout.
+    ConfigLockBusy { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("failed to lock config {path}: another editor holds the config lock"),
+        ru: format!("не удалось заблокировать конфигурацию {path}: её заблокировал другой редактор"),
+    }
+    /// The edit lock could not be taken.
+    ConfigLockFailed {
+        path: String = "‹p›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Proportional {
+        en: format!("failed to lock config {path}: {detail}"),
+        ru: format!("не удалось заблокировать конфигурацию {path}: {detail}"),
+    }
+    /// The config's path has no file name.
+    ConfigNoFileName { path: String = "‹p›".to_owned() } => Proportional {
+        en: format!("failed to lock config {path}: no file name"),
+        ru: format!("не удалось заблокировать конфигурацию {path}: в пути нет имени файла"),
+    }
+    /// The file to edit is not a valid config.
+    ConfigUpdateParse {
+        path: String = "‹p›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Proportional {
+        en: format!("failed to update config {path}: invalid config: {detail}"),
+        ru: format!("не удалось изменить конфигурацию {path}: ошибка в конфигурации: {detail}"),
+    }
+    /// The edited file would not be a valid config.
+    ConfigUpdateInvalid {
+        path: String = "‹p›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Proportional {
+        en: format!(
+            "failed to update config {path}: the edit would leave an invalid config: \
+             invalid config: {detail}"
+        ),
+        ru: format!(
+            "не удалось изменить конфигурацию {path}: после изменения конфигурация \
+             стала бы недопустимой: ошибка в конфигурации: {detail}"
+        ),
+    }
+    /// The edited file could not be written.
+    ConfigWriteFailed {
+        path: String = "‹p›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Proportional {
+        en: format!("failed to write config {path}: {detail}"),
+        ru: format!("не удалось записать конфигурацию {path}: {detail}"),
+    }
+    /// The edit does not apply to the file, for `reason`.
+    ConfigUpdateFailed {
+        path: String = "‹p›".to_owned(),
+        reason: Box<Text> = Box::new(Text::EditBuiltinRow),
+    } => Proportional {
+        en: format!("failed to update config {path}: {}", reason.value(Lang::En)),
+        ru: format!("не удалось изменить конфигурацию {path}: {}", reason.value(Lang::Ru)),
+    }
+
+    // Why an edit does not apply to the file.
+
+    /// The target sound changed in the file since the window read it.
+    EditTargetChanged => Proportional {
+        en: "the sound changed in the config file meanwhile; reload the config and try again",
+        ru: "звук тем временем изменился в файле конфигурации; перезагрузите конфигурацию и попробуйте снова",
+    }
+    /// A built-in sound's row is renamed or removed.
+    EditBuiltinRow => Proportional {
+        en: "a built-in sound's row cannot be renamed or removed",
+        ru: "строку встроенного звука нельзя переименовать или удалить",
+    }
+    /// A gain that is not a number (NaN or infinite).
+    EditGainNotANumber { gain: String = "‹g›".to_owned() } => Proportional {
+        en: format!("the gain {gain} is not a number"),
+        ru: format!("громкость {gain} не является числом"),
+    }
+    /// The file's `mic` is not a table.
+    EditMicNotATable => Proportional {
+        en: "`mic` is not a table",
+        ru: "`mic` не является таблицей",
+    }
+    /// The sound entry at `index` is not a table.
+    EditSoundNotATable { index: usize = 7001 } => Proportional {
+        en: format!("sound entry {index} is not a table"),
+        ru: format!("запись звука {index} не является таблицей"),
+    }
+    /// The file's `sound` is not an array of tables.
+    EditSoundsNotAnArray => Proportional {
+        en: "`sound` is not an array of tables",
+        ru: "`sound` не является массивом таблиц",
+    }
+    /// The sound entry at `index` is not in the file.
+    EditSoundNotInFile { index: usize = 7001 } => Proportional {
+        en: format!("sound entry {index} is not in the file"),
+        ru: format!("записи звука {index} нет в файле"),
+    }
+
+    // Why the app refused an edit or a reload without trying it.
+
+    /// The config file did not load.
+    RefusalBroken => Proportional {
+        en: "the config file has an error; fix it and reload the config before editing",
+        ru: "в файле конфигурации ошибка; исправьте её и перезагрузите конфигурацию, прежде чем что-то менять",
+    }
+    /// The config file's location is unknown.
+    RefusalNoConfigFile => Proportional {
+        en: "the config file location is unknown",
+        ru: "расположение файла конфигурации неизвестно",
+    }
+    /// The app is quitting.
+    RefusalShuttingDown => Proportional {
+        en: "the app is quitting",
+        ru: "приложение завершает работу",
+    }
 }

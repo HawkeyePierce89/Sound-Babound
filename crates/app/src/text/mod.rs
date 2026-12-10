@@ -108,6 +108,13 @@ impl TextValue for String {
     }
 }
 
+/// A count or an index, in digits.
+impl TextValue for usize {
+    fn value(&self, _lang: Lang) -> String {
+        self.to_string()
+    }
+}
+
 /// A nested catalogue text, rendered in the same language.
 impl TextValue for Box<Text> {
     fn value(&self, lang: Lang) -> String {
@@ -132,7 +139,6 @@ pub enum Paint {
     #[allow(dead_code)]
     Caption,
     /// In the monospace family.
-    #[allow(dead_code)]
     Monospace,
     /// Never painted by egui (the tray, the OS's own dialogs).
     NotPainted,

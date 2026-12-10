@@ -29,7 +29,9 @@ use std::path::Path;
 use global_hotkey::hotkey::HotKey;
 
 use crate::actions::{Action, ActionMap, AudioControl};
-use crate::config::{DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, RawConfig, SoundSource};
+use crate::config::{
+    ConfigLoadError, DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, RawConfig, SoundSource,
+};
 use crate::config_edit::{ConfigEdit, EntryTarget};
 use crate::controller::{ConfigState, Controller, HotkeyBackend};
 use crate::hotkey_capture::{
@@ -138,10 +140,11 @@ pub enum Problem {
     Hotkey(HotkeyProblem),
 }
 
-/// The banner of a config file that did not load.
+/// The banner of a config file that did not load: its error (rendered in
+/// the view's language) and the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Banner<'a> {
-    pub error: &'a str,
+    pub error: &'a ConfigLoadError,
     pub path: &'a Path,
 }
 
@@ -218,7 +221,7 @@ pub struct WindowModel {
     rows: Vec<Row>,
     stop_all: StopAll,
     /// The banner's error and path while the config is broken.
-    broken: Option<(String, std::path::PathBuf)>,
+    broken: Option<ConfigLoadError>,
     master_gain: f32,
     /// The resolved `[mic] sound_gain`.
     call_sound_gain: f32,
@@ -294,9 +297,9 @@ impl WindowModel {
 
     /// The banner of a config file that did not load.
     pub fn banner(&self) -> Option<Banner<'_>> {
-        self.broken.as_ref().map(|(error, path)| Banner {
+        self.broken.as_ref().map(|error| Banner {
             error,
-            path: path.as_path(),
+            path: error.path.as_path(),
         })
     }
 
@@ -597,8 +600,8 @@ impl WindowModel {
                 self.broken = None;
                 Some(&revision.raw)
             }
-            ConfigState::Broken { error, path } => {
-                self.broken = Some((error.clone(), path.clone()));
+            ConfigState::Broken(error) => {
+                self.broken = Some(error.clone());
                 None
             }
         };
@@ -727,7 +730,7 @@ mod tests {
 
     use super::*;
     use crate::actions::{self, Soundboard};
-    use crate::config::{self, RawSound};
+    use crate::config::{self, ConfigLoadKind, RawSound};
     use crate::controller::Revision;
     use crate::hotkey_capture::{CaptureEffect, CaptureEnd, HotkeyCapture};
     use crate::platform::MicrophoneAccess;
@@ -1258,16 +1261,17 @@ path = "sounds/mine.wav"
     fn a_broken_config_shows_the_banner_and_edits_nothing() {
         let mut state = State::with_raw(actions::fallback_config().unwrap());
         let path = PathBuf::from("/cfg/config.toml");
-        state.state = ConfigState::Broken {
-            error: "invalid config: line 2".to_owned(),
+        let error = ConfigLoadError {
             path: path.clone(),
+            kind: ConfigLoadKind::Parse("line 2".to_owned()),
         };
+        state.state = ConfigState::Broken(error.clone());
         let mut model = state.model();
         assert!(!model.editable());
         assert_eq!(
             model.banner(),
             Some(Banner {
-                error: "invalid config: line 2",
+                error: &error,
                 path: &path
             })
         );

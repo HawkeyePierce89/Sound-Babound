@@ -5,14 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use anyhow::Result;
 use babound_engine::{BuildErrorKind, CaptureStatus};
 use egui::{FontFamily, FontId};
 
 use super::*;
 use crate::actions::Soundboard;
-use crate::config::{self, BUILTIN_SOUNDS};
+use crate::config::{self, BUILTIN_SOUNDS, ConfigLoadError, ConfigLoadKind, UpdateStep};
 use crate::config_edit::EntryTarget;
-use crate::controller::{ConfigState, Revision};
+use crate::controller::{ConfigState, Refusal, Revision};
 use crate::hotkey_capture::{hotkey_label, hotkey_label_of};
 use crate::hotkeys;
 use crate::install::driver_flow::{Cleanup, DriverEvent, DriverFlow, DriverStep, RestartRequest};
@@ -119,6 +120,19 @@ impl AuditionSpawner for FakeSpawner {
     }
 }
 
+/// A config at `path` that does not parse, for `detail`.
+fn parse_error(detail: &str, path: impl Into<PathBuf>) -> ConfigLoadError {
+    ConfigLoadError {
+        path: path.into(),
+        kind: ConfigLoadKind::Parse(detail.to_owned()),
+    }
+}
+
+/// The state of a config at `path` that does not parse, for `detail`.
+fn broken_state(detail: &str, path: impl Into<PathBuf>) -> ConfigState {
+    ConfigState::Broken(parse_error(detail, path))
+}
+
 /// The committed state of a config text, and a record of the calls.
 struct FakeHost {
     state: ConfigState,
@@ -149,9 +163,9 @@ struct FakeHost {
     note: Option<PostInstallNote>,
     /// How many times the view dismissed the note.
     dismissals: usize,
-    /// What the next `edit` does: fail with this text, or commit this
+    /// What the next `edit` does: fail with this failure, or commit this
     /// config text with this list change. `None`: commit nothing new.
-    next_edit: Option<Result<(String, ListChange), String>>,
+    next_edit: Option<Result<(String, ListChange), EditFailure>>,
     /// What the next `reload` does: install this config text with fresh
     /// ids, or fail and leave the config broken with this error.
     /// `None`: succeed without a change.
@@ -198,12 +212,12 @@ impl WindowHost for FakeHost {
         }
     }
 
-    fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
+    fn edit(&mut self, edit: ConfigEdit) -> Result<(), EditFailure> {
         self.edits.push(edit);
         self.log.borrow_mut().push("edit");
         match self.next_edit.take() {
             None => Ok(()),
-            Some(Err(error)) => Err(anyhow::anyhow!(error)),
+            Some(Err(failure)) => Err(failure),
             Some(Ok((text, change))) => {
                 let raw = config::parse(&text).unwrap();
                 self.board.rebuild(&raw, Path::new("/cfg"), change);
@@ -213,15 +227,13 @@ impl WindowHost for FakeHost {
         }
     }
 
-    fn reload(&mut self) -> Result<Invalidated> {
+    fn reload(&mut self) -> Result<Invalidated, EditFailure> {
         match self.next_reload.take() {
             None => Ok(Invalidated),
-            Some(Err(error)) => {
-                self.state = ConfigState::Broken {
-                    error: error.clone(),
-                    path: PathBuf::from("/cfg/config.toml"),
-                };
-                Err(anyhow::anyhow!(error))
+            Some(Err(detail)) => {
+                let error = parse_error(&detail, "/cfg/config.toml");
+                self.state = ConfigState::Broken(error.clone());
+                Err(EditFailure::Load(error))
             }
             Some(Ok(text)) => {
                 let raw = config::parse(&text).unwrap();
@@ -534,7 +546,7 @@ fn the_box_is_available_in_the_first_frame_after_the_device_appears() {
 #[test]
 fn a_refused_edit_shows_on_the_message_line() {
     let (_ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
-    host.next_edit = Some(Err(MicRefusal.to_string()));
+    host.next_edit = Some(Err(EditFailure::Mic(MicRefusal)));
     view.carry_out(Intent::Edit(ConfigEdit::SetMicEnabled(true)), &mut host);
     assert_eq!(
         view.message.as_deref(),
@@ -700,12 +712,115 @@ const WITH_MINE: &str = "[[sound]]\nname = \"Mine\"\npath = \"builtin:demo\"\n";
 fn a_failed_edit_shows_its_error_until_an_edit_succeeds() {
     let mut host = FakeHost::of(config::DEFAULT_CONFIG);
     let mut view = view(&host);
-    host.next_edit = Some(Err("disk full".to_string()));
+    host.next_edit = Some(Err(write_failure()));
     view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.75), &mut host);
-    assert_eq!(view.message.as_deref(), Some("disk full"));
+    assert_eq!(
+        view.message.as_deref(),
+        Some("failed to write config /cfg/config.toml: disk full")
+    );
 
     view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.25), &mut host);
     assert_eq!(view.message, None);
+}
+
+/// A save of `/cfg/config.toml` that failed to write: the disk is full.
+fn write_failure() -> EditFailure {
+    EditFailure::Update {
+        path: PathBuf::from("/cfg/config.toml"),
+        step: UpdateStep::Write("disk full".to_owned()),
+    }
+}
+
+/// The message bar shows a failed edit in the view's language: the
+/// app-written layers translated, the path and the io detail as they are.
+#[test]
+fn the_message_bar_shows_a_failed_edit_in_the_views_language() {
+    let cases = [
+        (
+            Lang::En,
+            write_failure(),
+            "failed to write config /cfg/config.toml: disk full",
+        ),
+        (
+            Lang::Ru,
+            write_failure(),
+            "не удалось записать конфигурацию /cfg/config.toml: disk full",
+        ),
+        (
+            Lang::En,
+            EditFailure::Refused(Refusal::Broken),
+            "the config file has an error; fix it and reload the config before editing",
+        ),
+        (
+            Lang::Ru,
+            EditFailure::Refused(Refusal::Broken),
+            "в файле конфигурации ошибка; исправьте её и перезагрузите конфигурацию, \
+             прежде чем что-то менять",
+        ),
+        (
+            Lang::Ru,
+            EditFailure::Edit {
+                path: PathBuf::from("/cfg/config.toml"),
+                error: crate::config_edit::EditError::TargetChanged,
+            },
+            "не удалось изменить конфигурацию /cfg/config.toml: звук тем временем изменился \
+             в файле конфигурации; перезагрузите конфигурацию и попробуйте снова",
+        ),
+        (
+            Lang::Ru,
+            EditFailure::Mic(MicRefusal),
+            "Нет виртуального микрофона: сначала установите его",
+        ),
+    ];
+    for (lang, failure, expected) in cases {
+        let ctx = themed(egui::Theme::Light);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        host.next_edit = Some(Err(failure));
+        view.carry_out(Intent::VolumeCommit(VolumeControl::Sounds, 0.75), &mut host);
+        assert_eq!(view.message.as_deref(), Some(expected), "{lang:?}");
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        assert!(
+            matches!(painted(expected).look, widgets::Look::Message { .. }),
+            "{lang:?}"
+        );
+    }
+}
+
+/// A failed reload shows its error on the message bar and in the banner,
+/// both in the view's language; the TOML detail and the path stay as
+/// they are.
+#[test]
+fn a_failed_reload_shows_in_the_banner_and_the_message_bar_in_the_views_language() {
+    let detail = "TOML parse error at line 3, column 7";
+    let cases = [
+        (
+            Lang::En,
+            format!("failed to parse config /cfg/config.toml: invalid config: {detail}"),
+        ),
+        (
+            Lang::Ru,
+            format!(
+                "не удалось разобрать конфигурацию /cfg/config.toml: ошибка в конфигурации: \
+                 {detail}"
+            ),
+        ),
+    ];
+    for (lang, expected) in cases {
+        let ctx = themed(egui::Theme::Dark);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        host.next_reload = Some(Err(detail.to_owned()));
+        view.carry_out(Intent::Reload, &mut host);
+        assert_eq!(view.message.as_deref(), Some(expected.as_str()), "{lang:?}");
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let banner = view.last_banner.clone().expect("the banner was drawn");
+        assert_eq!(banner.error, expected, "{lang:?}");
+        assert!(
+            matches!(painted(&expected).look, widgets::Look::Message { .. }),
+            "{lang:?}"
+        );
+    }
 }
 
 #[test]
@@ -797,7 +912,10 @@ fn a_failed_reload_shows_the_error_and_ends_the_capture_of_the_broken_config() {
 
     host.next_reload = Some(Err("bad toml".to_string()));
     view.carry_out(Intent::Reload, &mut host);
-    assert_eq!(view.message.as_deref(), Some("bad toml"));
+    assert_eq!(
+        view.message.as_deref(),
+        Some("failed to parse config /cfg/config.toml: invalid config: bad toml")
+    );
     assert_eq!(view.capture.target(), None);
     assert_eq!(host.resumes, 1);
     // The board was kept, so its ids and the audition still stand.
@@ -4297,10 +4415,7 @@ fn the_banner_shows_its_monospace_error_and_its_elided_path() {
     for theme in THEMES {
         let ctx = themed(theme);
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
-        host.state = ConfigState::Broken {
-            error: "TOML parse error at line 14".to_owned(),
-            path: PathBuf::from(&long),
-        };
+        host.state = broken_state("TOML parse error at line 14", PathBuf::from(&long));
         let mut view = view(&host);
         frame(&ctx, &mut view, &mut host, Vec::new());
         let shapes = painted_frame(&ctx, &mut view, &mut host, DEFAULT_SIZE);
@@ -4321,9 +4436,12 @@ fn the_banner_shows_its_monospace_error_and_its_elided_path() {
         });
         assert!(inset, "the danger-soft inset");
         let texts = painted_texts(&shapes);
+        let error =
+            format!("failed to parse config {long}: invalid config: TOML parse error at line 14");
+        assert_eq!(banner.error, error);
         let (_, font, color) = texts
             .iter()
-            .find(|(text, _, _)| text == "TOML parse error at line 14")
+            .find(|(text, _, _)| *text == error)
             .expect("the error was painted");
         assert_eq!(font.family, FontFamily::Monospace);
         assert_eq!(*color, theme::color(themed, Token::Danger));
@@ -5232,10 +5350,7 @@ fn assert_name_tooltip(name: &str, theme: egui::Theme) {
     );
     let ctx = themed(theme);
     let mut host = FakeHost::of(&text);
-    host.state = ConfigState::Broken {
-        error: "TOML parse error".to_owned(),
-        path: PathBuf::from("/cfg/config.toml"),
-    };
+    host.state = broken_state("TOML parse error", PathBuf::from("/cfg/config.toml"));
     let mut view = view(&host);
     for _ in 0..2 {
         frame_sized(&ctx, &mut view, &mut host, TALL, Vec::new());
@@ -5274,10 +5389,7 @@ fn a_name_only_egui_cuts_shows_the_view_tooltip() {
 fn assert_path_tooltip(path: &str, theme: egui::Theme) -> BannerRecord {
     let ctx = themed(theme);
     let mut host = FakeHost::of(config::DEFAULT_CONFIG);
-    host.state = ConfigState::Broken {
-        error: "TOML parse error at line 14".to_owned(),
-        path: PathBuf::from(path),
-    };
+    host.state = broken_state("TOML parse error at line 14", PathBuf::from(path));
     let mut view = view(&host);
     for _ in 0..2 {
         frame(&ctx, &mut view, &mut host, Vec::new());
@@ -5308,10 +5420,7 @@ fn a_path_that_fits_shows_no_tooltip() {
     for theme in THEMES {
         let ctx = themed(theme);
         let mut host = FakeHost::of(config::DEFAULT_CONFIG);
-        host.state = ConfigState::Broken {
-            error: "TOML parse error at line 14".to_owned(),
-            path: PathBuf::from(path),
-        };
+        host.state = broken_state("TOML parse error at line 14", PathBuf::from(path));
         let mut view = view(&host);
         for _ in 0..2 {
             frame(&ctx, &mut view, &mut host, Vec::new());

@@ -220,8 +220,8 @@ Five things carry the design:
 
 - Modify: `crates/app/src/config.rs`, `crates/app/src/config_edit.rs`, `crates/app/src/controller.rs`, `crates/app/src/app.rs`, `crates/app/src/window/view/mod.rs`, `crates/app/src/window/view/tests.rs`, `crates/app/src/text/*`
 
-- [ ] `ConfigLoadError { path, kind: Read(io detail as String) | Parse(toml message) }`. Its English rendering and `Display` are today's chain ("failed to read config …: …", "failed to parse config …: invalid config: …"). `config::load` returns it. `ConfigState::Broken` keeps it in place of the `String`.
-- [ ] `EditFailure`, one enum for everything an edit or a reload can fail with:
+- [x] `ConfigLoadError { path, kind: Read(io detail as String) | Parse(toml message) }`. Its English rendering and `Display` are today's chain ("failed to read config …: …", "failed to parse config …: invalid config: …"). `config::load` returns it. `ConfigState::Broken` keeps it in place of the `String`.
+- [x] `EditFailure`, one enum for everything an edit or a reload can fail with:
   - `Refused(Refusal)`;
   - `Mic(MicRefusal)`;
   - `Update { path, step }`, where `step` is one of lock busy, lock (io), read, parse, would-be-invalid, write or no file name;
@@ -230,14 +230,14 @@ Five things carry the design:
 
   `EditError::Invalid(String)` becomes typed variants: a gain that is not a number (`gain`), `mic` not a table, a sound entry not a table (`index`), `sound` not an array of tables, a sound entry not in the file (`index`). The English rendering and `Display` reproduce today's `{err:#}` text byte for byte.
 
-- [ ] `update_config`/`edit_config`, `Controller::edit`, `toggle_mic` and `reload` return the typed errors; `anyhow` stays only where no UI shows the result.
-- [ ] `WindowHost::edit`/`reload` and `Host` in `app.rs` return `EditFailure`. The message bar and the banner render through the catalogue in the view's language: the app-written layers are translated, and the io, TOML and path details are shown as they are. Every log keeps `Display` (`"{err:#}; keeping the previous config"` and the rest).
-- [ ] Tests:
+- [x] `update_config`/`edit_config`, `Controller::edit`, `toggle_mic` and `reload` return the typed errors; `anyhow` stays only where no UI shows the result.
+- [x] `WindowHost::edit`/`reload` and `Host` in `app.rs` return `EditFailure`. The message bar and the banner render through the catalogue in the view's language: the app-written layers are translated, and the io, TOML and path details are shown as they are. Every log keeps `Display` (`"{err:#}; keeping the previous config"` and the rest).
+- [x] Tests:
   - every failure kind in both languages (English equal to the Task 1 goldens, Russian independent);
   - the banner and the message bar through headless frames in both languages;
   - log capture for a failed load, a failed edit and a failed reload, run per language against the same English lines;
   - the existing `downcast_ref` tests become matches on the typed error with the same meaning.
-- [ ] Run the gates; they must pass before Task 4.
+- [x] Run the gates; they must pass before Task 4.
 
 ### Task 4: Typed sound, hotkey and audition errors
 

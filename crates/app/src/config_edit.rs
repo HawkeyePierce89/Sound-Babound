@@ -9,15 +9,20 @@
 //! [`Committed`] text and config.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
 use toml_edit::{
     ArrayOfTables, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value,
 };
 
-use crate::config::{self, BuiltinSound, RawConfig, RawSound, SoundSource};
+use crate::config::{
+    self, BuiltinSound, ConfigLoadError, RawConfig, RawSound, SoundSource, UpdateStep,
+};
+use crate::controller::Refusal;
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
+use crate::lang::Lang;
+use crate::presence::MicRefusal;
+use crate::text::Text;
 
 /// The config key of the sounds' array of tables.
 const SOUND_KEY: &str = "sound";
@@ -79,7 +84,7 @@ pub enum EntryTarget {
 }
 
 /// Why an edit was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EditError {
     /// The target entry changed since the editor read the file (edited,
     /// moved or removed), or a built-in's first entry moved.
@@ -87,26 +92,102 @@ pub enum EditError {
     /// The edit does not apply to a built-in's canonical row (a rename or a
     /// removal).
     BuiltinRow,
-    /// The edit carries a value the file cannot hold, or the document's
-    /// layout does not allow it.
-    Invalid(String),
+    /// The edit carries a gain that is not a number (NaN or infinite).
+    GainNotANumber(f32),
+    /// The document's `mic` is not a table.
+    MicNotATable,
+    /// The sound entry at this index is not a table.
+    SoundNotATable(usize),
+    /// The document's `sound` is not an array of tables.
+    SoundsNotAnArray,
+    /// The sound entry at this index is not in the file.
+    SoundNotInFile(usize),
 }
 
-impl fmt::Display for EditError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl EditError {
+    /// The error as a UI text.
+    pub fn text(&self) -> Text {
         match self {
-            EditError::TargetChanged => f.write_str(
-                "the sound changed in the config file meanwhile; reload the config and try again",
-            ),
-            EditError::BuiltinRow => {
-                f.write_str("a built-in sound's row cannot be renamed or removed")
-            }
-            EditError::Invalid(reason) => f.write_str(reason),
+            EditError::TargetChanged => Text::EditTargetChanged,
+            EditError::BuiltinRow => Text::EditBuiltinRow,
+            EditError::GainNotANumber(gain) => Text::EditGainNotANumber {
+                gain: gain.to_string(),
+            },
+            EditError::MicNotATable => Text::EditMicNotATable,
+            EditError::SoundNotATable(index) => Text::EditSoundNotATable { index: *index },
+            EditError::SoundsNotAnArray => Text::EditSoundsNotAnArray,
+            EditError::SoundNotInFile(index) => Text::EditSoundNotInFile { index: *index },
         }
     }
 }
 
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
 impl std::error::Error for EditError {}
+
+/// Everything an edit or a reload can fail with. Its `Display` is the
+/// English text the logs show (today's `{err:#}` chain); the window renders
+/// [`EditFailure::text`] in its language, the io, TOML and path details as
+/// they are.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditFailure {
+    /// The controller refused it without trying.
+    Refused(Refusal),
+    /// Turning the mic on is refused while the virtual device is absent.
+    Mic(MicRefusal),
+    /// A step of the update of the config at `path` failed.
+    Update { path: PathBuf, step: UpdateStep },
+    /// The edit does not apply to the config at `path`.
+    Edit { path: PathBuf, error: EditError },
+    /// The config file did not load (a reload).
+    Load(ConfigLoadError),
+}
+
+impl EditFailure {
+    /// The failure as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            EditFailure::Refused(refusal) => refusal.text(),
+            EditFailure::Mic(refusal) => refusal.text(),
+            EditFailure::Update { path, step } => step.text(path),
+            EditFailure::Edit { path, error } => Text::ConfigUpdateFailed {
+                path: path.display().to_string(),
+                reason: Box::new(error.text()),
+            },
+            EditFailure::Load(error) => error.text(),
+        }
+    }
+}
+
+impl fmt::Display for EditFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+impl std::error::Error for EditFailure {}
+
+impl From<Refusal> for EditFailure {
+    fn from(refusal: Refusal) -> EditFailure {
+        EditFailure::Refused(refusal)
+    }
+}
+
+impl From<MicRefusal> for EditFailure {
+    fn from(refusal: MicRefusal) -> EditFailure {
+        EditFailure::Mic(refusal)
+    }
+}
+
+impl From<ConfigLoadError> for EditFailure {
+    fn from(error: ConfigLoadError) -> EditFailure {
+        EditFailure::Load(error)
+    }
+}
 
 /// The config file as one successful edit left it.
 #[derive(Debug, Clone, PartialEq)]
@@ -122,9 +203,9 @@ pub struct Committed {
 /// Applies `edit` to the config file at `path` under the config's edit
 /// lock: refuses a file that does not parse as a [`RawConfig`] (bytes
 /// unchanged), applies the edit with [`apply_edit`] and writes the result
-/// atomically. An [`EditError`] can be found with `downcast_ref`.
-pub fn edit_config(path: &Path, edit: ConfigEdit) -> Result<Committed> {
-    config::update_config(path, |doc, raw| Ok(apply_edit(doc, raw, &edit)?))
+/// atomically. An edit that does not apply is [`EditFailure::Edit`].
+pub fn edit_config(path: &Path, edit: ConfigEdit) -> Result<Committed, EditFailure> {
+    config::update_config(path, |doc, raw| apply_edit(doc, raw, &edit))
 }
 
 /// Applies `edit` to `doc`, whose typed form is `raw`. Changes only the
@@ -247,9 +328,7 @@ fn same_sound(a: &RawSound, b: &RawSound) -> bool {
 /// stays `0.8`). Refuses NaN and infinity.
 fn gain_value(gain: f32) -> Result<Value, EditError> {
     if !gain.is_finite() {
-        return Err(EditError::Invalid(format!(
-            "the gain {gain} is not a number"
-        )));
+        return Err(EditError::GainNotANumber(gain));
     }
     let gain = gain.clamp(MIN_GAIN, MAX_GAIN);
     let wide = gain.to_string().parse::<f64>().unwrap_or(f64::from(gain));
@@ -301,7 +380,7 @@ fn set_mic_key(doc: &mut DocumentMut, key: &str, value: Value) -> Result<(), Edi
         table.set_implicit(false);
     }
     let Some(mic) = mic.as_table_like_mut() else {
-        return Err(EditError::Invalid("`mic` is not a table".to_string()));
+        return Err(EditError::MicNotATable);
     };
     set_value(mic, key, value);
     Ok(())
@@ -319,7 +398,7 @@ fn entry_mut(doc: &mut DocumentMut, index: usize) -> Result<&mut dyn TableLike, 
             .map(|table| table as &mut dyn TableLike),
         _ => None,
     };
-    entry.ok_or_else(|| EditError::Invalid(format!("sound entry {index} is not a table")))
+    entry.ok_or(EditError::SoundNotATable(index))
 }
 
 /// Appends a sound entry with `name` and `path`, after the last one (a new
@@ -343,9 +422,7 @@ fn append_entry(doc: &mut DocumentMut, name: &str, path: &str) -> Result<usize, 
             array.push(table);
             Ok(array.len() - 1)
         }
-        _ => Err(EditError::Invalid(
-            "`sound` is not an array of tables".to_string(),
-        )),
+        _ => Err(EditError::SoundsNotAnArray),
     }
 }
 
@@ -354,7 +431,7 @@ fn append_entry(doc: &mut DocumentMut, name: &str, path: &str) -> Result<usize, 
 /// that table moves it to the next entry, or, if none is left, to the next
 /// table in the file (or the end of the file).
 fn remove_entry(doc: &mut DocumentMut, index: usize) -> Result<(), EditError> {
-    let missing = || EditError::Invalid(format!("sound entry {index} is not in the file"));
+    let missing = || EditError::SoundNotInFile(index);
     match doc.get_mut(SOUND_KEY) {
         Some(Item::ArrayOfTables(tables)) => {
             if index >= tables.len() {
@@ -457,7 +534,7 @@ mod tests {
         names
     }
 
-    fn set_mic_enabled(path: &Path, enabled: bool) -> Result<Committed> {
+    fn set_mic_enabled(path: &Path, enabled: bool) -> Result<Committed, EditFailure> {
         edit_config(path, ConfigEdit::SetMicEnabled(enabled))
     }
 
@@ -489,8 +566,11 @@ mod tests {
     }
 
     /// The [`EditError`] behind `err`.
-    fn edit_error(err: &anyhow::Error) -> Option<&EditError> {
-        err.downcast_ref::<EditError>()
+    fn edit_error(err: &EditFailure) -> Option<&EditError> {
+        match err {
+            EditFailure::Edit { error, .. } => Some(error),
+            _ => None,
+        }
     }
 
     const HORN: &str = "master_gain = 0.5\n\n\
@@ -621,6 +701,109 @@ mod tests {
         assert_eq!(committed.text, before + "hotkey = \"Alt+B\"\n");
         assert_eq!(committed.raw.sounds[1].name, "My bell");
         assert_eq!(committed.raw.sounds[1].path, "BUILTIN:Bell");
+    }
+
+    #[test]
+    fn a_document_whose_layout_refuses_the_edit_gives_a_typed_error() {
+        let raw = parse(HORN).unwrap();
+        let mut mic: DocumentMut = "mic = 1\n".parse().unwrap();
+        assert_eq!(
+            apply_edit(&mut mic, &raw, &ConfigEdit::SetMicEnabled(true)),
+            Err(EditError::MicNotATable)
+        );
+        let mut sounds: DocumentMut = "sound = 1\n".parse().unwrap();
+        assert_eq!(
+            apply_edit(
+                &mut sounds,
+                &raw,
+                &ConfigEdit::AddSound {
+                    name: "Horn".into(),
+                    path: "horn.wav".into()
+                }
+            ),
+            Err(EditError::SoundsNotAnArray)
+        );
+        // NaN is not equal to itself, so match it.
+        assert!(matches!(
+            apply_edit(&mut sounds, &raw, &ConfigEdit::SetMasterGain(f32::NAN)),
+            Err(EditError::GainNotANumber(gain)) if gain.is_nan()
+        ));
+        assert_eq!(
+            remove_entry(&mut sounds, 0),
+            Err(EditError::SoundNotInFile(0))
+        );
+        let mut horn: DocumentMut = HORN.parse().unwrap();
+        assert_eq!(
+            remove_entry(&mut horn, 5),
+            Err(EditError::SoundNotInFile(5))
+        );
+        assert!(matches!(
+            entry_mut(&mut horn, 5),
+            Err(EditError::SoundNotATable(5))
+        ));
+    }
+
+    #[test]
+    fn every_edit_error_renders_in_both_languages() {
+        let cases = [
+            (
+                EditError::TargetChanged,
+                "the sound changed in the config file meanwhile; reload the config and try again",
+                "звук тем временем изменился в файле конфигурации; перезагрузите конфигурацию и \
+                 попробуйте снова",
+            ),
+            (
+                EditError::BuiltinRow,
+                "a built-in sound's row cannot be renamed or removed",
+                "строку встроенного звука нельзя переименовать или удалить",
+            ),
+            (
+                EditError::GainNotANumber(f32::NAN),
+                "the gain NaN is not a number",
+                "громкость NaN не является числом",
+            ),
+            (
+                EditError::GainNotANumber(f32::NEG_INFINITY),
+                "the gain -inf is not a number",
+                "громкость -inf не является числом",
+            ),
+            (
+                EditError::MicNotATable,
+                "`mic` is not a table",
+                "`mic` не является таблицей",
+            ),
+            (
+                EditError::SoundNotATable(3),
+                "sound entry 3 is not a table",
+                "запись звука 3 не является таблицей",
+            ),
+            (
+                EditError::SoundsNotAnArray,
+                "`sound` is not an array of tables",
+                "`sound` не является массивом таблиц",
+            ),
+            (
+                EditError::SoundNotInFile(4),
+                "sound entry 4 is not in the file",
+                "записи звука 4 нет в файле",
+            ),
+        ];
+        for (error, en, ru) in cases {
+            assert_eq!(error.to_string(), en);
+            assert_eq!(error.text().render(Lang::Ru), ru);
+            let failure = EditFailure::Edit {
+                path: PathBuf::from("/cfg/config.toml"),
+                error,
+            };
+            assert_eq!(
+                failure.to_string(),
+                format!("failed to update config /cfg/config.toml: {en}")
+            );
+            assert_eq!(
+                failure.text().render(Lang::Ru),
+                format!("не удалось изменить конфигурацию /cfg/config.toml: {ru}")
+            );
+        }
     }
 
     #[test]
@@ -981,7 +1164,7 @@ mod tests {
         for gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let err = edit_config(&path, ConfigEdit::SetMasterGain(gain)).unwrap_err();
             assert!(
-                matches!(edit_error(&err), Some(EditError::Invalid(_))),
+                matches!(edit_error(&err), Some(EditError::GainNotANumber(_))),
                 "{gain}: {err}"
             );
             assert_eq!(
@@ -1077,7 +1260,7 @@ mod tests {
             for gain in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                 let err = edit_config(&path, edit(gain)).unwrap_err();
                 assert!(
-                    matches!(edit_error(&err), Some(EditError::Invalid(_))),
+                    matches!(edit_error(&err), Some(EditError::GainNotANumber(_))),
                     "{key} {gain}: {err}"
                 );
                 assert_eq!(fs::read_to_string(&path).unwrap(), before, "{key} {gain}");
