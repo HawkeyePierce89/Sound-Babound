@@ -18,8 +18,10 @@ use crate::hotkeys;
 use crate::install::driver_flow::{Cleanup, DriverEvent, DriverFlow, DriverStep, RestartRequest};
 use crate::install::flow::{InstallFlow, InstallState, OfferNote, SETUP_SLOW_AFTER, Unconfirmed};
 use crate::install::runner::{InstallEvent, Step};
-use crate::presence::MIC_ON_REFUSAL;
+use crate::lang::Lang;
+use crate::presence::MicRefusal;
 use crate::sound_list::ListChange;
+use crate::text::Text;
 use crate::tray::IndicatorState;
 use crate::window::audition::RunningAudition;
 use crate::window::device_block::{
@@ -29,7 +31,12 @@ use crate::window::keys::{UNSUPPORTED_UI_KEYS, config_key_name};
 use crate::window::layout::{
     DEFAULT_SIZE, MIN_SIZE, MIN_SLIDER_WIDTH, PERCENT_WIDTH, Size, VOLUME_LABEL_WIDTH, list_width,
 };
-use crate::window::style::{ButtonLook, CHIP_TOOLTIP, ChipDot, ControlState};
+use crate::window::style::{ButtonLook, ChipDot, ControlState};
+
+/// The chip's hint in English.
+fn chip_hint() -> String {
+    Text::ChipTooltip.render(Lang::En)
+}
 
 /// Measures text in `font` outside a frame, as the view's elision does.
 fn measure(ctx: &egui::Context, font: &FontId) -> impl Fn(&str) -> f32 {
@@ -285,6 +292,7 @@ const PLATFORM: ViewPlatform = ViewPlatform {
     missing_hint: "install the cable",
     setup: DeviceSetup::VbCable,
     offer: Offer::Button,
+    lang: Lang::En,
 };
 
 /// The macOS platform with an installable driver.
@@ -297,6 +305,7 @@ const DRIVER_PLATFORM: ViewPlatform = ViewPlatform {
         hint: "install the Sound-Babound Mic driver",
     },
     offer: Offer::Button,
+    lang: Lang::En,
 };
 
 fn view(host: &FakeHost) -> WindowView<FakeSpawner> {
@@ -525,11 +534,11 @@ fn the_box_is_available_in_the_first_frame_after_the_device_appears() {
 #[test]
 fn a_refused_edit_shows_on_the_message_line() {
     let (_ctx, mut view, mut host) = mic_view(config::DEFAULT_CONFIG, Presence::Absent);
-    host.next_edit = Some(Err(crate::presence::MIC_ON_REFUSAL.to_owned()));
+    host.next_edit = Some(Err(MicRefusal.to_string()));
     view.carry_out(Intent::Edit(ConfigEdit::SetMicEnabled(true)), &mut host);
     assert_eq!(
         view.message.as_deref(),
-        Some(crate::presence::MIC_ON_REFUSAL)
+        Some("No virtual mic device: install it first")
     );
 }
 
@@ -1423,9 +1432,11 @@ fn every_indicator_state_has_a_chip_text_without_a_glyph_dot() {
         );
     }
     for indicator in &indicators {
-        let text = chip_text(indicator);
-        assert_eq!(text, indicator.text);
-        assert!(!text.contains('●'), "{text:?} draws the dot as a glyph");
+        for lang in Lang::ALL {
+            let text = chip_text(indicator, lang);
+            assert_eq!(text, indicator.text.render(lang));
+            assert!(!text.contains('●'), "{text:?} draws the dot as a glyph");
+        }
     }
 }
 
@@ -1490,8 +1501,6 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         TITLE,
         MIC_BOX_LABEL,
         MIC_BOX_TOOLTIP,
-        MIC_ON_REFUSAL,
-        CHIP_TOOLTIP,
         SETTINGS_TOOLTIP,
         SETTINGS,
         CHECKING,
@@ -1588,8 +1597,29 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
         assert!(elided.tooltip.is_some(), "{path} was cut");
         strings.push((elided.text, FontFamily::Monospace));
     }
-    for indicator in every_indicator() {
-        strings.push((chip_text(&indicator).to_owned(), FontFamily::Proportional));
+    // The texts converted to the catalogue, in both languages.
+    for lang in Lang::ALL {
+        for indicator in every_indicator() {
+            strings.push((chip_text(&indicator, lang), FontFamily::Proportional));
+        }
+        for text in [MicRefusal.text(), Text::ChipTooltip] {
+            strings.push((text.render(lang), FontFamily::Proportional));
+        }
+        for sample in Text::samples() {
+            match sample.paint {
+                crate::text::Paint::Proportional => {
+                    strings.push((sample.text.render(lang), FontFamily::Proportional));
+                }
+                crate::text::Paint::Caption => strings.push((
+                    sample.text.render(lang).to_uppercase(),
+                    FontFamily::Proportional,
+                )),
+                crate::text::Paint::Monospace => {
+                    strings.push((sample.text.render(lang), FontFamily::Monospace));
+                }
+                crate::text::Paint::NotPainted => {}
+            }
+        }
     }
     // Hotkey labels show in the monospace field, and in problem lines.
     for label in every_hotkey_label() {
@@ -2849,7 +2879,11 @@ fn the_chip_shows_its_state_text_and_chevron() {
                     .into_iter()
                     .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
                     .expect("the chip was recorded");
-                assert_eq!(record.label, expected.text, "{theme:?} {state:?}");
+                assert_eq!(
+                    record.label,
+                    expected.text.render(Lang::En),
+                    "{theme:?} {state:?}"
+                );
                 let look = chip_look(state, open);
                 assert_eq!(
                     record.look,
@@ -2865,7 +2899,10 @@ fn the_chip_shows_its_state_text_and_chevron() {
                     crate::window::style::Chevron::Down
                 };
                 assert_eq!(look.chevron, chevron);
-                assert_eq!(view.last_chip_tooltip.as_deref(), Some(CHIP_TOOLTIP));
+                assert_eq!(
+                    view.last_chip_tooltip.as_deref(),
+                    Some(chip_hint().as_str())
+                );
             }
         }
     }
@@ -2882,7 +2919,7 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
             device: "Cable".to_string(),
             capture: CaptureStatus::Disabled,
         };
-        let full = mic_indicator(true, &host.status).text;
+        let full = mic_indicator(true, &host.status).text.render(Lang::En);
         let mut view = view(&host);
         for _ in 0..2 {
             frame_sized(&ctx, &mut view, &mut host, MIN_SIZE, Vec::new());
@@ -2897,12 +2934,12 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
         );
         assert_eq!(
             view.last_chip_tooltip.as_deref(),
-            Some(chip_tooltip(&full, true).as_str())
+            Some(chip_tooltip(&full, &chip_hint(), true).as_str())
         );
         assert!(
             view.last_chip_tooltip
                 .as_deref()
-                .is_some_and(|tip| tip.starts_with(&full) && tip.ends_with(CHIP_TOOLTIP))
+                .is_some_and(|tip| tip.starts_with(&full) && tip.ends_with(&chip_hint()))
         );
         let switch = painted(SETTINGS);
         assert!(
@@ -2922,7 +2959,7 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
         let elided = matches!(wide.look, widgets::Look::Chip { elided: true, .. });
         assert_eq!(
             view.last_chip_tooltip.as_deref(),
-            Some(chip_tooltip(&full, elided).as_str())
+            Some(chip_tooltip(&full, &chip_hint(), elided).as_str())
         );
     }
 }
@@ -2939,7 +2976,7 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
             device: "Cable".to_string(),
             capture: CaptureStatus::Disabled,
         };
-        let full = mic_indicator(true, &host.status).text;
+        let full = mic_indicator(true, &host.status).text.render(Lang::En);
         let mut view = view(&host);
         // At this width the chip's room lies between its fixed parts
         // and its fixed parts plus the ellipsis.
@@ -2959,7 +2996,7 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
         );
         assert_eq!(
             view.last_chip_tooltip.as_deref(),
-            Some(chip_tooltip(&full, true).as_str()),
+            Some(chip_tooltip(&full, &chip_hint(), true).as_str()),
             "{theme:?}"
         );
         // No text of the chip's is painted: its room held not even the
@@ -5302,5 +5339,42 @@ fn a_path_only_egui_cuts_shows_the_view_tooltip() {
         let banner = assert_path_tooltip(path, theme);
         assert_eq!(banner.path, path, "{theme:?}: the view kept it whole");
         assert_eq!(banner.path_tooltip.as_deref(), Some(path));
+    }
+}
+
+/// The chip and the refused mic box speak the view's language: in Russian
+/// the chip's text, its tooltip and the box's refusal are Russian.
+#[test]
+fn the_chip_and_the_refusal_follow_the_views_language() {
+    for (lang, chip, hint, refusal) in [
+        (
+            Lang::En,
+            "Mic off",
+            "Shows the full virtual mic report",
+            "No virtual mic device: install it first",
+        ),
+        (
+            Lang::Ru,
+            "Микрофон выкл.",
+            "Показывает полный отчёт о виртуальном микрофоне",
+            "Нет виртуального микрофона: сначала установите его",
+        ),
+    ] {
+        let theme = egui::Theme::Light;
+        let ctx = themed(theme);
+        let mut host = FakeHost::of(config::DEFAULT_CONFIG);
+        host.presence = Presence::Absent;
+        let mut view = view_on(&host, ViewPlatform { lang, ..PLATFORM });
+        frame(&ctx, &mut view, &mut host, Vec::new());
+        let record = widgets::records()
+            .into_iter()
+            .find(|record| matches!(record.look, widgets::Look::Chip { .. }))
+            .expect("the chip was recorded");
+        assert_eq!(record.label, chip, "{lang:?}");
+        assert_eq!(view.last_chip_tooltip.as_deref(), Some(hint), "{lang:?}");
+        let (rect, enabled) = view.last_mic_box.expect("the box was drawn");
+        assert!(!enabled, "{lang:?}");
+        let shapes = hovered_shapes(&ctx, &mut view, &mut host, DEFAULT_SIZE, rect.center());
+        assert_one_view_tooltip(&shapes, theme, rect, refusal);
     }
 }

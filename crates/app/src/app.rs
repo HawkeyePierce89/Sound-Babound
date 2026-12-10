@@ -33,7 +33,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{UserAttentionType, Window, WindowAttributes, WindowId};
 
-use crate::actions::{self, Action, AudioControl, MENU_OPEN};
+use crate::actions::{Action, AudioControl, MENU_OPEN};
 use crate::config_edit::ConfigEdit;
 use crate::controller::{ConfigState, Controller, HotkeyGeneration, Hotkeys, Invalidated};
 use crate::hotkey_capture::{CaptureEnd, CaptureId};
@@ -46,6 +46,7 @@ use crate::install::manifest::verify_tree;
 use crate::install::note::NoteStore;
 use crate::install::runner::{self, InstallEvent, Step};
 use crate::instance::{self, Election, Instance};
+use crate::lang::Lang;
 use crate::lifecycle::{
     CloseDecision, HideOps, HideSteps, OpenPlatform, Shutdown, ShutdownSteps, WindowOp,
     WindowState, close_decision, open_ops,
@@ -56,7 +57,7 @@ use crate::presence::{
     MicToggle, Presence, PresenceRequest, PresenceResult, PresenceTracker, PresenceWorker,
     mic_toggle, refuse_edit,
 };
-use crate::tray::{TrayHost, TrayModel, tray_mic_status};
+use crate::tray::{MicStatusLine, TrayHost, TrayModel, tray_mic_status};
 use crate::virtual_mic::{DeviceReply, DeviceWorker, WithVirtualMic};
 use crate::window::audition::{Auditions, ExitReport, ProcessAudition};
 use crate::window::device_block::PostInstallNote;
@@ -130,6 +131,8 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
     };
+    // The UI language, chosen once from the system's first preferred one.
+    let lang = platform::system_language();
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     platform::prepare_event_loop(&mut builder);
@@ -239,15 +242,20 @@ pub fn run() -> Result<()> {
         elevation_owner: ElevationOwner::new(),
         driver_payload,
         tray: None,
-        mic_label: String::new(),
+        lang,
+        mic_line: MicStatusLine::new(&MicStatus::Off, platform::virtual_mic_not_found(), lang),
         last_mic_status: MicStatus::Off,
         tray_dirty: false,
         view_stale: false,
     };
     shell.sync_committed_mic();
     shell.last_mic_status = shell.mic_status();
-    shell.mic_label = shell.current_mic_label();
-    let view_platform = ViewPlatform::current(shell.driver_payload.is_some());
+    shell.mic_line = MicStatusLine::new(
+        &shell.last_mic_status,
+        platform::virtual_mic_not_found(),
+        lang,
+    );
+    let view_platform = ViewPlatform::current(shell.driver_payload.is_some(), lang);
     let view = WindowView::new(&shell.host(None), auditions, view_platform);
     let mut app = App {
         shell,
@@ -410,7 +418,7 @@ fn repaint_deadline(current: Option<Instant>, delay: Duration, now: Instant) -> 
 
 /// The loop event of a menu click. Pure. "Open Sound-Babound" is the show
 /// request [`UserEvent::Open`]; every other item goes to the board's
-/// [`ActionMap`](actions::ActionMap).
+/// [`ActionMap`](crate::actions::ActionMap).
 fn menu_event(id: MenuId) -> UserEvent {
     if id.as_ref() == MENU_OPEN {
         UserEvent::Open
@@ -508,8 +516,11 @@ struct Shell {
     /// The tray icon; `None` before `resumed`, after quit, or when it could
     /// not be created.
     tray: Option<Box<dyn TrayHost>>,
-    /// The text the mic status line shows.
-    mic_label: String,
+    /// The UI language, chosen at startup.
+    lang: Lang,
+    /// The mic status line the tray shows (in `lang`) and the status log
+    /// (in English).
+    mic_line: MicStatusLine,
     /// The mic status last read, which the window's indicator shows. It
     /// tells apart states the status line does not (a capture starting or
     /// running), so a change of it repaints the window.
@@ -846,9 +857,10 @@ impl Shell {
         let broken = matches!(self.controller.config_state(), ConfigState::Broken { .. });
         TrayModel::new(
             self.controller.map(),
-            &self.mic_label,
+            self.mic_line.label(),
             broken,
             self.mic_toggle(),
+            self.lang,
         )
     }
 
@@ -881,30 +893,22 @@ impl Shell {
         })
     }
 
-    /// The status line's text for the engine's current mic status.
-    fn current_mic_label(&self) -> String {
-        actions::mic_status_label(&self.mic_status(), platform::virtual_mic_not_found())
-    }
-
     /// Updates the status line and the rest of the tray; returns whether
     /// the status changed (also a change the status line does not show,
     /// such as a capture that went from starting to running, which the
-    /// window's indicator does). A changed status line is logged; one to an
-    /// active mic sink also logs how to use it.
+    /// window's indicator does). A changed status line is logged in
+    /// English ([`MicStatusLine::update`]); one to an active mic sink also
+    /// logs how to use it.
     fn refresh_mic_status(&mut self) -> bool {
         let status = self.mic_status();
-        let label = actions::mic_status_label(&status, platform::virtual_mic_not_found());
         let status_changed = status != self.last_mic_status;
+        let label_changed = self.mic_line.update(
+            &status,
+            platform::virtual_mic_not_found(),
+            platform::virtual_mic_hint(),
+        );
         if status_changed {
-            self.last_mic_status = status.clone();
-        }
-        let label_changed = label != self.mic_label;
-        if label_changed {
-            tracing::info!("{label}");
-            if matches!(status, MicStatus::Active { .. }) {
-                tracing::info!("{}", platform::virtual_mic_hint());
-            }
-            self.mic_label = label;
+            self.last_mic_status = status;
         }
         self.refresh_tray();
         status_changed || label_changed
@@ -975,7 +979,7 @@ impl WindowHost for Host<'_> {
     /// view shows the error); everything else goes to the controller.
     fn edit(&mut self, edit: ConfigEdit) -> Result<()> {
         if let Some(reason) = refuse_edit(&edit, self.shell.presence.state()) {
-            anyhow::bail!("{reason}");
+            return Err(reason.into());
         }
         let result = self.shell.controller.edit(edit);
         if result.is_ok() {
@@ -1713,7 +1717,11 @@ mod tests {
             menu_event(MenuId::new(MENU_OPEN)),
             UserEvent::Open
         ));
-        for id in [actions::MENU_QUIT, actions::MENU_TOGGLE_MIC, "sound-3"] {
+        for id in [
+            crate::actions::MENU_QUIT,
+            crate::actions::MENU_TOGGLE_MIC,
+            "sound-3",
+        ] {
             match menu_event(MenuId::new(id)) {
                 UserEvent::Menu(menu) => assert_eq!(menu.as_ref(), id),
                 other => panic!("{id}: {other:?}"),

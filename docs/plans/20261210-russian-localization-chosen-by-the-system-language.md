@@ -148,17 +148,17 @@ Five things carry the design:
 - Create: `crates/app/src/lang.rs`, `crates/app/src/text/mod.rs` (and `text/entries.rs` if the entries are split out)
 - Modify: `crates/app/src/main.rs` (modules), `crates/app/src/platform/{mod,macos,windows,linux}.rs`, `Cargo.toml`, `crates/app/Cargo.toml`, `crates/app/src/tray.rs`, `crates/app/src/actions.rs`, `crates/app/src/presence.rs`, `crates/app/src/app.rs`, `crates/app/src/window/view/mod.rs`, `crates/app/src/window/style.rs`, `crates/app/src/window/view/tests.rs`
 
-- [ ] `lang.rs`, pure:
+- [x] `lang.rs`, pure:
   - `enum Lang { En, Ru }` (default `En`);
   - `Lang::from_tag(&str)`: the primary subtag is the text before the first `-`, `_`, `.` or `@`; it is Russian exactly when it equals `ru`, ignoring ASCII case;
   - `Lang::from_preferred(impl IntoIterator<Item = impl AsRef<str>>)`: the first entry decides; an empty list gives English.
-- [ ] `platform/mod.rs`, Linux pure helper gated `cfg(any(target_os = "linux", test))`: `posix_language_tag(var: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String>`.
+- [x] `platform/mod.rs`, Linux pure helper gated `cfg(any(target_os = "linux", test))`: `posix_language_tag(var: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String>`.
   - The locale is the first non-empty of `LC_ALL`, `LC_MESSAGES`, `LANG`.
   - No locale, or `C`/`POSIX` with or without an encoding suffix, gives `None`, and `LANGUAGE` is ignored.
   - Otherwise, if `LANGUAGE` is non-empty, it is split on the ASCII colon as bytes, and only its first non-empty entry is decoded as UTF-8. An invalid entry, or separators only, gives `None`.
   - Otherwise the locale, decoded, is the tag.
-- [ ] `platform/mod.rs`, Windows pure helper gated `cfg(any(target_os = "windows", test))`: `first_multi_sz(&[u16]) -> Option<String>`.
-- [ ] Per OS, `system_language() -> Lang`:
+- [x] `platform/mod.rs`, Windows pure helper gated `cfg(any(target_os = "windows", test))`: `first_multi_sz(&[u16]) -> Option<String>`.
+- [x] Per OS, `system_language() -> Lang`:
   - macOS: `NSLocale::preferredLanguages()`;
   - Windows: `GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, …)` with the usual two-call buffer sizing, then `first_multi_sz`;
   - Linux: `posix_language_tag(|k| std::env::var_os(k).map(OsStringExt::into_vec))`;
@@ -166,7 +166,7 @@ Five things carry the design:
 
   Every path ends in `Lang::from_preferred`. Any read failure gives English. No logging is added.
 
-- [ ] `text/mod.rs`, the `catalogue!` macro. Each entry declares:
+- [x] `text/mod.rs`, the `catalogue!` macro. Each entry declares:
   - the variant;
   - its typed fields, each with one distinguishable sample value (strings like `"‹a›"`, numbers like `7001`, nested typed values);
   - how it is painted: `Proportional`, `Caption` (upper-cased), `Monospace` or `NotPainted`;
@@ -177,20 +177,20 @@ Five things carry the design:
   - `enum Text`;
   - `Text::render(&self, Lang) -> String`;
   - a test-only `Text::samples()` with each entry's painting.
-- [ ] `text/mod.rs`, the pure checker `check_pair(en, ru, values_en, values_ru, reorder_allowed)`. A value is a field's rendering in that language. The check fails on:
+- [x] `text/mod.rs`, the pure checker `check_pair(en, ru, values_en, values_ru, reorder_allowed)`. A value is a field's rendering in that language. The check fails on:
   - an empty Russian rendering;
   - a missing value;
   - two values out of the English order, unless the entry allows reordering;
   - a Russian rendering equal to the English one, unless it is on `SAME_IN_BOTH`, the explicit allowlist (product names, symbols, numbers).
-- [ ] Catalogue tests:
+- [x] Catalogue tests:
   - the walk over `Text::samples()`;
   - the checker itself, fed a hand-made pair with a dropped value and one with two swapped values, each of which it must reject;
   - a font guard: egui's shipped fonts, with `setup_context`, cover `А–Я`, `а–я`, `Ёё`, `«»` and `…` in the proportional and the monospace family.
-- [ ] Wire the language:
+- [x] Wire the language:
   - `app::run` reads `platform::system_language()` once, after the instance election and before building the shell;
   - it is stored in `Shell`;
   - it is given to `ViewPlatform` (a new `lang` field; `ViewPlatform::current` takes it) and from there to `WindowView`.
-- [ ] Tray texts through the catalogue:
+- [x] Tray texts through the catalogue:
   - `OPEN_LABEL`, `NO_SOUNDS_LABEL`, Stop all, Reload config, Open config folder, Quit;
   - `mic_toggle_label`;
   - `MIC_TOGGLE_REFUSED_LABEL`;
@@ -200,11 +200,11 @@ Five things carry the design:
 
   `TrayModel::new` takes the `Lang`. `mic_indicator` returns a `Text`-backed indicator that the view renders with `ViewPlatform.lang`. `CHIP_TOOLTIP` becomes an entry, and `chip_tooltip` takes rendered strings.
 
-- [ ] The mic-on refusal (`MIC_ON_REFUSAL`) becomes a typed `MicRefusal`. `MicToggle.refusal` and `refuse_edit` carry it:
+- [x] The mic-on refusal (`MIC_ON_REFUSAL`) becomes a typed `MicRefusal`. `MicToggle.refusal` and `refuse_edit` carry it:
   - the window's checkbox tooltip renders it in the window's language;
   - the tray warning and the `"{reason}; the mic stays off"` log use its `Display`, today's text.
-- [ ] Separate the status log from the tray. A pure `MicStatusLog` (or one function) decides when to log, and what, from the English rendering (`mic_status_label(…).render(Lang::En)`) exactly as today, including the `virtual_mic_hint` line, which the log keeps in English. The tray gets the label in the shell's language. `refresh_mic_status` uses both.
-- [ ] Tests:
+- [x] Separate the status log from the tray. A pure `MicStatusLog` (or one function) decides when to log, and what, from the English rendering (`mic_status_label(…).render(Lang::En)`) exactly as today, including the `virtual_mic_hint` line, which the log keeps in English. The tray gets the label in the shell's language. `refresh_mic_status` uses both.
+- [x] Tests:
   - `from_tag` and `from_preferred` over every acceptance example: `ru`, `ru-RU`, `ru_RU.UTF-8`, `RU-by`, `ru@latin` and `ru.` give Russian; `en-US`, `uk-UA`, `be`, `rus`, `C`, an empty tag, an empty list and garbage give English; the lists `en, ru` and `fr, ru` give English;
   - `posix_language_tag` over every example of the requirement, with unset and empty variables, invalid bytes and `::`;
   - `first_multi_sz`;
@@ -212,7 +212,7 @@ Five things carry the design:
   - the not-found text of every OS's entry in both languages;
   - the status-log decision through `capture_logs`, run once per language against the same English expectations, including a transition where the status changes while the tray label stays the same (it emits nothing in both languages);
   - the font table takes the converted texts from the catalogue.
-- [ ] Run the gates; they must pass before Task 3.
+- [x] Run the gates; they must pass before Task 3.
 
 ### Task 3: Typed config, edit and reload errors
 

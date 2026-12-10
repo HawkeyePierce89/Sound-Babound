@@ -39,7 +39,9 @@ use winit::window::Window;
 
 use super::{DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::instance::{IO_TIMEOUT, Listener, Transport};
+use crate::lang::Lang;
 use crate::lifecycle::OpenPlatform;
+use crate::text::Text;
 use crate::tray::{TrayHost, TrayModel};
 use crate::tray_menu::IconTray;
 
@@ -112,6 +114,40 @@ fn recording_side(pattern: &str) -> Option<String> {
     ))
 }
 
+/// The UI language: the first of the user's preferred UI languages
+/// (`GetUserPreferredUILanguages`). Any failure gives English.
+pub fn system_language() -> Lang {
+    use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    use windows::core::PWSTR;
+
+    let mut count = 0u32;
+    let mut len = 0u32;
+    // SAFETY: the first call only writes the two counts.
+    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut len) }
+        .is_err()
+        || len == 0
+    {
+        return Lang::En;
+    }
+    let mut buffer = vec![0u16; len as usize];
+    // SAFETY: `buffer` holds the `len` characters the first call asked for,
+    // and the call writes at most that many.
+    if unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut len,
+        )
+    }
+    .is_err()
+    {
+        return Lang::En;
+    }
+    buffer.truncate(len as usize);
+    Lang::from_preferred(super::first_multi_sz(&buffer))
+}
+
 /// What the user does to get the virtual microphone.
 pub fn virtual_mic_hint() -> &'static str {
     "install VB-CABLE from the Sound-Babound window (or from www.vb-cable.com), then choose \
@@ -119,8 +155,8 @@ pub fn virtual_mic_hint() -> &'static str {
 }
 
 /// The tray status when no output matches the virtual device pattern.
-pub fn virtual_mic_not_found() -> &'static str {
-    "not found, install VB-CABLE from the Sound-Babound window"
+pub fn virtual_mic_not_found() -> Text {
+    Text::MicNotFoundWindows
 }
 
 /// What `mic-check` suggests when no output matches the virtual device
@@ -487,7 +523,14 @@ mod tests {
             ["CABLE Input", "CABLE Output"]
         );
         assert!(virtual_mic_hint().contains("CABLE Output"));
-        assert!(virtual_mic_not_found().contains("install VB-CABLE"));
+        assert_eq!(
+            virtual_mic_not_found().render(Lang::En),
+            "not found, install VB-CABLE from the Sound-Babound window"
+        );
+        assert_eq!(
+            virtual_mic_not_found().render(Lang::Ru),
+            "не найден, установите VB-CABLE из окна Sound-Babound"
+        );
         assert_eq!(virtual_device_setup(), DeviceSetup::VbCable);
     }
 
@@ -497,7 +540,6 @@ mod tests {
             assert!(text.contains("from the Sound-Babound window"), "{text}");
             assert!(text.contains("www.vb-cable.com"), "{text}");
         }
-        assert!(virtual_mic_not_found().contains("from the Sound-Babound window"));
     }
 
     #[test]

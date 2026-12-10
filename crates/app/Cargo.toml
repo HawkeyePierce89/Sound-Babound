@@ -66,8 +66,9 @@ libc.workspace = true
 # The single-instance named pipe; the machine type check (IsWow64Process2);
 # the VB-CABLE install: its mutex (CreateMutexW) and the elevated setup
 # (ShellExecuteExW, whose SHELLEXECUTEINFOW needs Win32_System_Registry, in
-# a COM apartment)
+# a COM apartment); the UI language (GetUserPreferredUILanguages)
 windows = { workspace = true, features = [
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

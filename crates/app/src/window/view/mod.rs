@@ -41,10 +41,12 @@ use crate::hotkey_capture::HotkeyCapture;
 use crate::hotkey_capture::{CaptureEffect, CaptureEnd, CaptureId, CaptureState, CaptureTarget};
 use crate::install;
 use crate::install::flow::InstallView;
+use crate::lang::Lang;
 use crate::mic_report::ProbeResult;
 use crate::platform::{self, DeviceSetup, HotkeyKeys, HotkeyStyle};
 use crate::presence::{MicToggle, Presence};
 use crate::sound_list::SoundId;
+use crate::text::Text;
 use crate::tray::{Indicator, mic_indicator};
 use crate::window::audition::{AuditionSpawner, AuditionVolume, Auditions, ExitReport};
 use crate::window::device_block::{
@@ -252,14 +254,18 @@ pub struct ViewPlatform {
     /// What the missing-device block offers on a platform that installs
     /// its device (VB-CABLE or the driver).
     pub offer: Offer,
+    /// The UI language, chosen at startup.
+    pub lang: Lang,
 }
 
 impl ViewPlatform {
     /// The running platform's. `driver_payload` says whether the bundled
-    /// driver matched its manifest at startup (macOS).
-    pub fn current(driver_payload: bool) -> ViewPlatform {
+    /// driver matched its manifest at startup (macOS); `lang` is the
+    /// language the shell chose at startup.
+    pub fn current(driver_payload: bool, lang: Lang) -> ViewPlatform {
         let setup = platform::virtual_device_setup();
         ViewPlatform {
+            lang,
             style: platform::hotkey_style(),
             keys: platform::hotkey_keys(),
             hotkeys_supported: platform::global_hotkeys_supported(),
@@ -1120,7 +1126,7 @@ impl<S: AuditionSpawner> WindowView<S> {
                 .add_enabled(box_enabled, widgets::checkbox(&mut on, MIC_BOX_LABEL))
                 .tip(MIC_BOX_TOOLTIP);
             if let Some(reason) = toggle.refusal {
-                mic_box = mic_box.disabled_tip(reason);
+                mic_box = mic_box.disabled_tip(&reason.text().render(self.platform.lang));
             }
             #[cfg(test)]
             {
@@ -1135,9 +1141,10 @@ impl<S: AuditionSpawner> WindowView<S> {
             let switch = widgets::button(ButtonKind::SettingsSwitch { active }, None, SETTINGS);
             let room = ui.available_width() - switch.width(ui) - ui.spacing().item_spacing.x;
             let look = chip_look(indicator.state, self.report.is_open());
-            let text = chip_text(&indicator);
-            let (chip, elided) = widgets::chip(ui, look, text, room.max(0.0));
-            let tooltip = chip_tooltip(text, elided);
+            let lang = self.platform.lang;
+            let text = chip_text(&indicator, lang);
+            let (chip, elided) = widgets::chip(ui, look, &text, room.max(0.0));
+            let tooltip = chip_tooltip(&text, &Text::ChipTooltip.render(lang), elided);
             let chip = chip.tip(&tooltip);
             #[cfg(test)]
             {
@@ -1993,9 +2000,9 @@ fn volume_texts(control: VolumeControl) -> (&'static str, &'static str) {
     }
 }
 
-/// The indicator chip's text, beside its painted dot. Pure.
-pub fn chip_text(indicator: &Indicator) -> &str {
-    &indicator.text
+/// The indicator chip's text in `lang`, beside its painted dot. Pure.
+pub fn chip_text(indicator: &Indicator, lang: Lang) -> String {
+    indicator.text.render(lang)
 }
 
 /// A line under a list row (or the Stop all field): `indent` points in

@@ -84,7 +84,7 @@ objc2 = "0.6"
 objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioApplication"] }
 # App, macOS: the activation policy and the Dock's reopen event
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager", "NSArray", "NSLocale", "NSString"] }
 
 [profile.release]
 lto = true
