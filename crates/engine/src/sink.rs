@@ -94,8 +94,10 @@ impl fmt::Display for DeviceIdentity {
 /// device the backend can neither describe nor identify (one that just went
 /// away). Its `Display` is the name, or `<unknown device>` for none, for
 /// logs and the CLI; a UI renders [`DeviceName::Unknown`] in its own
-/// language.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// language. Its `Debug` is the quoted text its `Display` gives (`"BlackHole
+/// 2ch"`, `"<unknown device>"`), the form logs printed before the type
+/// existed.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum DeviceName {
     /// The name the backend gave, shown as it is.
     Named(String),
@@ -113,6 +115,15 @@ impl fmt::Display for DeviceName {
         match self {
             DeviceName::Named(name) => f.write_str(name),
             DeviceName::Unknown => f.write_str(Self::UNKNOWN_TEXT),
+        }
+    }
+}
+
+impl fmt::Debug for DeviceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeviceName::Named(name) => fmt::Debug::fmt(name, f),
+            DeviceName::Unknown => fmt::Debug::fmt(Self::UNKNOWN_TEXT, f),
         }
     }
 }

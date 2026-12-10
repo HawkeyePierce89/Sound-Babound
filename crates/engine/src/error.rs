@@ -74,7 +74,10 @@ pub enum BuildError {
 /// `Display` is the backend's message, or the English text of
 /// [`BackendDetail::NoHost`], for logs and the CLI; a UI renders
 /// [`BackendDetail::NoHost`] in its own language and a message as it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Its `Debug` is the quoted text its `Display` gives, so
+/// `BuildError::Backend(..)` prints `Backend("…")` as it did when it held a
+/// `String`.
+#[derive(Clone, PartialEq, Eq)]
 pub enum BackendDetail {
     /// The backend's own message, shown as it is.
     Message(String),
@@ -93,6 +96,15 @@ impl fmt::Display for BackendDetail {
         match self {
             BackendDetail::Message(message) => f.write_str(message),
             BackendDetail::NoHost => f.write_str(Self::NO_HOST_TEXT),
+        }
+    }
+}
+
+impl fmt::Debug for BackendDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackendDetail::Message(message) => fmt::Debug::fmt(message, f),
+            BackendDetail::NoHost => fmt::Debug::fmt(Self::NO_HOST_TEXT, f),
         }
     }
 }
@@ -188,6 +200,21 @@ mod tests {
         assert_ne!(
             BackendDetail::from("no audio host could be opened"),
             BackendDetail::NoHost
+        );
+    }
+
+    #[test]
+    fn backend_details_debug_as_the_old_quoted_string() {
+        let message = "server \"main\" gone\nretrying";
+        let err = BuildError::Backend(BackendDetail::from(message));
+        assert_eq!(format!("{err:?}"), format!("Backend({message:?})"));
+        assert_eq!(
+            format!("{err:?}"),
+            r#"Backend("server \"main\" gone\nretrying")"#
+        );
+        assert_eq!(
+            format!("{:?}", BuildError::Backend(BackendDetail::NoHost)),
+            r#"Backend("no audio host could be opened")"#
         );
     }
 
