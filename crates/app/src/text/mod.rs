@@ -154,13 +154,14 @@ impl TextValue for TxStep {
 }
 
 /// The installer's own output, shown as it is; no output in the
-/// language's words.
+/// language's words. A line that sanitized to nothing stays empty in
+/// English (its diagnostic ends after the colon, as it always did) and
+/// reads as no output in Russian.
 impl TextValue for Excerpt {
     fn value(&self, lang: Lang) -> String {
-        if self.0.is_empty() {
-            Text::NoOutput.render(lang)
-        } else {
-            self.0.clone()
+        match self {
+            Excerpt::Line(line) if !line.is_empty() || lang == Lang::En => line.clone(),
+            Excerpt::Line(_) | Excerpt::NoOutput => Text::NoOutput.render(lang),
         }
     }
 }

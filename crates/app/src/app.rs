@@ -2008,11 +2008,11 @@ mod tests {
             (
                 DriverStep::Unknown(UnknownCause::Exited {
                     code: 1,
-                    excerpt: Excerpt("execution error".to_owned()),
+                    excerpt: Excerpt::Line("execution error".to_owned()),
                 }),
                 OfferNote::Unknown(UnknownCause::Exited {
                     code: 1,
-                    excerpt: Excerpt("execution error".to_owned()),
+                    excerpt: Excerpt::Line("execution error".to_owned()),
                 }),
                 "WARN the Sound-Babound Mic driver install's result is unknown: the installer \
                  exited with code 1: execution error",

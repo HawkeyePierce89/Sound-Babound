@@ -163,7 +163,7 @@ translated stay as they are. There are six areas:
   `crates/app/src/text/entries.rs` (the `Unknown*` entries),
   `crates/app/src/text/mod.rs` (`TextValue for Excerpt`)
 
-- [ ] Make `Excerpt` tell "no output line at all" apart from "a line that
+- [x] Make `Excerpt` tell "no output line at all" apart from "a line that
   sanitizes to nothing".
   - Example shape: `enum Excerpt { NoOutput, Line(String) }`. `last_line`
     returns `None` when no line holds anything but whitespace.
@@ -171,19 +171,19 @@ translated stay as they are. There are six areas:
     colon (`the installer exited with code 1:`).
   - `NoOutput` keeps "no output" in English.
   - In Russian, both render as today (the `NoOutput` text).
-- [ ] Keep the authorization error code untrimmed for English, with control
+- [x] Keep the authorization error code untrimmed for English, with control
   characters turned into blanks, so `SBOSA1 error -42\x07 denied` gives
   `the authorization failed with error -42 : denied` as before. The Russian
   rendering keeps today's trimmed code.
-- [ ] Add these exact cases to the test that compares the English diagnostic
+- [x] Add these exact cases to the test that compares the English diagnostic
   byte for byte with `old_diagnostic`:
   - exit code 1 with the output `"\x07"`;
   - a signal with the output `"\x07"`;
   - exit code 0 with the header `SBOSA1 error -42\x07 denied`.
-- [ ] Keep the genuine no-output cases (empty and whitespace-only output) at
+- [x] Keep the genuine no-output cases (empty and whitespace-only output) at
   "no output".
-- [ ] Pin the Russian rendering of the three edge inputs to today's text.
-- [ ] Run `cargo test --workspace`. It must pass.
+- [x] Pin the Russian rendering of the three edge inputs to today's text.
+- [x] Run `cargo test --workspace`. It must pass.
 
 ### Task 3: Russian wording and the glossary
 

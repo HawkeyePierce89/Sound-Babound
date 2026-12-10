@@ -13,7 +13,7 @@
 //! - input device, default input: устройство ввода, вход по умолчанию;
 //! - on, off (a state): вкл., выкл.
 
-use crate::install::driver::{Excerpt, TxStep, compose_diagnostic};
+use crate::install::driver::{Excerpt, TxStep, compose_diagnostic, excerpt as trimmed};
 use crate::text::{TextValue, ru_plural};
 use babound_engine::{BackendDetail, BuildErrorKind, DeviceName};
 
@@ -1238,7 +1238,7 @@ catalogue! {
     /// The installer exited with a non-zero `code`, its last line `excerpt`.
     UnknownExited {
         code: i32 = 7001,
-        excerpt: Excerpt = Excerpt("‹e›".to_owned()),
+        excerpt: Excerpt = Excerpt::Line("‹e›".to_owned()),
     } => Proportional {
         en: compose_diagnostic(
             &format!("the installer exited with code {code}: "),
@@ -1250,7 +1250,7 @@ catalogue! {
         ),
     }
     /// A signal ended the installer, its last line `excerpt`.
-    UnknownSignal { excerpt: Excerpt = Excerpt("‹e›".to_owned()) } => Proportional {
+    UnknownSignal { excerpt: Excerpt = Excerpt::Line("‹e›".to_owned()) } => Proportional {
         en: compose_diagnostic("the installer was ended by a signal: ", &excerpt.value(Lang::En)),
         ru: compose_diagnostic("установщик был завершён сигналом: ", &excerpt.value(Lang::Ru)),
     }
@@ -1270,13 +1270,17 @@ catalogue! {
         ru: compose_diagnostic("нечитаемый результат установщика: ", excerpt),
     }
     /// The authorization failed with an error `code` and `excerpt`, the
-    /// message.
+    /// message. The code comes untrimmed (control characters blanked): the
+    /// English keeps it whole, the Russian trims its end.
     UnknownAuthorizationFailed {
         code: String = "‹c›".to_owned(),
         excerpt: String = "‹e›".to_owned(),
     } => Proportional {
         en: compose_diagnostic(&format!("the authorization failed with error {code}: "), excerpt),
-        ru: compose_diagnostic(&format!("авторизация не удалась, ошибка {code}: "), excerpt),
+        ru: compose_diagnostic(
+            &format!("авторизация не удалась, ошибка {}: ", trimmed(code)),
+            excerpt,
+        ),
     }
     /// The runner finished without sending a result.
     UnknownRunnerEnded => Proportional {

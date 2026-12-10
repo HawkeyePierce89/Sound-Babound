@@ -1448,7 +1448,7 @@ mod tests {
             (
                 offer(OfferNote::Unknown(UnknownCause::Exited {
                     code: 1,
-                    excerpt: Excerpt("execution error".to_owned()),
+                    excerpt: Excerpt::Line("execution error".to_owned()),
                 })),
                 one(
                     "The installer's result is unknown, so it is not known whether the driver \
@@ -1628,7 +1628,7 @@ mod tests {
             (
                 offer(OfferNote::Unknown(UnknownCause::Exited {
                     code: 1,
-                    excerpt: Excerpt("execution error".to_owned()),
+                    excerpt: Excerpt::Line("execution error".to_owned()),
                 })),
                 one(
                     "Результат установщика неизвестен, поэтому неизвестно, были ли \
@@ -1803,20 +1803,20 @@ mod tests {
             (
                 UnknownCause::Exited {
                     code: 2,
-                    excerpt: Excerpt("boom".to_owned()),
+                    excerpt: Excerpt::Line("boom".to_owned()),
                 },
                 vec!["2", "boom"],
             ),
             (
                 UnknownCause::Exited {
                     code: 2,
-                    excerpt: Excerpt(String::new()),
+                    excerpt: Excerpt::NoOutput,
                 },
                 vec!["2", "нет вывода"],
             ),
             (
                 UnknownCause::Signal {
-                    excerpt: Excerpt("killed".to_owned()),
+                    excerpt: Excerpt::Line("killed".to_owned()),
                 },
                 vec!["killed"],
             ),

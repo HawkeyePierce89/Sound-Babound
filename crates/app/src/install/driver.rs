@@ -334,10 +334,27 @@ pub enum Outcome {
     Unknown(UnknownCause),
 }
 
-/// The installer's last line of output, sanitized ([`excerpt`]); empty
-/// when it printed nothing.
+/// The installer's last line of output, for a diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Excerpt(pub String);
+pub enum Excerpt {
+    /// No line held anything but whitespace: "no output" in each language.
+    NoOutput,
+    /// The last such line, sanitized ([`excerpt`]). It can be empty (a line
+    /// of control characters only): the English diagnostic then ends after
+    /// the colon, as it always did, and the Russian says there was no
+    /// output.
+    Line(String),
+}
+
+impl Excerpt {
+    /// The excerpt of the last non-blank `line`, or no output.
+    pub fn of(line: Option<&str>) -> Excerpt {
+        match line {
+            Some(line) => Excerpt::Line(excerpt(line)),
+            None => Excerpt::NoOutput,
+        }
+    }
+}
 
 /// Why an elevated run's result is unknown. Each excerpt is the installer's
 /// own output, sanitized ([`excerpt`]). Its `Display` is the one-line
@@ -355,8 +372,10 @@ pub enum UnknownCause {
     UnexpectedOutput { excerpt: String },
     /// The result line does not parse.
     UnreadableResult { excerpt: String },
-    /// The authorization failed with the wrapper's error `code` (as it
-    /// printed it) and message.
+    /// The authorization failed with the wrapper's error `code` and
+    /// message. The code is as the wrapper printed it, control characters
+    /// blanked ([`blank_controls`]) and nothing trimmed, which the English
+    /// diagnostic keeps whole; the Russian trims its end ([`excerpt`]).
     AuthorizationFailed { code: String, excerpt: String },
     /// The runner finished without sending a result.
     RunnerEnded,
@@ -451,11 +470,19 @@ pub fn diagnostic(text: &str) -> String {
 /// [`diagnostic`] keeps it inside a line), and it is cut to
 /// [`MAX_DIAGNOSTIC`] characters.
 pub fn excerpt(text: &str) -> String {
-    let line: String = text
+    blank_controls(text)
+        .trim_end()
         .chars()
+        .take(MAX_DIAGNOSTIC)
+        .collect()
+}
+
+/// `text` with every control character (line breaks included) turned into
+/// a space, nothing trimmed or cut.
+pub fn blank_controls(text: &str) -> String {
+    text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    line.trim_end().chars().take(MAX_DIAGNOSTIC).collect()
+        .collect()
 }
 
 /// A diagnostic line: `prefix` (which ends in `": "`) followed by an
@@ -491,12 +518,12 @@ fn outcome(exit_code: Option<i32>, header: &str, body: &[&str]) -> Outcome {
         Some(code) => {
             return Outcome::Unknown(UnknownCause::Exited {
                 code,
-                excerpt: Excerpt(excerpt(last_line(header, body))),
+                excerpt: Excerpt::of(last_line(header, body)),
             });
         }
         None => {
             return Outcome::Unknown(UnknownCause::Signal {
-                excerpt: Excerpt(excerpt(last_line(header, body))),
+                excerpt: Excerpt::of(last_line(header, body)),
             });
         }
     }
@@ -525,7 +552,7 @@ fn outcome(exit_code: Option<i32>, header: &str, body: &[&str]) -> Outcome {
         (WRAPPER_ERROR, Some(rest)) => {
             let (code, message) = rest.split_once(' ').unwrap_or((rest, ""));
             Outcome::Unknown(UnknownCause::AuthorizationFailed {
-                code: excerpt(code),
+                code: blank_controls(code),
                 excerpt: excerpt(message),
             })
         }
@@ -533,14 +560,14 @@ fn outcome(exit_code: Option<i32>, header: &str, body: &[&str]) -> Outcome {
     }
 }
 
-/// The last non-empty line printed, for a diagnostic; empty for no output.
-fn last_line<'a>(header: &'a str, body: &[&'a str]) -> &'a str {
+/// The last line printed that holds more than whitespace, for a
+/// diagnostic; `None` when there is none.
+fn last_line<'a>(header: &'a str, body: &[&'a str]) -> Option<&'a str> {
     body.iter()
         .rev()
         .chain(std::iter::once(&header))
         .find(|line| !line.trim().is_empty())
         .copied()
-        .unwrap_or("")
 }
 
 fn transaction(body: &[&str]) -> Outcome {
@@ -1327,6 +1354,13 @@ mod unknown_cause_tests {
             (Some(0), "SBOSA1 ok\nSBTX1 committed what\n".to_owned()),
             (Some(0), format!("SBOSA1 ok\nSBTX1 {long}\n")),
             (Some(0), "SBOSA1 ok\nno result here\n".to_owned()),
+            // A line of control characters only: the diagnostic ends after
+            // the colon, it is not "no output".
+            (Some(1), "\x07".to_owned()),
+            (None, "\x07".to_owned()),
+            // A control character inside the authorization error's code
+            // stays a blank before the colon.
+            (Some(0), "SBOSA1 error -42\x07 denied".to_owned()),
         ];
         for (exit_code, stdout) in cases {
             let raw = RawOutcome::new(exit_code, stdout.as_bytes());
@@ -1344,19 +1378,83 @@ mod unknown_cause_tests {
         }
     }
 
+    fn unknown(exit_code: Option<i32>, stdout: &str) -> UnknownCause {
+        let (outcome, _) = parse_outcome(&RawOutcome::new(exit_code, stdout.as_bytes()));
+        match outcome {
+            Outcome::Unknown(cause) => cause,
+            other => panic!("{other:?} for {stdout:?}"),
+        }
+    }
+
     #[test]
-    fn an_empty_excerpt_reads_as_no_output_in_each_language() {
-        let cause = UnknownCause::Exited {
-            code: 1,
-            excerpt: Excerpt(String::new()),
-        };
+    fn no_output_reads_as_no_output_in_each_language() {
+        for stdout in ["", "   \n\t\n", "\n\n"] {
+            let cause = unknown(Some(1), stdout);
+            assert_eq!(
+                cause,
+                UnknownCause::Exited {
+                    code: 1,
+                    excerpt: Excerpt::NoOutput,
+                }
+            );
+            assert_eq!(
+                cause.to_string(),
+                "the installer exited with code 1: no output"
+            );
+            assert_eq!(
+                cause.text().render(crate::lang::Lang::Ru),
+                "установщик завершился с кодом 1: нет вывода"
+            );
+            let cause = unknown(None, stdout);
+            assert_eq!(
+                cause.to_string(),
+                "the installer was ended by a signal: no output"
+            );
+            assert_eq!(
+                cause.text().render(crate::lang::Lang::Ru),
+                "установщик был завершён сигналом: нет вывода"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_of_control_characters_keeps_the_old_english_and_today_s_russian() {
+        let cause = unknown(Some(1), "\x07");
         assert_eq!(
-            cause.to_string(),
-            "the installer exited with code 1: no output"
+            cause,
+            UnknownCause::Exited {
+                code: 1,
+                excerpt: Excerpt::Line(String::new()),
+            }
         );
+        assert_eq!(cause.to_string(), "the installer exited with code 1:");
         assert_eq!(
             cause.text().render(crate::lang::Lang::Ru),
             "установщик завершился с кодом 1: нет вывода"
+        );
+
+        let cause = unknown(None, "\x07");
+        assert_eq!(cause.to_string(), "the installer was ended by a signal:");
+        assert_eq!(
+            cause.text().render(crate::lang::Lang::Ru),
+            "установщик был завершён сигналом: нет вывода"
+        );
+
+        let cause = unknown(Some(0), "SBOSA1 error -42\x07 denied");
+        assert_eq!(
+            cause,
+            UnknownCause::AuthorizationFailed {
+                code: "-42 ".to_owned(),
+                excerpt: "denied".to_owned(),
+            }
+        );
+        assert_eq!(
+            cause.to_string(),
+            "the authorization failed with error -42 : denied"
+        );
+        assert_eq!(
+            cause.text().render(crate::lang::Lang::Ru),
+            "авторизация не удалась, ошибка -42: denied"
         );
     }
 
