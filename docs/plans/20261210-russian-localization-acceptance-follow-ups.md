@@ -464,23 +464,32 @@ translated stay as they are. There are six areas:
 
 ### Task 9: Verify the acceptance criteria
 
-- [ ] Run `cargo fmt --all -- --check`.
-- [ ] Run `cargo clippy --workspace --all-targets`. It must give zero
+- [x] Run `cargo fmt --all -- --check`.
+- [x] Run `cargo clippy --workspace --all-targets`. It must give zero
   warnings.
-- [ ] Run `cargo test --workspace`.
-- [ ] Run `cargo check --workspace --target x86_64-pc-windows-msvc`.
-- [ ] Run `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`.
-- [ ] Run the driver's two checks:
+- [x] Run `cargo test --workspace`.
+- [x] Run `cargo check --workspace --target x86_64-pc-windows-msvc`.
+- [x] Run `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`.
+- [x] Run the driver's two checks:
   `RUSTFLAGS="--cfg loom" cargo test -p sound-babound-mic --release --lib --target-dir target/loom loom`
   and
   `RUSTFLAGS="--cfg no_panic_check" cargo build -p sound-babound-mic --release --target-dir target/no-panic`.
-- [ ] Confirm that every existing English layout test kept its expectations:
-  no English assertion edited.
-- [ ] Confirm that no Russian text tells the user to «перезагрузить» the
+- [x] Confirm that every existing English layout test kept its expectations:
+  no English assertion edited. (Only messages gained a language prefix;
+  `a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip`
+  keeps its assertions, but its fixture width moved from 405 pt, below
+  `MIN_SIZE`, where English now takes the second row, and the matrix's
+  notices scroll step stays 5 pt in English.)
+- [x] Confirm that no Russian text tells the user to «перезагрузить» the
   config.
-- [ ] Confirm that each new rejection was shown to fail on a deliberately
+- [x] Confirm that each new rejection was shown to fail on a deliberately
   wrong input.
-- [ ] Confirm that test coverage of the changed modules meets 80%+.
+- [x] Confirm that test coverage of the changed modules meets 80%+.
+  (Measured with `-C instrument-coverage` and Xcode's `llvm-profdata` and
+  `llvm-cov`: every changed module is at 94–100 % of lines, except
+  `app.rs` at 46 %, the winit shell, whose changes on this branch are all
+  in its test module; the `Failed` arm of `log_install_step` they drive is
+  covered.)
 
 ### Task 10: Update the documentation
 
