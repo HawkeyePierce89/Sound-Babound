@@ -1182,4 +1182,20 @@ mod tests {
             "Virtual mic: could not create it, see log"
         );
     }
+
+    #[test]
+    fn every_capture_unavailable_reason_reads_as_today() {
+        for (kind, reason) in [
+            (
+                BuildErrorKind::FeedbackExcluded,
+                "default input is the virtual mic device",
+            ),
+            (BuildErrorKind::NoDevice, "no input device"),
+            (BuildErrorKind::DeviceNotFound, "input device not found"),
+            (BuildErrorKind::UnsupportedFormat, "error, see log"),
+            (BuildErrorKind::Backend, "error, see log"),
+        ] {
+            assert_eq!(capture_unavailable_reason(kind), reason, "{kind:?}");
+        }
+    }
 }

@@ -1393,4 +1393,143 @@ mod tests {
         assert_eq!(capitalized("Done."), "Done.");
         assert_eq!(capitalized(""), "");
     }
+
+    #[test]
+    fn every_failure_note_and_warning_reads_as_today() {
+        use crate::install::flow::{InstallState, InstallView};
+
+        let lines = |state: InstallState| -> Vec<(String, LineKind)> {
+            install_lines(&InstallView {
+                state,
+                running: false,
+            })
+            .lines
+            .into_iter()
+            .map(|line| (line.text, line.kind))
+            .collect()
+        };
+        let offer = |note| InstallState::Offer { note };
+        let one = |text: &str, kind| vec![(text.to_string(), kind)];
+        let cases = [
+            (offer(OfferNote::None), Vec::new()),
+            (
+                offer(OfferNote::Failed("no install folder: denied".into())),
+                one(
+                    "The installation failed: no install folder: denied",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::Exited(3)),
+                one(
+                    "The installation failed: VB-CABLE setup exited with code 3",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                InstallState::Exited {
+                    code: 1603,
+                    until: std::time::Instant::now(),
+                },
+                one(
+                    "The installation failed: VB-CABLE setup exited with code 1603",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::AlreadyRunning),
+                one(
+                    "An installation is already running, or another user may hold the \
+                     installation guard. Wait for it to finish, then try again.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                offer(OfferNote::Denied),
+                one(
+                    "The administrator authorization was denied, so nothing was installed.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::Unknown("osascript exited with 1".into())),
+                one(
+                    "The installer's result is unknown, so it is not known whether the driver \
+                     files were copied: osascript exited with 1",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NotCommitted("copy".into())),
+                one(
+                    "The installation stopped at the copy step. Nothing was changed: an \
+                     installed driver was left as it was.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NoPrivileges),
+                one(
+                    "The installer did not get administrator rights, so nothing was installed.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                offer(OfferNote::NothingInPlace),
+                one(
+                    "The installation failed while replacing the installed driver, and no \
+                     driver is in place now. Try installing again.",
+                    LineKind::Problem,
+                ),
+            ),
+            (
+                InstallState::SetupSlow,
+                one(
+                    "Setup is taking unusually long. It is still running; wait for it to \
+                     finish.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::RestartNeeded,
+                one(
+                    "Setup finished, but Sound-Babound hasn't detected VB-CABLE. Restart \
+                     Windows. If the device is still missing, use the VB-Audio download page.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::RestartFailed),
+                one(
+                    "Driver files were copied, but the macOS audio service could not be \
+                     restarted. Restart the Mac to finish.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::ReplacementUnconfirmed),
+                one(
+                    "Driver files were copied, but Sound-Babound could not confirm that the \
+                     macOS audio service restarted. Restart the Mac to finish.",
+                    LineKind::Warning,
+                ),
+            ),
+            (
+                InstallState::DriverNotConfirmed(Unconfirmed::DeviceNotDetected),
+                one(
+                    "Driver files were copied, but Sound-Babound hasn't detected the \
+                     Sound-Babound Mic device. Restart the Mac to finish.",
+                    LineKind::Warning,
+                ),
+            ),
+        ];
+        for (state, expected) in cases {
+            let case = format!("{state:?}");
+            assert_eq!(lines(state), expected, "{case}");
+        }
+        assert_eq!(
+            enable_failed_text("the app is quitting"),
+            "\"Mic to call\" could not be turned on: the app is quitting"
+        );
+    }
 }

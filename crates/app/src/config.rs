@@ -922,7 +922,13 @@ mod tests {
         let started = Instant::now();
         let err = set_mic_enabled(&path, true).unwrap_err();
         assert!(started.elapsed() >= LOCK_TIMEOUT);
-        assert!(format!("{err:#}").contains("lock"), "{err:#}");
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "failed to lock config {}: another editor holds the config lock",
+                fs::canonicalize(&path).unwrap().display()
+            )
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
         drop(held);
         set_mic_enabled(&path, true).unwrap();
@@ -1246,5 +1252,104 @@ mod tests {
     fn missing_file_source_fails_to_load() {
         let src = SoundSource::File(PathBuf::from("/definitely/not/here.wav"));
         assert!(matches!(src.load(), Err(LoadError::Io { .. })));
+    }
+
+    #[test]
+    fn an_update_of_a_file_that_cannot_be_read_names_the_read() {
+        let dir = TempDir::new("config-english-update-read");
+        // A directory where the file should be: the lock is taken, the read
+        // fails.
+        let path = dir.path().join("config.toml");
+        fs::create_dir(&path).unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        let io = fs::read_to_string(&canonical).unwrap_err();
+        let err = set_mic_enabled(&path, true).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!("failed to read config {}: {io}", canonical.display())
+        );
+    }
+
+    #[test]
+    fn an_update_of_a_file_that_does_not_parse_names_the_update() {
+        let dir = TempDir::new("config-english-update-parse");
+        let text = "master_gain = [\n";
+        let path = write_config(&dir, text);
+        let canonical = fs::canonicalize(&path).unwrap();
+        let toml = toml::from_str::<RawConfig>(text).unwrap_err();
+        let err = set_mic_enabled(&path, true).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "failed to update config {}: invalid config: {toml}",
+                canonical.display()
+            )
+        );
+    }
+
+    #[test]
+    fn an_update_that_would_leave_an_invalid_config_says_so() {
+        let dir = TempDir::new("config-english-update-invalid");
+        let path = write_config(&dir, DEFAULT_CONFIG);
+        let canonical = fs::canonicalize(&path).unwrap();
+        let mut written = String::new();
+        let err = update_config(&path, |doc, _| {
+            doc["master_gain"] = toml_edit::value("loud");
+            written = doc.to_string();
+            Ok(())
+        })
+        .unwrap_err();
+        let toml = toml::from_str::<RawConfig>(&written).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "failed to update config {}: the edit would leave an invalid config: \
+                 invalid config: {toml}",
+                canonical.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_cannot_write_names_the_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("config-english-update-write");
+        let path = write_config(&dir, DEFAULT_CONFIG);
+        let canonical = fs::canonicalize(&path).unwrap();
+        // The lock file exists; then no temp file can be created.
+        set_mic_enabled(&path, false).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let io = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("probe"))
+            .unwrap_err();
+        let result = set_mic_enabled(&path, true);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            format!("failed to write config {}: {io}", canonical.display())
+        );
+    }
+
+    #[test]
+    fn an_unknown_built_in_and_an_empty_path_read_as_today() {
+        assert_eq!(
+            SoundSource::resolve("builtin:nope", Path::new("/cfg")),
+            Err(
+                "unknown built-in sound \"builtin:nope\"; available: builtin:demo, \
+                 builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
+                 builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, \
+                 builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            SoundSource::resolve("  ", Path::new("/cfg")),
+            Err("path is empty".to_string())
+        );
     }
 }

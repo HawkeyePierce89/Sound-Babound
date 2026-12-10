@@ -553,4 +553,115 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_rows_read_as_today() {
+        let board = board(
+            "[[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n\
+             [mic]\nenabled = true\n",
+        );
+        let model = TrayModel::new(board.map(), "Virtual mic: starting", false, ALLOWED);
+        let texts: Vec<(&str, bool)> = rows(&model)
+            .into_iter()
+            .map(|(_, text, enabled)| (text, enabled))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("Virtual mic: starting", false),
+                ("Mic to call: on", true),
+                ("---", false),
+                ("Open Sound-Babound", true),
+                ("---", false),
+                ("Rimshot", true),
+                ("Air horn", true),
+                ("Drum roll", true),
+                ("Crickets", true),
+                ("Applause", true),
+                ("Sad trombone", true),
+                ("Bell", true),
+                ("Buzzer", true),
+                ("Ding", true),
+                ("Boing", true),
+                ("Laugh", true),
+                ("Slide whistle", true),
+                ("Gone", false),
+                ("---", false),
+                ("Stop all", true),
+                ("Reload config", true),
+                ("Open config folder", true),
+                ("---", false),
+                ("Quit", true),
+            ]
+        );
+        assert_eq!(OPEN_LABEL, "Open Sound-Babound");
+        assert_eq!(NO_SOUNDS_LABEL, "No sounds configured");
+        assert_eq!(
+            crate::actions::MIC_TOGGLE_REFUSED_LABEL,
+            "Mic to call: off (no virtual device)"
+        );
+    }
+
+    #[test]
+    fn every_indicator_text_reads_as_today() {
+        let cases = [
+            (false, MicStatus::Off, "Mic off"),
+            (true, MicStatus::Off, "Mic not running, see log"),
+            (true, MicStatus::Starting, "Mic starting…"),
+            (
+                true,
+                MicStatus::NotFound("BlackHole".to_string()),
+                "Virtual mic device not found",
+            ),
+            (
+                true,
+                MicStatus::Failed("boom".to_string()),
+                "Virtual mic error, see log",
+            ),
+            (
+                true,
+                active(CaptureStatus::Running("Built-in".to_string())),
+                "Mic on",
+            ),
+            (
+                true,
+                active(CaptureStatus::Starting),
+                "Microphone starting…",
+            ),
+            (
+                true,
+                active(CaptureStatus::Disabled),
+                "Microphone access denied; sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::FeedbackExcluded)),
+                "Microphone unavailable (default input is the virtual mic device); \
+                 sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::NoDevice)),
+                "Microphone unavailable (no input device); sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::DeviceNotFound)),
+                "Microphone unavailable (input device not found); sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::UnsupportedFormat)),
+                "Microphone unavailable (error, see log); sounds still reach the call",
+            ),
+            (
+                true,
+                active(unavailable(BuildErrorKind::Backend)),
+                "Microphone unavailable (error, see log); sounds still reach the call",
+            ),
+        ];
+        for (enabled, status, text) in cases {
+            assert_eq!(mic_indicator(enabled, &status).text, text, "{status:?}");
+        }
+    }
 }

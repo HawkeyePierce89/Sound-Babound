@@ -635,8 +635,13 @@ mod tests {
         let err = auditions
             .toggle(SoundId(0), "Horn", &source, V)
             .unwrap_err();
-        assert!(err.starts_with("cannot play \"Horn\": "), "{err}");
-        assert!(err.contains("builtin:nope"), "{err}");
+        assert_eq!(
+            err,
+            "cannot play \"Horn\": unknown built-in sound \"builtin:nope\"; available: \
+             builtin:demo, builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
+             builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, builtin:ding, \
+             builtin:boing, builtin:laugh, builtin:slide-whistle"
+        );
         assert_eq!(auditions.playing(), None);
         assert!(spawner.events.borrow().is_empty());
     }
@@ -647,7 +652,7 @@ mod tests {
         *spawner.fail.borrow_mut() = true;
         let source = resolved("builtin:airhorn", Path::new("/cfg"));
         let err = auditions.toggle(SoundId(0), "A", &source, V).unwrap_err();
-        assert!(err.contains("no such program"), "{err}");
+        assert_eq!(err, "no such program");
         assert_eq!(auditions.playing(), None);
     }
 
@@ -709,8 +714,14 @@ mod tests {
             failure_message("a\n\nsomething broke\n\n", "exit status: 1"),
             "something broke"
         );
-        let message = failure_message("  \n", "exit status: 101");
-        assert!(message.contains("exit status: 101"), "{message}");
+        assert_eq!(
+            failure_message("  \n", "exit status: 101"),
+            "the sound did not play (exit status: 101)"
+        );
+        assert_eq!(
+            failure_message("", "signal: 9 (SIGKILL)"),
+            "the sound did not play (signal: 9 (SIGKILL))"
+        );
     }
 
     #[test]
@@ -792,7 +803,13 @@ mod tests {
         let Err(err) = spawner.spawn(0, OsStr::new("x"), V) else {
             panic!("the spawn should fail");
         };
-        assert!(format!("{err:#}").contains("cannot start the audition"));
+        let io = Command::new("/nonexistent/sound-babound-audition-test")
+            .spawn()
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!("cannot start the audition: {io}")
+        );
         drop(spawner);
         // The sender is gone with the spawner: nothing was ever sent.
         assert!(reports.recv_timeout(Duration::from_secs(5)).is_err());

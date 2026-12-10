@@ -1117,10 +1117,11 @@ path = "sounds/mine.wav"
             row.problems
         );
         assert_eq!(row.hotkey_label, "Ctrl+Bogus", "shown as written");
-        assert!(
-            model
-                .describe(&row.problems[0])
-                .starts_with("The hotkey is not valid: ")
+        assert_eq!(
+            model.describe(&row.problems[0]),
+            "The hotkey is not valid: invalid hotkey \"Ctrl+Bogus\": Couldn't recognize \
+             \"Bogus\" as a valid key for hotkey, if you feel like it should be, please report \
+             this to https://github.com/tauri-apps/muda."
         );
         // An invalid Stop all is a problem on its own field only.
         assert!(matches!(
@@ -1231,7 +1232,10 @@ path = "sounds/mine.wav"
         let state = State::of(TWO_SOUNDS);
         let model = state.model();
         let path = Path::new(OsStr::from_bytes(b"/tmp/\xff.wav"));
-        assert!(model.add_file(path).unwrap_err().contains("UTF-8"));
+        assert_eq!(
+            model.add_file(path),
+            Err("/tmp/\u{fffd}.wav is not a UTF-8 path".to_string())
+        );
     }
 
     #[test]
@@ -1672,5 +1676,45 @@ path = "sounds/mine.wav"
             Sound::load_file(fixture)
                 .unwrap_or_else(|err| panic!("{extension} does not decode: {err}"));
         }
+    }
+
+    #[test]
+    fn the_reasons_a_file_cannot_play_read_as_today() {
+        let dir = crate::test_support::TempDir::new("model-english-unplayable");
+        let junk = dir.path().join("junk.wav");
+        std::fs::write(&junk, b"not audio").unwrap();
+        let missing = dir.path().join("missing.wav");
+        let state = State::of(&format!(
+            "[[sound]]\nname = \"Junk\"\npath = '{}'\n\
+             [[sound]]\nname = \"Missing\"\npath = '{}'\n\
+             [[sound]]\nname = \"Gone\"\npath = \"builtin:nope\"\n",
+            junk.display(),
+            missing.display()
+        ));
+        let model = state.model();
+        let reason = |name| model.row(id_of(&model, name)).unwrap().playable.clone();
+        assert_eq!(
+            reason("Junk"),
+            Err(format!(
+                "{}: unsupported format: \
+                 unsupported feature: core (probe): no suitable format reader found",
+                junk.display()
+            ))
+        );
+        let io = std::fs::File::open(&missing).unwrap_err();
+        assert_eq!(
+            reason("Missing"),
+            Err(format!("{}: cannot read: {io}", missing.display()))
+        );
+        assert_eq!(
+            reason("Gone"),
+            Err(
+                "unknown built-in sound \"builtin:nope\"; available: builtin:demo, \
+                 builtin:rimshot, builtin:airhorn, builtin:drumroll, builtin:crickets, \
+                 builtin:applause, builtin:sad-trombone, builtin:bell, builtin:buzzer, \
+                 builtin:ding, builtin:boing, builtin:laugh, builtin:slide-whistle"
+                    .to_string()
+            )
+        );
     }
 }

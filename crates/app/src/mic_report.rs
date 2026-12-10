@@ -1052,3 +1052,288 @@ mod tests {
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
+
+/// Byte-exact English reports: each case renders [`format_mic_check`] from a
+/// check built through [`check_with`] with a fake probe, fixed paths and
+/// fixed stream descriptions, and compares the whole text, trailing newline
+/// included, with its file under `testdata/report/`.
+#[cfg(test)]
+mod report_fixtures {
+    use super::*;
+
+    use crate::test_support::TempDir;
+
+    const HINT: &str = "install the cable";
+
+    /// The config path every report shows.
+    const CONFIG: &str = "/cfg/config.toml";
+
+    /// Where the platform's default device name stands in a fixture: the
+    /// one note that names it differs per OS.
+    const DEFAULT_DEVICE: &str = "@DEFAULT_DEVICE@";
+
+    fn info(name: &str, rate: u32, channels: u16, format: &str) -> StreamInfo {
+        StreamInfo {
+            identity: babound_engine::DeviceIdentity::new(name),
+            device_name: name.to_string(),
+            sample_rate: rate,
+            channels,
+            sample_format: format.to_string(),
+        }
+    }
+
+    fn found() -> MicProbe {
+        MicProbe {
+            sink: Ok(info("BlackHole 2ch", 48_000, 2, "f32")),
+            capture: Some(Ok(info("Built-in Microphone", 44_100, 1, "i16"))),
+            excluded_default: None,
+        }
+    }
+
+    /// A pattern the config sets itself, so no OS finds it by a UID.
+    fn mic(enabled: bool) -> MicConfig {
+        MicConfig {
+            enabled,
+            virtual_device: "BlackHole".to_string(),
+            device_prefer: None,
+            device_explicit: true,
+            ..MicConfig::default()
+        }
+    }
+
+    fn check(
+        notes: Vec<String>,
+        mic: MicConfig,
+        access: MicrophoneAccess,
+        probe: MicProbe,
+    ) -> MicCheck {
+        check_with(Some(PathBuf::from(CONFIG)), mic, notes, access, |_| probe)
+    }
+
+    /// The notes of reading `text` as the config file, with the temp path
+    /// shown as [`CONFIG`].
+    fn notes_of(text: Option<&str>) -> Vec<String> {
+        let dir = TempDir::new("report-fixture");
+        let path = dir.path().join("config.toml");
+        if let Some(text) = text {
+            std::fs::write(&path, text).unwrap();
+        }
+        let shown = path.display().to_string();
+        mic_config_at(&path)
+            .1
+            .into_iter()
+            .map(|note| note.replace(&shown, CONFIG))
+            .collect()
+    }
+
+    fn assert_fixture(name: &str, check: &MicCheck) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/report")
+            .join(format!("{name}.txt"));
+        let expected = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+            .replace(
+                DEFAULT_DEVICE,
+                &format!("{:?}", platform::default_virtual_device()),
+            );
+        let report = format_mic_check(check, HINT);
+        assert_eq!(report.text, expected, "{name}");
+    }
+
+    #[test]
+    fn a_missing_config() {
+        let notes = notes_of(None);
+        assert_fixture(
+            "missing-config",
+            &check(notes, mic(false), MicrophoneAccess::Granted, found()),
+        );
+    }
+
+    #[test]
+    fn a_malformed_config() {
+        let notes = notes_of(Some("[mic\nenabled = true\n"));
+        assert_fixture(
+            "malformed-config",
+            &check(notes, mic(false), MicrophoneAccess::Granted, found()),
+        );
+    }
+
+    #[test]
+    fn a_clamped_and_a_nan_gain() {
+        let notes = notes_of(Some("[mic]\nsound_gain = 9.0\nmic_gain = nan\n"));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_fixture(
+            "clamped-and-nan-gain",
+            &check(notes, mic(true), MicrophoneAccess::Granted, found()),
+        );
+    }
+
+    #[test]
+    fn an_empty_virtual_device() {
+        let notes = notes_of(Some("[mic]\nenabled = true\nvirtual_device = \"\"\n"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_fixture(
+            "empty-virtual-device",
+            &check(notes, mic(true), MicrophoneAccess::Granted, found()),
+        );
+    }
+
+    #[test]
+    fn mic_on_and_found_by_pattern() {
+        assert_fixture(
+            "mic-on-found-by-pattern",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Granted, found()),
+        );
+    }
+
+    #[test]
+    fn mic_off() {
+        assert_fixture(
+            "mic-off",
+            &check(Vec::new(), mic(false), MicrophoneAccess::Granted, found()),
+        );
+    }
+
+    #[test]
+    fn an_unknown_config_path_and_a_preference() {
+        let mut preferring = mic(true);
+        preferring.device_prefer = Some("2ch".to_string());
+        let check = check_with(
+            None,
+            preferring,
+            Vec::new(),
+            MicrophoneAccess::Granted,
+            |_| found(),
+        );
+        assert_fixture("unknown-config-and-preference", &check);
+    }
+
+    #[test]
+    fn found_by_uid() {
+        let mut check = check(Vec::new(), mic(true), MicrophoneAccess::Granted, found());
+        check.mic.virtual_device = "Sound-Babound Mic".to_string();
+        check.device_uid = Some("SoundBaboundMic_Device_UID");
+        check.probe.sink = Ok(info("Sound-Babound Mic", 48_000, 2, "f32"));
+        assert_fixture("found-by-uid", &check);
+    }
+
+    #[test]
+    fn not_found_by_pattern() {
+        let probe = MicProbe {
+            sink: Err(BuildError::DeviceNotFound("BlackHole".into())),
+            ..found()
+        };
+        assert_fixture(
+            "not-found-by-pattern",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Granted, probe),
+        );
+    }
+
+    #[test]
+    fn not_found_by_uid() {
+        let probe = MicProbe {
+            sink: Err(BuildError::DeviceNotFound("Sound-Babound Mic".into())),
+            ..found()
+        };
+        let mut check = check(Vec::new(), mic(true), MicrophoneAccess::Granted, probe);
+        check.mic.virtual_device = "Sound-Babound Mic".to_string();
+        check.device_uid = Some("SoundBaboundMic_Device_UID");
+        assert_fixture("not-found-by-uid", &check);
+    }
+
+    #[test]
+    fn backend_errors_with_their_detail() {
+        let probe = MicProbe {
+            sink: Err(BuildError::Backend("device busy (code -50)".into())),
+            capture: Some(Err(BuildError::Backend("input busy".into()))),
+            excluded_default: None,
+        };
+        assert_fixture(
+            "backend-errors",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Granted, probe),
+        );
+    }
+
+    #[test]
+    fn a_capture_backend_error_alone() {
+        let probe = MicProbe {
+            capture: Some(Err(BuildError::UnsupportedFormat("I48".into()))),
+            ..found()
+        };
+        assert_fixture(
+            "capture-unsupported-format",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Granted, probe),
+        );
+    }
+
+    #[test]
+    fn no_microphone() {
+        let probe = MicProbe {
+            capture: Some(Err(BuildError::NoDevice)),
+            ..found()
+        };
+        assert_fixture(
+            "no-microphone",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Granted, probe),
+        );
+    }
+
+    #[test]
+    fn the_excluded_default_input_with_a_fallback() {
+        let probe = MicProbe {
+            excluded_default: Some("Sound-Babound Mic".into()),
+            ..found()
+        };
+        assert_fixture(
+            "excluded-default-with-fallback",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Granted, probe),
+        );
+    }
+
+    #[test]
+    fn the_excluded_default_input_without_a_fallback() {
+        let probe = MicProbe {
+            capture: Some(Err(BuildError::FeedbackExcluded("BlackHole 2ch".into()))),
+            excluded_default: Some("BlackHole 2ch".into()),
+            ..found()
+        };
+        assert_fixture(
+            "excluded-default-without-fallback",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Granted, probe),
+        );
+    }
+
+    #[test]
+    fn a_denied_permission() {
+        // A denied permission probes no capture.
+        let probe = MicProbe {
+            capture: None,
+            ..found()
+        };
+        assert_fixture(
+            "permission-denied",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Denied, probe),
+        );
+    }
+
+    #[test]
+    fn an_undetermined_permission() {
+        assert_fixture(
+            "permission-undetermined",
+            &check(
+                Vec::new(),
+                mic(true),
+                MicrophoneAccess::Undetermined,
+                found(),
+            ),
+        );
+    }
+
+    #[test]
+    fn an_unknown_permission() {
+        assert_fixture(
+            "permission-unknown",
+            &check(Vec::new(), mic(true), MicrophoneAccess::Unknown, found()),
+        );
+    }
+}

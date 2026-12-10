@@ -1,0 +1,8 @@
+Config file: /cfg/config.toml
+Mic to call: on
+Virtual device pattern: "BlackHole"
+Virtual device: not found
+Microphone input: Built-in Microphone (44100 Hz, 1 ch, i16)
+Microphone permission: granted
+Virtual mic: unavailable
+  - no output device matches "BlackHole": install the cable

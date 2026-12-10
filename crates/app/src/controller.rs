@@ -2073,4 +2073,148 @@ mod tests {
         controller.play(id);
         assert_eq!(audio(&controller).plays.borrow().len(), 1);
     }
+
+    // --- English messages ------------------------------------------------
+
+    /// The window's text of an edit or reload error: the whole chain.
+    fn shown(err: &anyhow::Error) -> String {
+        format!("{err:#}")
+    }
+
+    #[test]
+    fn the_banner_of_a_config_that_cannot_be_read() {
+        let dir = TempDir::new("controller-english-read");
+        // A directory where the file should be: reading it fails.
+        let path = dir.path().join("config.toml");
+        fs::create_dir(&path).unwrap();
+        let io = fs::read_to_string(&path).unwrap_err();
+        let controller =
+            TestController::start(Some(path.clone()), FakeAudio::new(), granted).unwrap();
+        let expected = format!("failed to read config {}: {io}", path.display());
+        assert_eq!(
+            controller.config_state(),
+            &ConfigState::Broken {
+                error: expected,
+                path
+            }
+        );
+    }
+
+    #[test]
+    fn the_banner_and_the_reload_error_of_a_config_that_does_not_parse() {
+        let dir = TempDir::new("controller-english-parse");
+        let text = "master_gain = [\n";
+        let (mut controller, path) = started(&dir, text);
+        let toml = toml::from_str::<RawConfig>(text).unwrap_err();
+        let expected = format!(
+            "failed to parse config {}: invalid config: {toml}",
+            path.display()
+        );
+        assert_eq!(
+            controller.config_state(),
+            &ConfigState::Broken {
+                error: expected.clone(),
+                path: path.clone()
+            }
+        );
+        // A failed reload shows the same chain, and the banner keeps it.
+        let err = controller.reload().unwrap_err();
+        assert_eq!(shown(&err), expected);
+        assert_eq!(
+            controller.config_state(),
+            &ConfigState::Broken {
+                error: expected,
+                path
+            }
+        );
+    }
+
+    #[test]
+    fn every_refusal_reads_as_today() {
+        assert_eq!(
+            Refusal::Broken.to_string(),
+            "the config file has an error; fix it and reload the config before editing"
+        );
+        assert_eq!(
+            Refusal::NoConfigFile.to_string(),
+            "the config file location is unknown"
+        );
+        assert_eq!(Refusal::ShuttingDown.to_string(), "the app is quitting");
+
+        // The window shows them as the whole chain, which is the refusal.
+        let mut without = TestController::start(None, FakeAudio::new(), granted).unwrap();
+        let err = without.edit(ConfigEdit::SetMasterGain(0.25)).unwrap_err();
+        assert_eq!(shown(&err), "the config file location is unknown");
+        let dir = TempDir::new("controller-english-refusals");
+        let (mut broken, _) = started(&dir, "master_gain = [\n");
+        let err = broken.edit(ConfigEdit::SetMasterGain(0.25)).unwrap_err();
+        assert_eq!(
+            shown(&err),
+            "the config file has an error; fix it and reload the config before editing"
+        );
+        let (mut quitting, _) = started(&dir, EDITABLE);
+        quitting.begin_shutdown();
+        let err = quitting.edit(ConfigEdit::SetMasterGain(0.25)).unwrap_err();
+        assert_eq!(shown(&err), "the app is quitting");
+        let err = quitting.reload().unwrap_err();
+        assert_eq!(shown(&err), "the app is quitting");
+    }
+
+    #[test]
+    fn every_edit_error_reads_as_today() {
+        let dir = TempDir::new("controller-english-edit-errors");
+        let (mut controller, path) = started(&dir, EDITABLE);
+        let canonical = fs::canonicalize(&path).unwrap();
+        let failed =
+            |reason: &str| format!("failed to update config {}: {reason}", canonical.display());
+
+        let stale = RawSound {
+            name: "Theirs".into(),
+            ..mine()
+        };
+        let err = controller
+            .edit(ConfigEdit::SetName {
+                target: EntryTarget::Entry {
+                    index: 1,
+                    expected: stale,
+                },
+                name: "Ours".into(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            shown(&err),
+            failed(
+                "the sound changed in the config file meanwhile; reload the config and try again"
+            )
+        );
+
+        let rim = RawSound {
+            name: "Rim".into(),
+            path: "builtin:rimshot".into(),
+            hotkey: Some("Ctrl+Shift+1".into()),
+            gain: 1.0,
+        };
+        let err = controller
+            .edit(ConfigEdit::RemoveSound {
+                target: EntryTarget::Canonical {
+                    builtin: builtin("rimshot").unwrap(),
+                    expected: Some((0, rim)),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(
+            shown(&err),
+            failed("a built-in sound's row cannot be renamed or removed")
+        );
+
+        let err = controller
+            .edit(ConfigEdit::SetMasterGain(f32::NAN))
+            .unwrap_err();
+        assert_eq!(shown(&err), failed("the gain NaN is not a number"));
+        let err = controller
+            .edit(ConfigEdit::SetMicSoundGain(f32::INFINITY))
+            .unwrap_err();
+        assert_eq!(shown(&err), failed("the gain inf is not a number"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), EDITABLE);
+    }
 }
