@@ -384,6 +384,97 @@ impl std::fmt::Display for ConfigLoadError {
 
 impl std::error::Error for ConfigLoadError {}
 
+/// Why a headless read of the config fell back to the defaults or adjusted
+/// a value: the notes `mic-check`, the window's mic report and `play` show.
+/// Its `Display` is the English text the CLI and the logs show; the
+/// window's report renders [`ConfigNote::text`] in its language, with the
+/// paths, config keys and io or TOML details as they are.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigNote {
+    /// There is no config file at `path`.
+    NoFile { path: PathBuf },
+    /// The file at `path` could not be read: the io error's text.
+    Unreadable { path: PathBuf, detail: String },
+    /// The file is not a valid config.
+    Malformed(ConfigLoadError),
+    /// The config file's location is unknown: the error's text.
+    CannotLocate { detail: String },
+    /// The gain `what` (a config key) is NaN, so 1.0 is used.
+    GainNaN { what: String },
+    /// The gain `what` is outside [`MIN_GAIN`, `MAX_GAIN`] and clamped.
+    ///
+    /// [`MIN_GAIN`]: crate::hotkeys::MIN_GAIN
+    /// [`MAX_GAIN`]: crate::hotkeys::MAX_GAIN
+    GainClamped {
+        what: String,
+        value: f32,
+        clamped: f32,
+    },
+    /// `master_gain` is NaN, so its `default` is used.
+    MasterGainNaN { default: f32 },
+    /// `[mic] virtual_device` is blank, so the platform's `default` is used.
+    EmptyVirtualDevice { default: String },
+}
+
+impl ConfigNote {
+    /// The note as a UI text.
+    pub fn text(&self) -> Text {
+        match self {
+            ConfigNote::NoFile { path } => Text::NoteNoConfigFile {
+                path: path.display().to_string(),
+            },
+            ConfigNote::Unreadable { path, detail } => Text::NoteUnreadable {
+                path: path.display().to_string(),
+                detail: detail.clone(),
+            },
+            ConfigNote::Malformed(err) => {
+                let detail = match &err.kind {
+                    ConfigLoadKind::Read(detail) | ConfigLoadKind::Parse(detail) => detail,
+                };
+                Text::NoteMalformed {
+                    path: err.path.display().to_string(),
+                    detail: detail.clone(),
+                }
+            }
+            ConfigNote::CannotLocate { detail } => Text::NoteCannotLocate {
+                detail: detail.clone(),
+            },
+            ConfigNote::GainNaN { what } => Text::NoteGainNaN { what: what.clone() },
+            ConfigNote::GainClamped {
+                what,
+                value,
+                clamped,
+            } => Text::NoteGainClamped {
+                what: what.clone(),
+                value: value.to_string(),
+                clamped: clamped.to_string(),
+            },
+            ConfigNote::MasterGainNaN { default } => Text::NoteMasterGainNaN {
+                default: default.to_string(),
+            },
+            ConfigNote::EmptyVirtualDevice { default } => Text::NoteEmptyVirtualDevice {
+                default: default.clone(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text().render(Lang::En))
+    }
+}
+
+/// Parses config text read from `path`, without the file's own read: the
+/// error is the typed [`ConfigLoadError`] (its kind
+/// [`ConfigLoadKind::Parse`]).
+pub fn parse_at(path: &Path, text: &str) -> Result<RawConfig, ConfigLoadError> {
+    parse_detail(text).map_err(|detail| ConfigLoadError {
+        path: path.to_owned(),
+        kind: ConfigLoadKind::Parse(detail),
+    })
+}
+
 /// The step of [`update_config`] that failed, with its io or TOML detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateStep {

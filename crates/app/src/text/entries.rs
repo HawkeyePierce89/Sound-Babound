@@ -14,7 +14,7 @@
 //! - on, off (a state): вкл., выкл.
 
 use crate::text::TextValue;
-use babound_engine::BuildErrorKind;
+use babound_engine::{BackendDetail, BuildErrorKind, DeviceName};
 
 use crate::lang::Lang;
 
@@ -100,26 +100,34 @@ catalogue! {
     }
     /// The mic sink plays into `device` and the microphone is heard (or
     /// starting).
-    MicStatusActive { device: String = "‹a›".to_owned() } => NotPainted {
-        en: format!("Virtual mic: {device} (active)"),
-        ru: format!("Виртуальный микрофон: {device} (активен)"),
+    MicStatusActive { device: DeviceName = DeviceName::Named("‹a›".to_owned()) } => NotPainted {
+        en: format!("Virtual mic: {} (active)", device.value(Lang::En)),
+        ru: format!("Виртуальный микрофон: {} (активен)", device.value(Lang::Ru)),
     }
     /// The mic sink plays into `device`, but microphone access is denied.
-    MicStatusActiveDenied { device: String = "‹a›".to_owned() } => NotPainted {
-        en: format!("Virtual mic: {device} (active, microphone access denied)"),
-        ru: format!("Виртуальный микрофон: {device} (активен, доступ к микрофону запрещён)"),
+    MicStatusActiveDenied { device: DeviceName = DeviceName::Named("‹a›".to_owned()) } => NotPainted {
+        en: format!(
+            "Virtual mic: {} (active, microphone access denied)",
+            device.value(Lang::En)
+        ),
+        ru: format!(
+            "Виртуальный микрофон: {} (активен, доступ к микрофону запрещён)",
+            device.value(Lang::Ru)
+        ),
     }
     /// The mic sink plays into `device`, but the capture is unavailable.
     MicStatusActiveUnavailable {
-        device: String = "‹a›".to_owned(),
+        device: DeviceName = DeviceName::Named("‹a›".to_owned()),
         kind: BuildErrorKind = BuildErrorKind::NoDevice,
     } => NotPainted {
         en: format!(
-            "Virtual mic: {device} (active, microphone unavailable: {})",
+            "Virtual mic: {} (active, microphone unavailable: {})",
+            device.value(Lang::En),
             kind.value(Lang::En)
         ),
         ru: format!(
-            "Виртуальный микрофон: {device} (активен, микрофон недоступен: {})",
+            "Виртуальный микрофон: {} (активен, микрофон недоступен: {})",
+            device.value(Lang::Ru),
             kind.value(Lang::Ru)
         ),
     }
@@ -514,5 +522,389 @@ catalogue! {
     AuditionWait { detail: String = "‹d›".to_owned() } => Proportional {
         en: format!("the sound did not play (cannot wait for the audition: {detail})"),
         ru: format!("звук не воспроизвёлся (не удалось дождаться прослушивания: {detail})"),
+    }
+
+    // Why a headless read of the config fell back or adjusted a value: the
+    // mic report's notes (and `play`'s, in English). The path, config keys
+    // and the io or TOML details are shown as they are.
+
+    /// There is no config file at `path`.
+    NoteNoConfigFile { path: String = "‹p›".to_owned() } => Monospace {
+        en: format!("no config file at {path}; using the defaults (mic off)"),
+        ru: format!(
+            "файла конфигурации нет: {path}; используются значения по умолчанию (микрофон выкл.)"
+        ),
+    }
+    /// The file could not be read.
+    NoteUnreadable {
+        path: String = "‹p›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Monospace {
+        en: format!("cannot read {path} ({detail}); using the defaults (mic off)"),
+        ru: format!(
+            "не удалось прочитать {path} ({detail}); используются значения по умолчанию \
+             (микрофон выкл.)"
+        ),
+    }
+    /// The file is not a valid config.
+    NoteMalformed {
+        path: String = "‹p›".to_owned(),
+        detail: String = "‹d›".to_owned(),
+    } => Monospace {
+        en: format!("{path} is malformed (invalid config: {detail}); using the defaults (mic off)"),
+        ru: format!(
+            "{path}: ошибка в конфигурации ({detail}); используются значения по умолчанию \
+             (микрофон выкл.)"
+        ),
+    }
+    /// The config file's location is unknown.
+    NoteCannotLocate { detail: String = "‹d›".to_owned() } => Monospace {
+        en: format!("cannot locate the config file ({detail}); using the defaults (mic off)"),
+        ru: format!(
+            "не удалось определить расположение файла конфигурации ({detail}); используются \
+             значения по умолчанию (микрофон выкл.)"
+        ),
+    }
+    /// The gain `what` (a config key) is NaN.
+    NoteGainNaN { what: String = "‹w›".to_owned() } => Monospace {
+        en: format!("{what} is NaN, using 1.0"),
+        ru: format!("{what} — не число (NaN), используется 1.0"),
+    }
+    /// The gain `what` is outside the allowed range and clamped.
+    NoteGainClamped {
+        what: String = "‹w›".to_owned(),
+        value: String = "‹v›".to_owned(),
+        clamped: String = "‹c›".to_owned(),
+    } => Monospace {
+        en: format!(
+            "{what} {value} is outside [{}, {}], clamped to {clamped}",
+            crate::hotkeys::MIN_GAIN,
+            crate::hotkeys::MAX_GAIN
+        ),
+        ru: format!(
+            "{what} {value} вне диапазона [{}, {}], ограничено до {clamped}",
+            crate::hotkeys::MIN_GAIN,
+            crate::hotkeys::MAX_GAIN
+        ),
+    }
+    /// `master_gain` is NaN, so its `default` is used.
+    NoteMasterGainNaN { default: String = "‹g›".to_owned() } => Monospace {
+        en: format!("master_gain is NaN, using {default}"),
+        ru: format!("master_gain — не число (NaN), используется {default}"),
+    }
+    /// `[mic] virtual_device` is blank, so the platform's `default` is used.
+    NoteEmptyVirtualDevice { default: String = "‹v›".to_owned() } => Monospace {
+        en: format!("mic.virtual_device is empty, using the default {default:?}"),
+        ru: format!("mic.virtual_device пуст, используется устройство по умолчанию {default:?}"),
+    }
+
+    // The mic report, line by line, in monospace. Config values (patterns,
+    // UIDs) keep their quotes; real device names and the backend's detail
+    // are shown as they are.
+
+    /// The config file's path.
+    ReportConfigFile { path: String = "‹p›".to_owned() } => Monospace {
+        en: format!("Config file: {path}"),
+        ru: format!("Файл конфигурации: {path}"),
+    }
+    /// The config file's path could not be determined.
+    ReportConfigUnknown => Monospace {
+        en: "Config file: unknown",
+        ru: "Файл конфигурации: неизвестен",
+    }
+    /// One note, under the config file's line.
+    ReportNote { note: Box<Text> = Box::new(Text::NoteGainNaN { what: "‹w›".to_owned() }) } => Monospace {
+        en: format!("note: {}", note.value(Lang::En)),
+        ru: format!("примечание: {}", note.value(Lang::Ru)),
+    }
+    /// "Mic to call" is on.
+    ReportMicOn => Monospace {
+        en: "Mic to call: on",
+        ru: "Микрофон в звонок: вкл.",
+    }
+    /// "Mic to call" is off.
+    ReportMicOff => Monospace {
+        en: "Mic to call: off (turn it on from the tray, or set [mic] enabled = true)",
+        ru: "Микрофон в звонок: выкл. (включите его из меню в трее или задайте [mic] enabled = true)",
+    }
+    /// The virtual device is found by its exact `uid`.
+    ReportDeviceId { uid: String = "‹u›".to_owned() } => Monospace {
+        en: format!("Virtual device ID: {uid:?}"),
+        ru: format!("ID виртуального устройства: {uid:?}"),
+    }
+    /// The virtual device is found by `pattern`, preferring `prefer`.
+    ReportDevicePatternPreferring {
+        pattern: String = "‹p›".to_owned(),
+        prefer: String = "‹f›".to_owned(),
+    } => Monospace {
+        en: format!("Virtual device pattern: {pattern:?} (prefers a {prefer:?} device)"),
+        ru: format!("Шаблон виртуального устройства: {pattern:?} (предпочтительно {prefer:?})"),
+    }
+    /// The virtual device is found by `pattern`.
+    ReportDevicePattern { pattern: String = "‹p›".to_owned() } => Monospace {
+        en: format!("Virtual device pattern: {pattern:?}"),
+        ru: format!("Шаблон виртуального устройства: {pattern:?}"),
+    }
+    /// The virtual device the mic sink would open.
+    ReportDevice { device: Box<Text> = Box::new(Text::ReportConfigUnknown) } => Monospace {
+        en: format!("Virtual device: {}", device.value(Lang::En)),
+        ru: format!("Виртуальное устройство: {}", device.value(Lang::Ru)),
+    }
+    /// No output matches the virtual device.
+    ReportDeviceNotFound => Monospace {
+        en: "Virtual device: not found",
+        ru: "Виртуальное устройство: не найдено",
+    }
+    /// The virtual device could not be resolved, for `error`.
+    ReportDeviceError { error: Box<Text> = Box::new(Text::BuildNoDevice) } => Monospace {
+        en: format!("Virtual device: error ({})", error.value(Lang::En)),
+        ru: format!("Виртуальное устройство: ошибка ({})", error.value(Lang::Ru)),
+    }
+    /// The capture is not probed: microphone access is denied.
+    ReportInputNotOpened => Monospace {
+        en: "Microphone input: not opened (microphone access denied)",
+        ru: "Вход микрофона: не открыт (доступ к микрофону запрещён)",
+    }
+    /// The input the capture would open.
+    ReportInput { input: Box<Text> = Box::new(Text::ReportConfigUnknown) } => Monospace {
+        en: format!("Microphone input: {}", input.value(Lang::En)),
+        ru: format!("Вход микрофона: {}", input.value(Lang::Ru)),
+    }
+    /// The capture falls back to `input` from the excluded `default`.
+    ReportInputFallback {
+        input: Box<Text> = Box::new(Text::ReportConfigUnknown),
+        default: DeviceName = DeviceName::Named("‹a›".to_owned()),
+    } => Monospace {
+        en: format!(
+            "Microphone input: {}, instead of the default input {:?}, which is the virtual mic",
+            input.value(Lang::En),
+            default.value(Lang::En)
+        ),
+        ru: format!(
+            "Вход микрофона: {} вместо входа по умолчанию «{}», который является виртуальным \
+             микрофоном",
+            input.value(Lang::Ru),
+            default.value(Lang::Ru)
+        ),
+    }
+    /// The capture refuses the excluded `default` with no fallback known.
+    ReportInputExcluded { default: DeviceName = DeviceName::Named("‹a›".to_owned()) } => Monospace {
+        en: format!(
+            "Microphone input: none (the default input {:?} is the virtual mic; the tray's \
+             capture stays on the last physical input it used, if there was one)",
+            default.value(Lang::En)
+        ),
+        ru: format!(
+            "Вход микрофона: нет (вход по умолчанию «{}» — виртуальный микрофон; захват в трее \
+             остаётся на последнем использованном физическом входе, если он был)",
+            default.value(Lang::Ru)
+        ),
+    }
+    /// There is no input device.
+    ReportInputNone => Monospace {
+        en: "Microphone input: none",
+        ru: "Вход микрофона: нет",
+    }
+    /// The input could not be resolved, for `error`.
+    ReportInputError { error: Box<Text> = Box::new(Text::BuildNoDevice) } => Monospace {
+        en: format!("Microphone input: error ({})", error.value(Lang::En)),
+        ru: format!("Вход микрофона: ошибка ({})", error.value(Lang::Ru)),
+    }
+    /// The OS microphone permission.
+    ReportPermission { access: Box<Text> = Box::new(Text::AccessGranted) } => Monospace {
+        en: format!("Microphone permission: {}", access.value(Lang::En)),
+        ru: format!("Доступ к микрофону: {}", access.value(Lang::Ru)),
+    }
+    /// The virtual device is found and the microphone can be captured.
+    ReportAvailable => Monospace {
+        en: "Virtual mic: available",
+        ru: "Виртуальный микрофон: доступен",
+    }
+    /// The virtual device is found, but the microphone cannot be captured.
+    ReportSoundsOnly => Monospace {
+        en: "Virtual mic: sounds only, the microphone cannot be passed through",
+        ru: "Виртуальный микрофон: только звуки, микрофон передать нельзя",
+    }
+    /// The virtual device is not usable.
+    ReportUnavailable => Monospace {
+        en: "Virtual mic: unavailable",
+        ru: "Виртуальный микрофон: недоступен",
+    }
+    /// A device and its default format.
+    StreamDescription {
+        name: DeviceName = DeviceName::Named("‹a›".to_owned()),
+        rate: usize = 7001,
+        channels: usize = 7002,
+        format: String = "‹f›".to_owned(),
+    } => Monospace {
+        en: format!(
+            "{} ({rate} Hz, {channels} ch, {format})",
+            name.value(Lang::En)
+        ),
+        ru: format!(
+            "{} ({rate} Гц, {channels} кан., {format})",
+            name.value(Lang::Ru)
+        ),
+    }
+
+    // The mic report's problems, the list at its end.
+
+    /// No output has the virtual device's `uid`: the platform's `hint`.
+    ProblemNoDeviceWithId {
+        uid: String = "‹u›".to_owned(),
+        hint: Box<Text> = Box::new(Text::MissingHintOther),
+    } => Monospace {
+        en: format!("no output device has the ID {uid:?}: {}", hint.value(Lang::En)),
+        ru: format!("нет устройства вывода с ID {uid:?}: {}", hint.value(Lang::Ru)),
+    }
+    /// No output matches `pattern`: the platform's `hint`.
+    ProblemNoDeviceMatches {
+        pattern: String = "‹p›".to_owned(),
+        hint: Box<Text> = Box::new(Text::MissingHintOther),
+    } => Monospace {
+        en: format!("no output device matches {pattern:?}: {}", hint.value(Lang::En)),
+        ru: format!(
+            "ни одно устройство вывода не подходит под {pattern:?}: {}",
+            hint.value(Lang::Ru)
+        ),
+    }
+    /// The virtual device could not be resolved, for `error`.
+    ProblemCannotOpenDevice { error: Box<Text> = Box::new(Text::BuildNoDevice) } => Monospace {
+        en: format!("cannot open the virtual device: {}", error.value(Lang::En)),
+        ru: format!("не удалось открыть виртуальное устройство: {}", error.value(Lang::Ru)),
+    }
+    /// The excluded `default` has no physical input to fall back to.
+    ProblemDefaultIsVirtual { default: DeviceName = DeviceName::Named("‹a›".to_owned()) } => Monospace {
+        en: format!(
+            "the default input {:?} is the virtual mic and no physical input is known to fall \
+             back to: choose your microphone as the default input",
+            default.value(Lang::En)
+        ),
+        ru: format!(
+            "вход по умолчанию «{}» — виртуальный микрофон, а физического входа для замены \
+             нет: выберите свой микрофон входом по умолчанию",
+            default.value(Lang::Ru)
+        ),
+    }
+    /// There is no input device.
+    ProblemNoInputDevice => Monospace {
+        en: "there is no microphone input device",
+        ru: "нет устройства ввода для микрофона",
+    }
+    /// The input could not be resolved, for `error`.
+    ProblemCannotOpenMicrophone { error: Box<Text> = Box::new(Text::BuildNoDevice) } => Monospace {
+        en: format!("cannot open the microphone: {}", error.value(Lang::En)),
+        ru: format!("не удалось открыть микрофон: {}", error.value(Lang::Ru)),
+    }
+    /// Microphone access is denied.
+    ProblemAccessDenied => Monospace {
+        en: "microphone access is denied: allow Sound-Babound under System Settings > Privacy & \
+             Security > Microphone; until then the call hears the sounds only",
+        ru: "доступ к микрофону запрещён: разрешите его для Sound-Babound в «Системные настройки \
+             > Конфиденциальность и безопасность > Микрофон»; до тех пор в звонке слышны только \
+             звуки",
+    }
+
+    // The OS microphone permission, for the report.
+
+    /// Granted.
+    AccessGranted => Monospace {
+        en: "granted",
+        ru: "разрешён",
+    }
+    /// Denied.
+    AccessDenied => Monospace {
+        en: "denied",
+        ru: "запрещён",
+    }
+    /// Not asked yet.
+    AccessUndetermined => Monospace {
+        en: "not asked yet (the first capture asks)",
+        ru: "ещё не запрошен (его запросит первый захват)",
+    }
+    /// Unreadable before macOS 14.
+    AccessUnknown => Monospace {
+        en: "unknown (readable from macOS 14); the capture is tried",
+        ru: "неизвестен (его можно узнать начиная с macOS 14); захват всё равно пробуется",
+    }
+
+    // Why a stream did not build, as the report shows it. The pattern,
+    // the sample format and the backend's message are shown as they are.
+
+    /// There is no device for the stream.
+    BuildNoDevice => Monospace {
+        en: "no audio device",
+        ru: "нет аудиоустройства",
+    }
+    /// No output matches the mic sink's `pattern`.
+    BuildDeviceNotFound { pattern: String = "‹p›".to_owned() } => Monospace {
+        en: format!("no output device matches {pattern:?}"),
+        ru: format!("ни одно устройство вывода не подходит под {pattern:?}"),
+    }
+    /// The default input `name` is the virtual mic device.
+    BuildFeedbackExcluded { name: DeviceName = DeviceName::Named("‹a›".to_owned()) } => Monospace {
+        en: format!(
+            "default input {:?} is the virtual mic device; capture refused",
+            name.value(Lang::En)
+        ),
+        ru: format!(
+            "вход по умолчанию «{}» — виртуальный микрофон; захват отклонён",
+            name.value(Lang::Ru)
+        ),
+    }
+    /// The device's sample `format` is not supported.
+    BuildUnsupportedFormat { format: String = "‹f›".to_owned() } => Monospace {
+        en: format!("unsupported sample format: {format}"),
+        ru: format!("неподдерживаемый формат сэмплов: {format}"),
+    }
+    /// The audio backend reported `detail`.
+    BuildBackend { detail: BackendDetail = BackendDetail::Message("‹d›".to_owned()) } => Monospace {
+        en: format!("audio backend error: {}", detail.value(Lang::En)),
+        ru: format!("ошибка аудиосистемы: {}", detail.value(Lang::Ru)),
+    }
+    /// No audio host could be opened.
+    BackendNoHost => Monospace {
+        en: "no audio host could be opened",
+        ru: "не удалось открыть ни одну аудиосистему",
+    }
+    /// A device with neither a description nor an id.
+    UnknownDevice => Proportional {
+        en: "<unknown device>",
+        ru: "<неизвестное устройство>",
+    }
+
+    // What the mic report suggests for a virtual device no output matches,
+    // one per OS. Each is constructed only by its own OS's platform module.
+
+    /// macOS: the driver, or another cable through the config.
+    #[allow(dead_code)]
+    MissingHintMacos => Monospace {
+        en: "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh); BlackHole or \
+             another virtual cable still works: set [mic] virtual_device to its output",
+        ru: "установите драйвер Sound-Babound Mic (scripts/install-driver-macos.sh); BlackHole или \
+             другой виртуальный кабель тоже подойдёт: укажите его выход в [mic] virtual_device",
+    }
+    /// Windows: VB-CABLE, or another cable through the config.
+    #[allow(dead_code)]
+    MissingHintWindows => Monospace {
+        en: "install VB-CABLE from the Sound-Babound window (or from www.vb-cable.com), or set \
+             [mic] virtual_device to the output of the virtual cable you use",
+        ru: "установите VB-CABLE из окна Sound-Babound (или с www.vb-cable.com) либо укажите в \
+             [mic] virtual_device выход виртуального кабеля, которым вы пользуетесь",
+    }
+    /// Linux: the app creates the device while the mic is on.
+    #[allow(dead_code)]
+    MissingHintLinux => Monospace {
+        en: "the app creates it while the mic is on; mic-check does not, so start the app with \
+             the mic on (or set [mic] virtual_device to an existing output)",
+        ru: "приложение создаёт его, пока микрофон включён; mic-check этого не делает, поэтому \
+             запустите приложение с включённым микрофоном (или укажите в [mic] virtual_device \
+             существующий выход)",
+    }
+    /// Every other OS: a virtual cable through the config.
+    #[allow(dead_code)]
+    MissingHintOther => Monospace {
+        en: "set [mic] virtual_device to a virtual audio cable's playback device",
+        ru: "укажите в [mic] virtual_device устройство воспроизведения виртуального аудиокабеля",
     }
 }

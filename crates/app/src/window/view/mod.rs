@@ -238,7 +238,7 @@ pub trait WindowHost {
 }
 
 /// What the view takes from the platform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewPlatform {
     /// How hotkeys are spelled.
     pub style: HotkeyStyle,
@@ -247,7 +247,7 @@ pub struct ViewPlatform {
     /// Whether global hotkeys work (false on Wayland: a notice says so).
     pub hotkeys_supported: bool,
     /// The report's advice for a virtual device that is not found.
-    pub missing_hint: &'static str,
+    pub missing_hint: Text,
     /// How the user gets the virtual device (the missing-device block).
     pub setup: DeviceSetup,
     /// What the missing-device block offers on a platform that installs
@@ -567,7 +567,7 @@ impl<S: AuditionSpawner> WindowView<S> {
             model: WindowModel::new(host.snapshot(), platform.style),
             capture: HotkeyCapture::new(),
             auditions,
-            report: ReportPanel::new(platform.missing_hint),
+            report: ReportPanel::new(platform.missing_hint.clone(), platform.lang),
             platform,
             page: Page::List,
             message: None,

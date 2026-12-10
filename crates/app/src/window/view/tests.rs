@@ -301,7 +301,7 @@ const PLATFORM: ViewPlatform = ViewPlatform {
     style: HotkeyStyle::Text { meta: "Super" },
     keys: HotkeyKeys::Layout,
     hotkeys_supported: true,
-    missing_hint: "install the cable",
+    missing_hint: Text::MissingHintWindows,
     setup: DeviceSetup::VbCable,
     offer: Offer::Button,
     lang: Lang::En,
@@ -312,7 +312,7 @@ const DRIVER_PLATFORM: ViewPlatform = ViewPlatform {
     style: HotkeyStyle::Symbols,
     keys: HotkeyKeys::Position,
     hotkeys_supported: true,
-    missing_hint: "install the driver",
+    missing_hint: Text::MissingHintMacos,
     setup: DeviceSetup::Driver {
         hint: "install the Sound-Babound Mic driver",
     },
@@ -1503,7 +1503,7 @@ fn block_on_waits_for_a_wake_from_another_thread() {
 /// and the mic off.
 fn every_indicator() -> Vec<Indicator> {
     let active = |capture| MicStatus::Active {
-        device: "Cable".to_string(),
+        device: "Cable".into(),
         capture,
     };
     let mut statuses = vec![
@@ -1511,7 +1511,7 @@ fn every_indicator() -> Vec<Indicator> {
         MicStatus::Starting,
         MicStatus::NotFound("Cable".to_string()),
         MicStatus::Failed("boom".to_string()),
-        active(CaptureStatus::Running("Built-in".to_string())),
+        active(CaptureStatus::Running("Built-in".into())),
         active(CaptureStatus::Starting),
         active(CaptureStatus::Disabled),
     ];
@@ -1691,13 +1691,15 @@ fn fixed_ui_strings() -> Vec<(String, FontFamily)> {
     for gain in [0.0, 0.05, 0.5, 1.0, 1.35, SLIDER_MAX, 4.0] {
         strings.push((percent_text(gain), FontFamily::Monospace));
     }
-    for hint in [
-        PLATFORM.missing_hint,
-        DRIVER_PLATFORM.missing_hint,
-        crate::platform::virtual_device_missing_hint(),
-    ] {
-        let report = crate::mic_report::format_mic_check(&probe_result(0, 3).check, hint);
-        strings.push((report.text, FontFamily::Monospace));
+    for lang in Lang::ALL {
+        for hint in [
+            PLATFORM.missing_hint,
+            DRIVER_PLATFORM.missing_hint,
+            crate::platform::virtual_device_missing_hint(),
+        ] {
+            let report = crate::mic_report::format_mic_check(&probe_result(0, 3).check, hint, lang);
+            strings.push((report.text, FontFamily::Monospace));
+        }
     }
     strings.push((
         "TOML parse error at line 3, column 7\n  |\n3 | name = \"Rimshot\n  |       ^\n\
@@ -2722,8 +2724,8 @@ fn the_chip_paints_its_dot_at_its_left_in_its_look() {
         (
             true,
             MicStatus::Active {
-                device: "Cable".to_string(),
-                capture: CaptureStatus::Running("Built-in".to_string()),
+                device: "Cable".into(),
+                capture: CaptureStatus::Running("Built-in".into()),
             },
             IndicatorState::On,
         ),
@@ -2930,7 +2932,11 @@ fn probe_result(id: u64, notes: usize) -> ProbeResult {
         id,
         check: MicCheck {
             config: Some(PathBuf::from("/cfg/config.toml")),
-            notes: (0..notes).map(|n| format!("note {n}")).collect(),
+            notes: (0..notes)
+                .map(|n| crate::config::ConfigNote::CannotLocate {
+                    detail: format!("note {n}"),
+                })
+                .collect(),
             mic: MicConfig {
                 enabled: true,
                 virtual_device: "Cable".to_string(),
@@ -2969,8 +2975,8 @@ fn the_chip_shows_its_state_text_and_chevron() {
         (
             true,
             MicStatus::Active {
-                device: "Cable".to_string(),
-                capture: CaptureStatus::Running("Built-in".to_string()),
+                device: "Cable".into(),
+                capture: CaptureStatus::Running("Built-in".into()),
             },
             IndicatorState::On,
         ),
@@ -3034,7 +3040,7 @@ fn a_long_status_is_elided_and_settings_stays_in_the_window() {
         let ctx = themed(theme);
         let mut host = FakeHost::of("[mic]\nenabled = true\n");
         host.status = MicStatus::Active {
-            device: "Cable".to_string(),
+            device: "Cable".into(),
             capture: CaptureStatus::Disabled,
         };
         let full = mic_indicator(true, &host.status).text.render(Lang::En);
@@ -3091,7 +3097,7 @@ fn a_chip_without_room_for_its_text_keeps_the_full_text_in_its_tooltip() {
         let ctx = themed(theme);
         let mut host = FakeHost::of("[mic]\nenabled = true\n");
         host.status = MicStatus::Active {
-            device: "Cable".to_string(),
+            device: "Cable".into(),
             capture: CaptureStatus::Disabled,
         };
         let full = mic_indicator(true, &host.status).text.render(Lang::En);
@@ -3294,7 +3300,12 @@ fn a_long_report_is_capped_and_scrolls() {
     // One note of one long word, which wraps anywhere, so the text
     // reaches the right edge of the width it is given.
     let mut result = probe_result(0, 60);
-    result.check.notes.push("x".repeat(400));
+    result
+        .check
+        .notes
+        .push(crate::config::ConfigNote::CannotLocate {
+            detail: "x".repeat(400),
+        });
     assert!(view.probe_finished(result, Instant::now()));
     frame(&ctx, &mut view, &mut host, Vec::new());
     frame(&ctx, &mut view, &mut host, Vec::new());

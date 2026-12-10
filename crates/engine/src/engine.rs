@@ -26,7 +26,9 @@ use crate::cpal_sink::CpalOutputFactory;
 use crate::error::{BuildError, BuildErrorKind, StartError};
 use crate::mixer::{Command, Mixer, MixerShared};
 use crate::passthrough::PassthroughShared;
-use crate::sink::{CaptureEndpoint, MixerEndpoint, StreamFactory, StreamInfo, StreamRole};
+use crate::sink::{
+    CaptureEndpoint, DeviceName, MixerEndpoint, StreamFactory, StreamInfo, StreamRole,
+};
 use crate::sound::Sound;
 use crate::supervisor::{StreamStatus, SupervisorHandle, Timings, spawn_supervisor};
 use crate::watcher::{DeviceWatcher, platform_watcher};
@@ -160,7 +162,7 @@ pub enum MicStatus {
     /// The mic sink runs on `device`.
     Active {
         /// The mic sink's device name.
-        device: String,
+        device: DeviceName,
         /// What the microphone capture is doing.
         capture: CaptureStatus,
     },
@@ -170,7 +172,7 @@ pub enum MicStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureStatus {
     /// Capturing from this input device.
-    Running(String),
+    Running(DeviceName),
     /// The capture's first build, or a rebuild, is in progress.
     Starting,
     /// Capture is off in the settings (for example, no microphone
@@ -225,7 +227,7 @@ pub struct MicProbe {
     /// names it): the capture falls back from it (`capture` is `Ok`) or
     /// refuses it ([`BuildError::FeedbackExcluded`]). A fresh capture knows
     /// no earlier physical input, so a probe refuses it.
-    pub excluded_default: Option<String>,
+    pub excluded_default: Option<DeviceName>,
 }
 
 /// Resolve the devices the mic path would use with `settings`, and their

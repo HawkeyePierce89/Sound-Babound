@@ -340,7 +340,7 @@ impl FakeSinkFactory {
         };
         prepare(&mut state);
         let info = StreamInfo {
-            device_name: identity.as_str().to_owned(),
+            device_name: identity.as_str().into(),
             identity,
             sample_rate: state.sample_rate,
             channels: state.channels,

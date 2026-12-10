@@ -10,7 +10,7 @@
 //! Logs and the CLI never render through the catalogue in the UI
 //! language: they keep today's English (`Display`, or `render(Lang::En)`).
 
-use babound_engine::BuildErrorKind;
+use babound_engine::{BackendDetail, BuildError, BuildErrorKind, DeviceName};
 
 use crate::lang::Lang;
 
@@ -122,10 +122,51 @@ impl TextValue for Box<Text> {
     }
 }
 
+/// A device's name as the backend gives it, shown as it is; a device
+/// without one in the language's words.
+impl TextValue for DeviceName {
+    fn value(&self, lang: Lang) -> String {
+        match self {
+            DeviceName::Named(name) => name.clone(),
+            DeviceName::Unknown => Text::UnknownDevice.render(lang),
+        }
+    }
+}
+
+/// The audio backend's message, shown as it is; no host in the language's
+/// words.
+impl TextValue for BackendDetail {
+    fn value(&self, lang: Lang) -> String {
+        match self {
+            BackendDetail::Message(message) => message.clone(),
+            BackendDetail::NoHost => Text::BackendNoHost.render(lang),
+        }
+    }
+}
+
 /// Why a capture failed to build, as a short reason.
 impl TextValue for BuildErrorKind {
     fn value(&self, lang: Lang) -> String {
         crate::actions::capture_unavailable_reason(*self).render(lang)
+    }
+}
+
+/// A stream build failure as a UI text: the engine's own words in the
+/// language, the pattern, the format and the backend's message as they are.
+/// Its English rendering is the error's `Display`.
+pub fn build_error_text(err: &BuildError) -> Text {
+    match err {
+        BuildError::NoDevice => Text::BuildNoDevice,
+        BuildError::DeviceNotFound(pattern) => Text::BuildDeviceNotFound {
+            pattern: pattern.clone(),
+        },
+        BuildError::FeedbackExcluded(name) => Text::BuildFeedbackExcluded { name: name.clone() },
+        BuildError::UnsupportedFormat(format) => Text::BuildUnsupportedFormat {
+            format: format.clone(),
+        },
+        BuildError::Backend(detail) => Text::BuildBackend {
+            detail: detail.clone(),
+        },
     }
 }
 

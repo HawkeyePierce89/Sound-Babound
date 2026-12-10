@@ -198,9 +198,8 @@ pub fn virtual_mic_not_found() -> Text {
 
 /// What `mic-check` suggests when no output matches the virtual device
 /// pattern.
-pub fn virtual_device_missing_hint() -> &'static str {
-    "install the Sound-Babound Mic driver (scripts/install-driver-macos.sh); BlackHole or another \
-     virtual cable still works: set [mic] virtual_device to its output"
+pub fn virtual_device_missing_hint() -> Text {
+    Text::MissingHintMacos
 }
 
 /// The app's microphone permission. `AVAudioApplication` exists from
@@ -348,7 +347,8 @@ mod tests {
             virtual_mic_not_found().render(Lang::Ru),
             "не найден, установите драйвер Sound-Babound Mic"
         );
-        let missing = virtual_device_missing_hint();
+        assert_eq!(virtual_device_missing_hint(), Text::MissingHintMacos);
+        let missing = virtual_device_missing_hint().render(Lang::En);
         assert!(
             missing.contains("install the Sound-Babound Mic driver"),
             "{missing}"

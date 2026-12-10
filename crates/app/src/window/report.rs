@@ -9,7 +9,9 @@
 
 use std::time::Instant;
 
+use crate::lang::Lang;
 use crate::mic_report::{MicReport, ProbeResult, ReportRefresher, format_mic_check};
+use crate::text::Text;
 
 /// What the report panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,15 +28,18 @@ pub struct ReportPanel {
     refresher: ReportRefresher,
     report: Option<MicReport>,
     /// The platform's advice for a virtual device that is not found.
-    missing_hint: &'static str,
+    missing_hint: Text,
+    /// The language the report is rendered in.
+    lang: Lang,
 }
 
 impl ReportPanel {
-    pub fn new(missing_hint: &'static str) -> ReportPanel {
+    pub fn new(missing_hint: Text, lang: Lang) -> ReportPanel {
         ReportPanel {
             refresher: ReportRefresher::new(),
             report: None,
             missing_hint,
+            lang,
         }
     }
 
@@ -83,7 +88,11 @@ impl ReportPanel {
         if !self.refresher.finished(result.id, now) {
             return false;
         }
-        self.report = Some(format_mic_check(&result.check, self.missing_hint));
+        self.report = Some(format_mic_check(
+            &result.check,
+            self.missing_hint.clone(),
+            self.lang,
+        ));
         true
     }
 
@@ -107,7 +116,7 @@ mod tests {
     use crate::mic_report::{MicCheck, REPORT_INTERVAL};
     use crate::platform::MicrophoneAccess;
 
-    const HINT: &str = "install the cable";
+    const HINT: Text = Text::MissingHintOther;
 
     fn result(id: u64, device: &str) -> ProbeResult {
         ProbeResult {
@@ -141,7 +150,7 @@ mod tests {
 
     #[test]
     fn a_closed_panel_never_probes() {
-        let mut panel = ReportPanel::new(HINT);
+        let mut panel = ReportPanel::new(HINT, Lang::En);
         let now = Instant::now();
         assert!(!panel.is_open());
         assert_eq!(panel.poll(now), None);
@@ -151,7 +160,7 @@ mod tests {
 
     #[test]
     fn opening_probes_at_once_and_shows_the_formatted_report() {
-        let mut panel = ReportPanel::new(HINT);
+        let mut panel = ReportPanel::new(HINT, Lang::En);
         let now = Instant::now();
         panel.toggle();
         assert!(panel.is_open());
@@ -164,13 +173,29 @@ mod tests {
         assert!(panel.finished(result(id, "BlackHole"), now));
         let text = shown(&panel).unwrap();
         assert!(text.contains("Virtual device: not found"), "{text}");
-        assert!(text.contains(HINT), "{text}");
+        assert!(text.contains(&HINT.render(Lang::En)), "{text}");
         assert_eq!(panel.next_due(now), Some(now + REPORT_INTERVAL));
     }
 
     #[test]
+    fn the_report_is_rendered_in_the_view_language() {
+        let mut panel = ReportPanel::new(HINT, Lang::Ru);
+        let now = Instant::now();
+        panel.toggle();
+        let id = panel.poll(now).unwrap();
+        assert!(panel.finished(result(id, "BlackHole"), now));
+        let text = shown(&panel).unwrap();
+        assert!(
+            text.contains("Виртуальное устройство: не найдено\n"),
+            "{text}"
+        );
+        assert!(text.contains(&HINT.render(Lang::Ru)), "{text}");
+        assert!(!text.contains("Virtual device"), "{text}");
+    }
+
+    #[test]
     fn collapsing_drops_the_report_and_the_probe_in_flight() {
-        let mut panel = ReportPanel::new(HINT);
+        let mut panel = ReportPanel::new(HINT, Lang::En);
         let now = Instant::now();
         panel.toggle();
         let first = panel.poll(now).unwrap();
@@ -194,7 +219,7 @@ mod tests {
 
     #[test]
     fn closing_on_hide_drops_the_report_and_the_probe_in_flight() {
-        let mut panel = ReportPanel::new(HINT);
+        let mut panel = ReportPanel::new(HINT, Lang::En);
         let now = Instant::now();
         // Closing a closed panel changes nothing.
         panel.close();
@@ -217,7 +242,7 @@ mod tests {
 
     #[test]
     fn a_config_change_makes_the_probe_in_flight_stale() {
-        let mut panel = ReportPanel::new(HINT);
+        let mut panel = ReportPanel::new(HINT, Lang::En);
         let now = Instant::now();
         panel.toggle();
         let first = panel.poll(now).unwrap();

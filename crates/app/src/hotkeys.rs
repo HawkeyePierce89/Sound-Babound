@@ -7,8 +7,8 @@ use std::str::FromStr;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic, ResolvedConfig,
-    ResolvedSound, SoundSource,
+    ConfigNote, DEFAULT_MASTER_GAIN, HotkeyOutcome, HotkeyOwner, MicConfig, RawConfig, RawMic,
+    ResolvedConfig, ResolvedSound, SoundSource,
 };
 use crate::lang::Lang;
 use crate::platform;
@@ -88,16 +88,20 @@ pub fn parse_hotkey(spec: &str) -> Result<HotKey, HotkeyParseError> {
 
 /// Clamps a gain to [`MIN_GAIN`, `MAX_GAIN`], warning when it changes.
 /// NaN becomes 1.0.
-fn clamp_gain(value: f32, what: &str, warnings: &mut Vec<String>) -> f32 {
+fn clamp_gain(value: f32, what: &str, notes: &mut Vec<ConfigNote>) -> f32 {
     if value.is_nan() {
-        warnings.push(format!("{what} is NaN, using 1.0"));
+        notes.push(ConfigNote::GainNaN {
+            what: what.to_owned(),
+        });
         return 1.0;
     }
     let clamped = value.clamp(MIN_GAIN, MAX_GAIN);
     if clamped != value {
-        warnings.push(format!(
-            "{what} {value} is outside [{MIN_GAIN}, {MAX_GAIN}], clamped to {clamped}"
-        ));
+        notes.push(ConfigNote::GainClamped {
+            what: what.to_owned(),
+            value,
+            clamped,
+        });
     }
     clamped
 }
@@ -105,13 +109,13 @@ fn clamp_gain(value: f32, what: &str, warnings: &mut Vec<String>) -> f32 {
 /// Resolves the top-level `master_gain`: clamped to [`MIN_GAIN`,
 /// `MAX_GAIN`] with a warning when it changes, NaN read as its default,
 /// [`DEFAULT_MASTER_GAIN`].
-pub fn resolve_master_gain(value: f32, warnings: &mut Vec<String>) -> f32 {
+pub fn resolve_master_gain(value: f32, notes: &mut Vec<ConfigNote>) -> f32 {
     if value.is_nan() {
         let default = DEFAULT_MASTER_GAIN;
-        warnings.push(format!("master_gain is NaN, using {default}"));
+        notes.push(ConfigNote::MasterGainNaN { default });
         return default;
     }
-    clamp_gain(value, "master_gain", warnings)
+    clamp_gain(value, "master_gain", notes)
 }
 
 /// Tracks hotkeys already taken, keyed by the hotkey's id, with the owner's
@@ -158,16 +162,16 @@ impl HotkeyRegistry {
 /// a missing `virtual_device` selects the platform default (with the
 /// platform's device preference), and a blank one does too, with a warning.
 /// A pattern the user set has no preference.
-pub fn resolve_mic(raw: &RawMic, warnings: &mut Vec<String>) -> MicConfig {
+pub fn resolve_mic(raw: &RawMic, notes: &mut Vec<ConfigNote>) -> MicConfig {
     let default_device = platform::default_virtual_device();
     let default_prefer = || platform::default_virtual_device_preference().map(str::to_owned);
     let (virtual_device, device_prefer, device_explicit) =
         match raw.virtual_device.as_deref().map(str::trim) {
             None => (default_device.to_string(), default_prefer(), false),
             Some("") => {
-                warnings.push(format!(
-                    "mic.virtual_device is empty, using the default {default_device:?}"
-                ));
+                notes.push(ConfigNote::EmptyVirtualDevice {
+                    default: default_device.to_owned(),
+                });
                 (default_device.to_string(), default_prefer(), false)
             }
             Some(pattern) => (pattern.to_string(), None, true),
@@ -177,8 +181,8 @@ pub fn resolve_mic(raw: &RawMic, warnings: &mut Vec<String>) -> MicConfig {
         virtual_device,
         device_prefer,
         device_explicit,
-        sound_gain: clamp_gain(raw.sound_gain, "mic.sound_gain", warnings),
-        mic_gain: clamp_gain(raw.mic_gain, "mic.mic_gain", warnings),
+        sound_gain: clamp_gain(raw.sound_gain, "mic.sound_gain", notes),
+        mic_gain: clamp_gain(raw.mic_gain, "mic.mic_gain", notes),
     }
 }
 
@@ -200,7 +204,13 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
         taken: HashMap::new(),
     };
 
-    let master_gain = resolve_master_gain(raw.master_gain, &mut warnings);
+    // The notes are logged with the other warnings, in the same order.
+    let mut notes = Vec::new();
+    let flush = |notes: &mut Vec<ConfigNote>, warnings: &mut Vec<String>| {
+        warnings.extend(notes.drain(..).map(|note| note.to_string()));
+    };
+    let master_gain = resolve_master_gain(raw.master_gain, &mut notes);
+    flush(&mut notes, &mut warnings);
     let stop_all_hotkey = registry
         .claim(
             raw.stop_all_hotkey.as_deref(),
@@ -224,7 +234,8 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
                 HotkeyOutcome::None
             }
         };
-        let gain = clamp_gain(entry.gain, &format!("{owner} gain"), &mut warnings);
+        let gain = clamp_gain(entry.gain, &format!("{owner} gain"), &mut notes);
+        flush(&mut notes, &mut warnings);
         sounds.push(ResolvedSound {
             index,
             name: entry.name.clone(),
@@ -234,7 +245,8 @@ pub fn resolve(raw: &RawConfig, config_dir: &Path) -> (ResolvedConfig, Vec<Strin
         });
     }
 
-    let mic = resolve_mic(&raw.mic, &mut warnings);
+    let mic = resolve_mic(&raw.mic, &mut notes);
+    flush(&mut notes, &mut warnings);
 
     (
         ResolvedConfig {
@@ -502,7 +514,8 @@ mod tests {
             resolve_master_gain(f32::NAN, &mut warnings),
             config::DEFAULT_MASTER_GAIN
         );
-        assert_eq!(warnings, ["master_gain is NaN, using 0.5"]);
+        assert_eq!(warnings, [ConfigNote::MasterGainNaN { default: 0.5 }]);
+        assert_eq!(warnings[0].to_string(), "master_gain is NaN, using 0.5");
         let raw = RawConfig {
             master_gain: f32::NAN,
             ..RawConfig::default()

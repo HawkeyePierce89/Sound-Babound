@@ -161,9 +161,8 @@ pub fn virtual_mic_not_found() -> Text {
 
 /// What `mic-check` suggests when no output matches the virtual device
 /// pattern. `mic-check` only reports: it never installs.
-pub fn virtual_device_missing_hint() -> &'static str {
-    "install VB-CABLE from the Sound-Babound window (or from www.vb-cable.com), or set [mic] \
-     virtual_device to the output of the virtual cable you use"
+pub fn virtual_device_missing_hint() -> Text {
+    Text::MissingHintWindows
 }
 
 /// Windows gets VB-CABLE, which the window can install.
@@ -536,10 +535,12 @@ mod tests {
 
     #[test]
     fn the_texts_point_to_the_window_and_the_vendor() {
-        for text in [virtual_mic_hint(), virtual_device_missing_hint()] {
+        let missing = virtual_device_missing_hint().render(Lang::En);
+        for text in [virtual_mic_hint(), missing.as_str()] {
             assert!(text.contains("from the Sound-Babound window"), "{text}");
             assert!(text.contains("www.vb-cable.com"), "{text}");
         }
+        assert_eq!(virtual_device_missing_hint(), Text::MissingHintWindows);
     }
 
     #[test]

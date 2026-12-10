@@ -1257,6 +1257,35 @@ mod tests {
     }
 
     #[test]
+    fn the_status_shows_a_real_name_as_it_is_and_no_name_translated() {
+        use babound_engine::DeviceName;
+
+        let active = |device| MicStatus::Active {
+            device,
+            capture: CaptureStatus::Starting,
+        };
+        // A device without a name: the placeholder in the language.
+        let unknown = mic_status_label(&active(DeviceName::Unknown), Text::MicNotFoundMacos);
+        assert_eq!(
+            unknown.render(Lang::En),
+            "Virtual mic: <unknown device> (active)"
+        );
+        assert_eq!(
+            unknown.render(Lang::Ru),
+            "Виртуальный микрофон: <неизвестное устройство> (активен)"
+        );
+        // A real device named exactly like the placeholder keeps its name.
+        let lookalike = mic_status_label(
+            &active(DeviceName::Named("<unknown device>".into())),
+            Text::MicNotFoundMacos,
+        );
+        assert_eq!(
+            lookalike.render(Lang::Ru),
+            "Виртуальный микрофон: <unknown device> (активен)"
+        );
+    }
+
+    #[test]
     fn every_platform_note_reads_in_both_languages() {
         for (note, en, ru) in [
             (

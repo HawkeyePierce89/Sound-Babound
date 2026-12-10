@@ -272,13 +272,13 @@ Five things carry the design:
 
 - Modify: `crates/engine/src/{error,cpal_sink,sink,engine,lib}.rs` (and the fakes in `test_support.rs`), `crates/app/src/mic_report.rs`, `crates/app/src/hotkeys.rs`, `crates/app/src/cli.rs`, `crates/app/src/window/report.rs`, `crates/app/src/window/view/mod.rs`, `crates/app/src/actions.rs`, `crates/app/src/tray.rs`, `crates/app/src/platform/*`, `crates/app/src/text/*`
 
-- [ ] Engine:
+- [x] Engine:
   - `DeviceName::{Named(String), Unknown}`, whose `Display` is the name or today's `<unknown device>`, replaces the `String` in `StreamInfo.device_name`, `DeviceLabels.name`, `MicStatus::Active { device }`, `CaptureStatus::Running` and every other field filled from `device_name()` (`MicProbe::excluded_default` and `BuildError::FeedbackExcluded` if they are);
   - `BuildError::Backend` carries `BackendDetail::{Message(String), NoHost}`, whose `Display` is today's text and whose `BuildErrorKind` is unchanged.
 
   Re-export the new types. Engine logs are unchanged.
 
-- [ ] Notes become typed `ConfigNote`s, each with today's English `Display`:
+- [x] Notes become typed `ConfigNote`s, each with today's English `Display`:
   - no config file;
   - unreadable (detail);
   - malformed (`ConfigLoadError`);
@@ -290,21 +290,21 @@ Five things carry the design:
 
   They come from `raw_config_at`, `clamp_gain`, `resolve_master_gain`, `resolve_mic` and `cli_config_path`. `MicCheck.notes: Vec<ConfigNote>`. The places that log notes use `Display`, so `play` and the app log exactly what they log today.
 
-- [ ] `format_mic_check(check, missing_hint: Text, lang) -> MicReport` renders every line, `describe(info, lang)` (`Hz`/`ch`, or `Гц`/`кан.`), `access_text`, each problem line and each `BuildError` through the catalogue:
+- [x] `format_mic_check(check, missing_hint: Text, lang) -> MicReport` renders every line, `describe(info, lang)` (`Hz`/`ch`, or `Гц`/`кан.`), `access_text`, each problem line and each `BuildError` through the catalogue:
   - the engine's own layer is translated;
   - the backend's detail and the real device names are shown verbatim;
   - `DeviceName::Unknown` and `BackendDetail::NoHost` are translated.
 
   `platform::virtual_device_missing_hint() -> Text` per OS (and the fallback). `mic-check` renders `Lang::En`. `play` still probes nothing and logs only its notes in English. `ReportPanel` renders in the view's language.
 
-- [ ] The tray and the chip render `DeviceName` through the catalogue too.
-- [ ] Tests:
+- [x] The tray and the chip render `DeviceName` through the catalogue too.
+- [x] Tests:
   - the Task 1 fixtures unchanged, byte for byte, through `mic-check`'s English path;
   - Russian expectations for a missing config, a clamped gain, a backend error with its detail kept, and a successful stream description;
   - a real device named exactly `<unknown device>` and a real backend message spelled exactly "no audio host could be opened" are shown verbatim in Russian, while the fallbacks are translated;
   - each platform's missing-device hint in both languages;
   - the engine's tests updated for the new types.
-- [ ] Run the gates; they must pass before Task 6.
+- [x] Run the gates; they must pass before Task 6.
 
 ### Task 6: Typed install failures and the missing-device block in both languages
 

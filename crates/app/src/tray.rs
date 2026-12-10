@@ -483,7 +483,7 @@ mod tests {
 
     fn active(capture: CaptureStatus) -> MicStatus {
         MicStatus::Active {
-            device: "BlackHole 2ch".to_string(),
+            device: "BlackHole 2ch".into(),
             capture,
         }
     }
@@ -502,7 +502,7 @@ mod tests {
             MicStatus::Starting,
             MicStatus::NotFound("BlackHole".to_string()),
             MicStatus::Failed("boom".to_string()),
-            active(CaptureStatus::Running("Built-in".to_string())),
+            active(CaptureStatus::Running("Built-in".into())),
         ] {
             let indicator = mic_indicator(false, &status);
             assert_eq!(indicator.state, IndicatorState::Off, "{status:?}");
@@ -530,7 +530,7 @@ mod tests {
         );
         // On: the mic sink and the capture run.
         assert_eq!(
-            state(active(CaptureStatus::Running("Built-in".to_string()))),
+            state(active(CaptureStatus::Running("Built-in".into()))),
             IndicatorState::On
         );
         // Problem: the mic sink missing (also a failed device create) or
@@ -558,7 +558,7 @@ mod tests {
     fn the_indicator_texts_say_what_is_wrong() {
         let text = |status: MicStatus| mic_indicator(true, &status).text.render(Lang::En);
         assert_eq!(
-            text(active(CaptureStatus::Running("Built-in".to_string()))),
+            text(active(CaptureStatus::Running("Built-in".into()))),
             "Mic on"
         );
         assert_eq!(text(MicStatus::Starting), "Mic starting…");
@@ -677,7 +677,7 @@ mod tests {
             ),
             (
                 true,
-                active(CaptureStatus::Running("Built-in".to_string())),
+                active(CaptureStatus::Running("Built-in".into())),
                 "Mic on",
             ),
             (
@@ -820,7 +820,7 @@ mod tests {
             ),
             (
                 true,
-                active(CaptureStatus::Running("Built-in".to_string())),
+                active(CaptureStatus::Running("Built-in".into())),
                 "Микрофон вкл.",
             ),
             (
@@ -883,10 +883,7 @@ mod tests {
                 (active(CaptureStatus::Starting), true),
                 // The capture starts running: the line stays the same, so
                 // nothing is logged, in either language.
-                (
-                    active(CaptureStatus::Running("Built-in".to_string())),
-                    false,
-                ),
+                (active(CaptureStatus::Running("Built-in".into())), false),
                 (active(CaptureStatus::Disabled), true),
                 (MicStatus::NotFound("Sound-Babound Mic".to_string()), true),
                 (MicStatus::NotFound("Other".to_string()), false),

@@ -28,11 +28,11 @@ use cpal::{
 };
 
 use crate::convert::{OutputSample, fill_silence, write_samples};
-use crate::error::BuildError;
+use crate::error::{BackendDetail, BuildError};
 use crate::mixer::Mixer;
 use crate::platform;
 use crate::sink::{
-    ActiveStream, BuiltStream, DeviceIdentity, StreamFactory, StreamInfo, StreamRole,
+    ActiveStream, BuiltStream, DeviceIdentity, DeviceName, StreamFactory, StreamInfo, StreamRole,
 };
 use crate::supervisor::{StreamErrorKind, SupervisorMsg};
 
@@ -126,7 +126,8 @@ impl CpalOutputFactory {
     /// The display name of the device a build would use now, without
     /// building a stream (the virtual device's presence).
     pub fn find(&self) -> Result<String, BuildError> {
-        self.resolve().map(|device| device_name(&device))
+        self.resolve()
+            .map(|device| device_name(&device).to_string())
     }
 
     /// Resolve the device and its default config without building a stream,
@@ -222,7 +223,7 @@ pub(crate) fn stream_info(
 pub(crate) fn identity_of(device: &cpal::Device) -> DeviceIdentity {
     match device.id() {
         Ok(id) => DeviceIdentity::new(id.to_string()),
-        Err(_) => DeviceIdentity::new(device_name(device)),
+        Err(_) => DeviceIdentity::new(device_name(device).to_string()),
     }
 }
 
@@ -230,17 +231,14 @@ pub(crate) fn identity_of(device: &cpal::Device) -> DeviceIdentity {
 /// a placeholder. Never through cpal's `Display`, which fails for a device
 /// the backend can no longer describe (one that just went away), and
 /// `to_string` would then panic on the supervisor thread.
-pub(crate) fn device_name(device: &cpal::Device) -> String {
+pub(crate) fn device_name(device: &cpal::Device) -> DeviceName {
     match device.description() {
-        Ok(description) => description.name().to_string(),
+        Ok(description) => DeviceName::Named(description.name().to_string()),
         Err(_) => device
             .id()
-            .map_or_else(|_| UNKNOWN_DEVICE.to_string(), |id| id.to_string()),
+            .map_or(DeviceName::Unknown, |id| DeviceName::Named(id.to_string())),
     }
 }
-
-/// The name of a device that has neither a description nor an id.
-const UNKNOWN_DEVICE: &str = "<unknown device>";
 
 /// The strings a device is matched by: its display name and, when the
 /// backend has one, its id, both of which a pattern is matched against, and
@@ -248,7 +246,7 @@ const UNKNOWN_DEVICE: &str = "<unknown device>";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeviceLabels {
     /// The display name.
-    pub(crate) name: String,
+    pub(crate) name: DeviceName,
     /// The full id (`<host>:<backend id>`), when there is one.
     pub(crate) id: Option<String>,
     /// The backend id alone (`DeviceId::id()`: CoreAudio's device UID on
@@ -314,6 +312,7 @@ pub(crate) fn best_match<D>(
     let mut first = None;
     for device in devices {
         let DeviceLabels { name, id, .. } = labels(&device);
+        let name = name.to_string();
         if !name_matches(target.pattern, &name, id.as_deref()) {
             continue;
         }
@@ -351,13 +350,13 @@ pub(crate) fn mic_buffer_size(
 /// The host a [`platform`] host function opened, or the build error for
 /// none.
 pub(crate) fn opened(host: Option<Arc<cpal::Host>>) -> Result<Arc<cpal::Host>, BuildError> {
-    host.ok_or_else(|| BuildError::Backend("no audio host could be opened".to_owned()))
+    host.ok_or(BuildError::Backend(BackendDetail::NoHost))
 }
 
 pub(crate) fn build_error(err: cpal::Error) -> BuildError {
     match err.kind() {
         ErrorKind::DeviceNotAvailable => BuildError::NoDevice,
-        _ => BuildError::Backend(err.to_string()),
+        _ => BuildError::Backend(BackendDetail::Message(err.to_string())),
     }
 }
 
@@ -497,6 +496,14 @@ mod tests {
     use super::*;
     use crate::mixer::{Command, MixerShared, SCRATCH_FRAMES};
     use crate::sound::Sound;
+
+    #[test]
+    fn no_host_is_the_typed_backend_fallback() {
+        assert!(matches!(
+            opened(None),
+            Err(BuildError::Backend(BackendDetail::NoHost))
+        ));
+    }
 
     fn tone(frames: usize, rate: u32) -> Sound {
         let samples = (0..frames)
@@ -762,7 +769,7 @@ mod tests {
 
     fn labels(device: &(&str, &str)) -> DeviceLabels {
         DeviceLabels {
-            name: device.0.to_string(),
+            name: device.0.into(),
             id: Some(format!("host:{}", device.1)),
             uid: Some(device.1.to_string()),
         }
@@ -948,7 +955,7 @@ mod tests {
         }
         // A device without a backend id never matches a uid.
         let no_id = |device: &(&str, &str)| DeviceLabels {
-            name: device.0.to_string(),
+            name: device.0.into(),
             id: None,
             uid: None,
         };

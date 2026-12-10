@@ -227,8 +227,8 @@ pub fn virtual_mic_not_found() -> crate::text::Text {
 /// Fallback for every other OS: what `mic-check` suggests when nothing
 /// matches.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn virtual_device_missing_hint() -> &'static str {
-    "set [mic] virtual_device to a virtual audio cable's playback device"
+pub fn virtual_device_missing_hint() -> crate::text::Text {
+    crate::text::Text::MissingHintOther
 }
 
 /// Everywhere but Linux the app creates no virtual device: the user installs

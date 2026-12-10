@@ -17,9 +17,12 @@ use babound_engine::{Engine, MicSettings, MicStatus, Sound, StartError, probe_mi
 use clap::{Parser, Subcommand};
 
 use crate::actions::mic_settings;
-use crate::config::{MicConfig, SoundSource};
+use crate::config::{ConfigNote, MicConfig, SoundSource};
 use crate::hotkeys::{MAX_GAIN, MIN_GAIN};
-use crate::mic_report::{PlayConfig, check_with, format_mic_check, mic_config_at, play_config_at};
+use crate::lang::Lang;
+use crate::mic_report::{
+    MicCheck, MicReport, PlayConfig, check_with, format_mic_check, mic_config_at, play_config_at,
+};
 use crate::platform;
 
 #[derive(Debug, Parser, PartialEq)]
@@ -294,7 +297,7 @@ pub fn run_mic_check() -> Result<ExitCode> {
     // Probe the devices even with the mic off, so the setup can be checked
     // before turning it on.
     let check = check_with(config, mic, notes, platform::microphone_access(), probe_mic);
-    let report = format_mic_check(&check, platform::virtual_device_missing_hint());
+    let report = mic_check_report(&check);
     print!("{}", report.text);
     Ok(if report.available {
         ExitCode::SUCCESS
@@ -303,17 +306,23 @@ pub fn run_mic_check() -> Result<ExitCode> {
     })
 }
 
+/// The report `mic-check` prints: always in English, like the rest of the
+/// CLI, with the platform's advice for a virtual device that is not found.
+pub(crate) fn mic_check_report(check: &MicCheck) -> MicReport {
+    format_mic_check(check, platform::virtual_device_missing_hint(), Lang::En)
+}
+
 /// The config file at its usual path, or the note that it cannot be
 /// located (the CLI then uses the defaults).
-fn cli_config_path() -> Result<PathBuf, String> {
-    crate::paths::config_file().map_err(|err| {
-        format!("cannot locate the config file ({err:#}); using the defaults (mic off)")
+fn cli_config_path() -> Result<PathBuf, ConfigNote> {
+    crate::paths::config_file().map_err(|err| ConfigNote::CannotLocate {
+        detail: format!("{err:#}"),
     })
 }
 
 /// The play config the CLI uses, from the config file at its usual path,
 /// with notes on anything that made it fall back. The file is never created.
-fn cli_play_config() -> (PlayConfig, Vec<String>) {
+fn cli_play_config() -> (PlayConfig, Vec<ConfigNote>) {
     match cli_config_path() {
         Ok(path) => play_config_at(&path),
         Err(note) => (PlayConfig::default(), vec![note]),
@@ -322,7 +331,7 @@ fn cli_play_config() -> (PlayConfig, Vec<String>) {
 
 /// The `[mic]` table the CLI uses, from the config file at its usual path,
 /// with notes on anything that made it fall back. The file is never created.
-fn cli_mic_config() -> (Option<PathBuf>, MicConfig, Vec<String>) {
+fn cli_mic_config() -> (Option<PathBuf>, MicConfig, Vec<ConfigNote>) {
     match cli_config_path() {
         Ok(path) => {
             let (mic, notes) = mic_config_at(&path);
